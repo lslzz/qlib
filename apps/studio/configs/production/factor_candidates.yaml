@@ -1,0 +1,15 @@
+# Candidate factors for Route 5 gate evaluation.
+# Only expressions that pass IC gates should be promoted into handlers.
+factors:
+  - name: mom_20
+    expression: "Ref($close, -1) / Ref($close, 20) - 1"
+    description: "20日动量（近收/20日前）"
+  - name: vol_ratio_5
+    expression: "$volume / Mean($volume, 5)"
+    description: "5日量比"
+  - name: ma_bias_5
+    expression: "$close / Mean($close, 5) - 1"
+    description: "相对MA5偏离"
+  - name: amihud_20
+    expression: "Mean(Abs($close/Ref($close,1)-1)/($amount+1e-12), 20)"
+    description: "20日Amihud非流动性近似"

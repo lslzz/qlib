@@ -1,0 +1,41 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-background text-on-background font-body-md min-h-screen antialiased;
+    background-image: radial-gradient(ellipse 80% 50% at 10% -10%, rgba(79, 143, 219, 0.12), transparent),
+      radial-gradient(ellipse 60% 40% at 90% 0%, rgba(240, 72, 72, 0.06), transparent);
+  }
+
+  ::selection {
+    background: rgba(79, 143, 219, 0.35);
+  }
+}
+
+@layer components {
+  .material-symbols-outlined {
+    font-variation-settings: "FILL" 0, "wght" 400, "GRAD" 0, "opsz" 24;
+  }
+
+  .terminal-panel {
+    @apply bg-surface-container border border-outline-variant rounded-lg shadow-panel;
+  }
+
+  .metric-value-gain {
+    @apply text-gain font-display tabular-nums;
+  }
+
+  .metric-value-loss {
+    @apply text-loss font-display tabular-nums;
+  }
+
+  .nav-active {
+    @apply bg-primary-container text-on-primary-container border-l-2 border-primary;
+  }
+}

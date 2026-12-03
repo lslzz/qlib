@@ -1,0 +1,640 @@
+export interface HealthResponse {
+  status: string;
+  version: string;
+  timestamp: string;
+}
+
+export interface QlibStatusResponse {
+  python_version: string;
+  qlib_installed: boolean;
+  qlib_version: string | null;
+  mlflow_installed: boolean;
+  mlflow_version: string | null;
+  data_path: string;
+  data_path_exists: boolean;
+  calendar_exists: boolean;
+  instruments_exists: boolean;
+  features_exists: boolean;
+  ready: boolean;
+  warnings: string[];
+}
+
+export interface SettingsResponse {
+  qlib_data_path: string;
+  mlflow_tracking_uri: string;
+  rdagent_working_dir: string;
+  rdagent_output_dir: string;
+  rdagent_env_file: string;
+}
+
+export interface RDagentSettingsUpdate {
+  rdagent_working_dir?: string;
+  rdagent_output_dir?: string;
+  rdagent_env_file?: string;
+}
+
+export interface TemplateItem {
+  name: string;
+  path: string;
+}
+
+export interface TemplateListResponse {
+  templates: TemplateItem[];
+}
+
+export interface TemplateContentResponse {
+  name: string;
+  content: string;
+}
+
+export interface WorkflowSaveRequest {
+  name: string;
+  content: string;
+}
+
+export interface WorkflowSaveResponse {
+  name: string;
+  path: string;
+  message: string;
+}
+
+export interface SavedWorkflow {
+  filename: string;
+  name: string;
+  description: string;
+}
+
+export interface QrunRequest {
+  workflow_name: string;
+  working_dir: string;
+}
+
+export interface QrunResponse {
+  job_id: number;
+  status: string;
+}
+
+export interface Job {
+  id: number;
+  type: string;
+  scenario: string | null;
+  status: string;
+  workflow_path: string;
+  working_dir: string;
+  pid: number | null;
+  started_at: string | null;
+  finished_at: string | null;
+  exit_code: number | null;
+  log_path: string | null;
+}
+
+export interface JobLogResponse {
+  job_id: number;
+  logs: string;
+}
+
+// Phase 3: Experiment Center types
+
+export interface ExperimentSummary {
+  experiment_id: string;
+  name: string;
+  artifact_location: string;
+  lifecycle_stage: string;
+  run_count: number;
+}
+
+export interface ExperimentListResponse {
+  experiments: ExperimentSummary[];
+  warnings: string[];
+}
+
+export interface ExperimentDetailResponse {
+  experiment_id: string;
+  name: string;
+  artifact_location: string;
+  lifecycle_stage: string;
+  run_count: number;
+}
+
+export interface RunSummary {
+  run_id: string;
+  status: string;
+  start_time: string | null;
+  end_time: string | null;
+  duration_seconds: number | null;
+  artifact_uri: string | null;
+  metrics_count: number;
+  params_count: number;
+}
+
+export interface RunListResponse {
+  experiment_id: string;
+  runs: RunSummary[];
+}
+
+export interface RunDetailResponse {
+  run_id: string;
+  experiment_id: string;
+  status: string;
+  start_time: string | null;
+  end_time: string | null;
+  artifact_uri: string | null;
+  params: Record<string, string>;
+  metrics: Record<string, number>;
+  tags: Record<string, string>;
+}
+
+export interface RunParamsResponse {
+  run_id: string;
+  params: Record<string, string>;
+}
+
+export interface RunMetricsResponse {
+  run_id: string;
+  metrics: Record<string, number>;
+}
+
+export interface ArtifactItem {
+  path: string;
+  is_dir: boolean;
+  file_size: number | null;
+}
+
+export interface ArtifactListResponse {
+  run_id: string;
+  path: string;
+  artifacts: ArtifactItem[];
+}
+
+export interface MlflowStatusResponse {
+  mlflow_tracking_uri: string;
+  tracking_backend: "local" | "remote";
+  resolved_mlruns_path: string;
+  path_exists: boolean;
+  experiment_count: number;
+  run_count: number;
+  warnings: string[];
+}
+
+// Phase 4: Backtest Analyzer types
+
+export interface SummaryMetrics {
+  annualized_return: number | null;
+  information_ratio: number | null;
+  max_drawdown: number | null;
+  excess_return_without_cost_annualized_return: number | null;
+  excess_return_without_cost_information_ratio: number | null;
+  excess_return_without_cost_max_drawdown: number | null;
+  excess_return_with_cost_annualized_return: number | null;
+  excess_return_with_cost_information_ratio: number | null;
+  excess_return_with_cost_max_drawdown: number | null;
+}
+
+export interface BacktestSummaryResponse {
+  run_id: string;
+  summary: SummaryMetrics;
+  sources: string[];
+  warnings: string[];
+}
+
+export interface CurvePoint {
+  date: string;
+  strategy_nav: number | null;
+  benchmark_nav: number | null;
+  excess_nav: number | null;
+  drawdown: number | null;
+  daily_return: number | null;
+  benchmark_return: number | null;
+  cost: number | null;
+}
+
+export interface CurveCoverage {
+  start_date: string | null;
+  end_date: string | null;
+  trading_days: number;
+  curve_points: number;
+  artifact_source_report: string | null;
+  artifact_source_risk: string | null;
+}
+
+export interface CurveDataResponse {
+  run_id: string;
+  curves: CurvePoint[];
+  coverage: CurveCoverage | null;
+  warnings: string[];
+}
+
+export interface TopKItem {
+  rank: number;
+  instrument: string;
+  score: number;
+  datetime: string | null;
+}
+
+export interface DecisionOverviewResponse {
+  run_id: string | null;
+  experiment_id: string | null;
+  experiment_name: string | null;
+  run_name: string | null;
+  status: string | null;
+  start_time: string | null;
+  end_time: string | null;
+  summary: SummaryMetrics;
+  curves: CurvePoint[];
+  topk: TopKItem[];
+  topk_asof: string | null;
+  sources: string[];
+  warnings: string[];
+}
+
+export interface RadarAxes {
+  趋势: number;
+  量能: number;
+  强度: number;
+  动量: number;
+  稳定性: number;
+}
+
+export interface LeaderCandidate {
+  rank: number;
+  instrument: string;
+  name: string;
+  asset_type: string;
+  composite_score: number;
+  model_score: number;
+  radar: RadarAxes;
+  close: number | null;
+  change: number | null;
+  ma5_bias: number | null;
+  ma20_bias: number | null;
+  ret_5d: number | null;
+  ret_10d: number | null;
+  ret_20d: number | null;
+  vol_ratio: number | null;
+  tags: string[];
+  advice: string;
+  action?: string;
+  action_hint?: string;
+}
+
+export interface HotLeader {
+  rank: number;
+  name: string;
+  instrument: string;
+  change: number | null;
+  ret_5d: number | null;
+  composite_score: number | null;
+  tag: string | null;
+}
+
+export interface HotSector {
+  rank: number;
+  name: string;
+  change: number | null;
+  net_inflow: number | null;
+  leader_name: string | null;
+  leader_change: number | null;
+}
+
+export interface EtfItem {
+  rank: number;
+  instrument: string;
+  name: string;
+  close: number | null;
+  change: number | null;
+  advice: string;
+  asset_type: string;
+}
+
+export interface IndexQuote {
+  code: string;
+  name: string;
+  close: number;
+  change: number | null;
+}
+
+export interface SentimentBlock {
+  score: number;
+  label: string;
+  limit_up: number;
+  limit_down: number;
+  breadth: number;
+  hot_burst: number;
+  advance: number;
+  decline: number;
+  universe: number;
+  consecutive_limit?: number;
+}
+
+export interface AdviceBlock {
+  stance: string;
+  summary: string;
+  rules: string[];
+}
+
+export interface LeaderBoardResponse {
+  asof: string | null;
+  run_id: string | null;
+  universe: string;
+  strategy_note: string;
+  advice: AdviceBlock;
+  sentiment: SentimentBlock;
+  market_state?: MarketStateBlock;
+  constraint_banner?: string | null;
+  indices: IndexQuote[];
+  candidates: LeaderCandidate[];
+  hot_sectors: HotSector[];
+  etfs: EtfItem[];
+  hot_leaders: HotLeader[];
+  summary: SummaryMetrics;
+  warnings: string[];
+}
+
+export interface WatchlistItem {
+  instrument: string;
+  name: string;
+  tag: string;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface HorizonBlock {
+  direction: string;
+  direction_label: string;
+  direction_probability: number;
+  headline: string;
+  up_probability?: number | null;
+  down_probability?: number | null;
+  flat_probability?: number | null;
+  calibration_method: string;
+  confidence: string;
+  note: string;
+}
+
+export interface MarketStateBlock {
+  regime: string;
+  label: string;
+  score: number;
+  trend_score?: number | null;
+  breadth_score?: number | null;
+  reason: string;
+  as_of?: string | null;
+}
+
+export interface FocusItem {
+  instrument: string;
+  name: string;
+  tag: string;
+  source?: string;
+  removable?: boolean;
+  is_today_leader?: boolean;
+  leader_rank?: number | null;
+  asset_type: string;
+  board?: string;
+  tradeable?: boolean;
+  close: number | null;
+  change: number | null;
+  model_score: number | null;
+  percentile: number | null;
+  qlib_bias: string;
+  qlib_bias_label: string;
+  stance: string;
+  gate: string | null;
+  gate_detail: string | null;
+  horizon: HorizonBlock;
+  ensemble: {
+    side: string | null;
+    strength: string | null;
+    label: string | null;
+    is_strong: boolean;
+  };
+  relative_strength?: {
+    excess_5d: number | null;
+    excess_20d: number | null;
+    vs_index: string;
+    label: string;
+  };
+  money_flow?: {
+    status?: string | null;
+    bias?: string | null;
+    latest_main_net?: number | null;
+    five_day_main_net?: number | null;
+    label?: string | null;
+  };
+  calibration?: {
+    up_probability?: number | null;
+    down_probability?: number | null;
+    flat_probability?: number | null;
+    calibration_method?: string | null;
+    calibration_samples?: number | null;
+    confidence?: string | null;
+    note?: string | null;
+  };
+  retrospective?: {
+    status: string;
+    label: string;
+  };
+  rule_health?: {
+    status: string;
+    label: string;
+  };
+  constraints?: {
+    restricted: boolean;
+    level: string;
+    flags: string[];
+    banner?: string | null;
+  };
+  ma5_bias: number | null;
+  ma20_bias: number | null;
+  ret_5d: number | null;
+  ret_20d: number | null;
+  vol_ratio: number | null;
+  pack: {
+    qlib_pred: string;
+    quote: string;
+    bars: string;
+    money_flow?: string;
+    relative_strength?: string;
+    retrospective?: string;
+  };
+  advice: string;
+}
+
+export interface FocusBoardResponse {
+  asof: string | null;
+  run_id: string | null;
+  universe: string;
+  note: string;
+  market_state?: MarketStateBlock;
+  constraint_banner?: string | null;
+  leaders?: FocusItem[];
+  watchlist_items?: FocusItem[];
+  items: FocusItem[];
+  summary: {
+    total: number;
+    with_pred: number;
+    buy: number;
+    sell: number;
+    hold: number;
+    pool_size: number;
+    leader_count?: number;
+    watchlist_count?: number;
+  };
+  warnings: string[];
+}
+
+export interface RiskRow {
+  group: string;
+  metric: string;
+  value: number | null;
+}
+
+export interface RiskTableResponse {
+  run_id: string;
+  risk_table: RiskRow[];
+  warnings: string[];
+}
+
+export interface IndicatorPreviewResponse {
+  run_id: string;
+  columns: string[];
+  index_start: string | null;
+  index_end: string | null;
+  rows: Record<string, unknown>[];
+  warnings: string[];
+}
+
+export interface CompareRunEntry {
+  run_id: string;
+  annualized_return: number | null;
+  information_ratio: number | null;
+  max_drawdown: number | null;
+}
+
+export interface BacktestCompareResponse {
+  runs: CompareRunEntry[];
+  warnings: string[];
+}
+
+// Phase 5: RD-Agent types
+
+export interface RDagentStatusResponse {
+  python_version: string;
+  rdagent_installed: boolean;
+  rdagent_version: string | null;
+  docker_installed: boolean;
+  docker_version: string | null;
+  docker_available: boolean;
+  env_file_exists: boolean;
+  llm_config_detected: boolean;
+  working_dir: string;
+  output_dir: string;
+  output_dir_exists: boolean;
+  ready: boolean;
+  warnings: string[];
+}
+
+export interface RDagentStartRequest {
+  scenario: string;
+  working_dir?: string;
+  extra_args?: string[];
+  env_vars?: Record<string, string>;
+}
+
+export interface RDagentStartResponse {
+  job_id: number;
+  status: string;
+}
+
+export interface RDagentHealthCheckResponse {
+  success: boolean;
+  return_code: number;
+  stdout: string;
+  stderr: string;
+  warnings: string[];
+}
+
+export interface RiskBlock {
+  annualized_return?: number;
+  information_ratio?: number;
+  max_drawdown?: number;
+}
+
+export interface PortfolioAnalysis {
+  excess_return_with_cost?: { risk?: RiskBlock };
+  excess_return_without_cost?: { risk?: RiskBlock };
+}
+
+export interface SoftTopkCapability {
+  ok?: boolean;
+  strategy?: string;
+  topk?: number;
+  start?: string;
+  end?: string;
+  analysis?: PortfolioAnalysis;
+  finished_at?: string;
+}
+
+export interface EnhancedIndexingCapability {
+  ok?: boolean;
+  analysis?: PortfolioAnalysis;
+  finished_at?: string;
+}
+
+export interface ProductionCapabilities {
+  dataset?: string;
+  alpha360?: { ok?: boolean; path?: string };
+  rolling_online?: Record<string, unknown> | null;
+  soft_topk?: SoftTopkCapability | null;
+  portfolio?: {
+    enhanced_indexing?: EnhancedIndexingCapability;
+    soft_topk?: SoftTopkCapability;
+    finished_at?: string;
+  } | null;
+  hyperparam?: {
+    ok?: boolean;
+    best_value?: number;
+    best_params?: Record<string, number>;
+    n_trials?: number;
+    finished_at?: string;
+  } | null;
+  interpret?: {
+    ok?: boolean;
+    models?: Record<string, { ok?: boolean; top30?: [string, number][] }>;
+  } | null;
+  official_report?: {
+    ok?: boolean;
+    primary_report_url?: string;
+    public_graphs?: Record<string, string[]>;
+    finished_at?: string;
+  } | null;
+  dynamic_bench?: {
+    rolling_baseline?: { ok?: boolean; finished_at?: string } | null;
+    ddgda?: { ok?: boolean; finished_at?: string; mode?: string } | null;
+    finished_at?: string;
+  } | null;
+  nested?: SoftTopkCapability & { mode?: string; hf_available?: boolean } | null;
+  train?: {
+    dataset?: string;
+    trained_models?: string[];
+    skipped_models?: string[];
+    published_at?: string;
+  } | null;
+  snapshot_1_9?: Record<string, unknown> | null;
+}
+
+export interface ProductionStatus {
+  roles?: { qlib?: string; terminal?: string; user?: string };
+  signal_exists?: boolean;
+  signal_meta?: Record<string, unknown>;
+  learning?: Record<string, unknown>;
+  latest_eval?: {
+    ic_main_board?: { ic_mean?: number; icir?: number; rank_ic_mean?: number };
+    topk_main_board?: { hit_rate?: number; topk?: number };
+    evaluated_at?: string;
+  } | null;
+  weekly_report?: Record<string, unknown> | null;
+  factor_gates?: Record<string, unknown> | null;
+  capabilities?: ProductionCapabilities;
+  config_path?: string;
+}

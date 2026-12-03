@@ -52,3 +52,12 @@ node_modules/
 ./pretrain
 .idea/
 .aider*
+
+# Local runtime data / caches kept on /data volume
+.venv/
+.qlib/
+.cache/
+qlib_data/
+apps/studio/storage/
+apps/studio/frontend/dist/
+apps/studio/mlruns

@@ -1,0 +1,9 @@
+This directory is derived from qlib-studio
+https://github.com/ximilu0114-droid/qlib-studio
+Licensed under the MIT License (see LICENSE).
+
+Adaptations for lslzz/qlib:
+- Bundled under apps/studio as the research terminal frontend
+- Default MLflow path pointed at examples/mlruns
+- Decision Terminal page (TopK + latest-run metrics)
+- Dark production research-terminal skin

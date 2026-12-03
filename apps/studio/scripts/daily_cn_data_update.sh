@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# Daily sync of A-share cn_data from chenditc/investment_data releases,
+# then refresh LightGBM Alpha158_latest predictions.
+#
+# Usage:
+#   daily_cn_data_update.sh            # normal: skip if tag unchanged
+#   daily_cn_data_update.sh --force    # re-apply latest even if tag matches
+#   daily_cn_data_update.sh --data-only
+#   daily_cn_data_update.sh --skip-qrun
+set -euo pipefail
+
+QLIB_ROOT="${QLIB_ROOT:-/data/ai/qlib}"
+VENV="${QLIB_VENV:-$QLIB_ROOT/.venv}"
+DATA_ROOT="${QLIB_DATA_ROOT:-$QLIB_ROOT/.qlib/qlib_data}"
+CN_DATA="$DATA_ROOT/cn_data"
+WORKDIR="${QLIB_UPDATE_WORKDIR:-$QLIB_ROOT/.qlib/update_workdir}"
+STATE_DIR="${QLIB_UPDATE_STATE:-$QLIB_ROOT/.qlib/update_state}"
+LOG_DIR="${QLIB_UPDATE_LOG:-$QLIB_ROOT/apps/studio/logs}"
+STATE_FILE="$STATE_DIR/last_release_tag"
+LOCK_FILE="$STATE_DIR/daily_cn_data_update.lock"
+KEEP_BACKUPS="${QLIB_KEEP_BACKUPS:-2}"
+QRUN_YAML="$QLIB_ROOT/examples/benchmarks/LightGBM/workflow_config_lightgbm_Alpha158_latest.yaml"
+STUDIO_YAML="$QLIB_ROOT/apps/studio/configs/qlib_templates/lightgbm_Alpha158_latest.yaml"
+
+FORCE=0
+DATA_ONLY=0
+SKIP_QRUN=0
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    --data-only|--skip-qrun) DATA_ONLY=1; SKIP_QRUN=1 ;;
+    -h|--help)
+      sed -n '2,12p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown arg: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+mkdir -p "$WORKDIR" "$STATE_DIR" "$LOG_DIR" "$DATA_ROOT"
+STAMP="$(date '+%Y%m%d_%H%M%S')"
+LOG_FILE="$LOG_DIR/daily_cn_data_update_${STAMP}.log"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
+
+if [[ ! -x "$VENV/bin/python" ]]; then
+  log "ERROR: missing venv python at $VENV/bin/python"
+  exit 1
+fi
+export PATH="$VENV/bin:$PATH"
+export MLFLOW_TRACKING_URI="file:${QLIB_ROOT}/examples/mlruns"
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  log "Another update is running (lock: $LOCK_FILE); exit"
+  exit 0
+fi
+
+fetch_json() {
+  local url="$1" out="$2"
+  local mirrors=(
+    "$url"
+    "https://ghfast.top/${url}"
+    "https://mirror.ghproxy.com/${url}"
+  )
+  local m
+  for m in "${mirrors[@]}"; do
+    if curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$out" "$m"; then
+      if "$VENV/bin/python" -c "import json,sys; json.load(open(sys.argv[1]))" "$out" 2>/dev/null; then
+        echo "$m"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+download_file() {
+  local url="$1" out="$2"
+  local mirrors=(
+    "$url"
+    "https://ghfast.top/${url}"
+    "https://mirror.ghproxy.com/${url}"
+  )
+  local m
+  for m in "${mirrors[@]}"; do
+    log "download try: $m" >&2
+    if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 1800 -o "$out" "$m"; then
+      if [[ -s "$out" ]]; then
+        printf '%s\n' "$m"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+log "==== daily cn_data update start ===="
+API_URL="https://api.github.com/repos/chenditc/investment_data/releases/latest"
+REL_JSON="$WORKDIR/latest_release.json"
+if ! SRC="$(fetch_json "$API_URL" "$REL_JSON")"; then
+  log "ERROR: cannot fetch latest release metadata"
+  exit 1
+fi
+log "release metadata from: $SRC"
+
+TAG="$("$VENV/bin/python" - <<'PY' "$REL_JSON"
+import json, sys
+print(json.load(open(sys.argv[1]))["tag_name"])
+PY
+)"
+ASSET_URL="$("$VENV/bin/python" - <<'PY' "$REL_JSON"
+import json, sys
+d = json.load(open(sys.argv[1]))
+for a in d.get("assets", []):
+    if a.get("name") == "qlib_bin.tar.gz":
+        print(a["browser_download_url"])
+        break
+else:
+    raise SystemExit("qlib_bin.tar.gz not found in release assets")
+PY
+)"
+log "latest tag=$TAG"
+
+PREV=""
+[[ -f "$STATE_FILE" ]] && PREV="$(cat "$STATE_FILE")"
+if [[ "$FORCE" -eq 0 && "$PREV" == "$TAG" ]]; then
+  CAL_END=""
+  [[ -f "$CN_DATA/calendars/day.txt" ]] && CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
+  log "Already on tag=$TAG (calendar_end=$CAL_END); skip"
+  exit 0
+fi
+
+TAR="$WORKDIR/qlib_bin_${TAG}.tar.gz"
+rm -f "$TAR"
+if ! DL_SRC="$(download_file "$ASSET_URL" "$TAR")"; then
+  log "ERROR: download failed for $ASSET_URL"
+  exit 1
+fi
+log "downloaded via $DL_SRC size=$(du -h "$TAR" | awk '{print $1}')"
+
+# sanity: gzip header
+if ! gzip -t "$TAR" 2>/dev/null; then
+  log "ERROR: archive is not valid gzip"
+  exit 1
+fi
+
+TS="$(date '+%Y%m%d_%H%M%S')"
+BAK=""
+if [[ -d "$CN_DATA" ]]; then
+  BAK="$DATA_ROOT/cn_data.bak_$TS"
+  log "backup $CN_DATA -> $BAK"
+  mv "$CN_DATA" "$BAK"
+fi
+mkdir -p "$CN_DATA"
+log "extract into $CN_DATA"
+tar -zxf "$TAR" -C "$CN_DATA" --strip-components=1
+
+if [[ ! -f "$CN_DATA/calendars/day.txt" ]]; then
+  log "ERROR: extract missing calendars/day.txt; restoring backup"
+  rm -rf "$CN_DATA"
+  [[ -n "$BAK" ]] && mv "$BAK" "$CN_DATA"
+  exit 1
+fi
+
+CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
+log "calendar_end=$CAL_END"
+
+# prune old backups
+mapfile -t OLD_BAKS < <(ls -1dt "$DATA_ROOT"/cn_data.bak_* 2>/dev/null || true)
+if ((${#OLD_BAKS[@]} > KEEP_BACKUPS)); then
+  for ((i=KEEP_BACKUPS; i<${#OLD_BAKS[@]}; i++)); do
+    log "prune backup ${OLD_BAKS[$i]}"
+    rm -rf "${OLD_BAKS[$i]}"
+  done
+fi
+
+patch_yaml_end() {
+  local yaml="$1" end="$2"
+  [[ -f "$yaml" ]] || { log "WARN: missing yaml $yaml"; return 0; }
+  "$VENV/bin/python" - <<'PY' "$yaml" "$end"
+from pathlib import Path
+import re, sys
+path = Path(sys.argv[1])
+end = sys.argv[2]
+text = path.read_text(encoding="utf-8")
+# only bare end_time (not fit_end_time); use \g<> so dates like 2026...
+# are not parsed as octal backrefs (\220...)
+text2 = re.sub(r"(?m)^([ \t]*end_time:\s*)\d{4}-\d{2}-\d{2}", rf"\g<1>{end}", text)
+text2 = re.sub(
+    r"(test:\s*\[\s*\d{4}-\d{2}-\d{2})(?:\s*,\s*\d{4}-\d{2}-\d{2}\s*\]|\s*[^\]]*\])",
+    rf"\g<1>, {end}]",
+    text2,
+)
+if text2 != text:
+    path.write_text(text2, encoding="utf-8")
+    print(f"patched {path} -> end={end}")
+else:
+    print(f"no change {path}")
+PY
+}
+
+patch_yaml_end "$QRUN_YAML" "$CAL_END"
+patch_yaml_end "$STUDIO_YAML" "$CAL_END"
+
+echo "$TAG" > "$STATE_FILE"
+log "state updated: tag=$TAG"
+
+# keep last downloaded tar only for current tag
+find "$WORKDIR" -maxdepth 1 -name 'qlib_bin_*.tar.gz' ! -name "qlib_bin_${TAG}.tar.gz" -delete 2>/dev/null || true
+
+if [[ "$SKIP_QRUN" -eq 1 ]]; then
+  log "skip qrun (--data-only/--skip-qrun)"
+  log "==== done (data only) ===="
+  exit 0
+fi
+
+# Production pipeline (6 routes): ensemble/online + backfill + eval
+# Legacy single qrun kept as fallback if production pipeline fails.
+log "production_pipeline daily"
+if ! (
+  cd "$QLIB_ROOT/apps/studio"
+  export PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}"
+  export MLFLOW_TRACKING_URI="file:${QLIB_ROOT}/examples/mlruns"
+  "$VENV/bin/python" scripts/production_pipeline.py daily
+); then
+  log "WARN: production_pipeline failed; fallback qrun"
+  cd "$QLIB_ROOT/examples"
+  qrun "$QRUN_YAML"
+  (
+    cd "$QLIB_ROOT/apps/studio/backend"
+    export PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}"
+    "$VENV/bin/python" - <<'PY'
+from app.services.board_cache import cache_clear
+from app.services.prediction_tracker import backfill_prediction_outcomes, learning_stats
+cache_clear()
+print("backfill", backfill_prediction_outcomes())
+print("stats", learning_stats())
+PY
+  )
+fi
+log "==== done (data + production pipeline) ===="
