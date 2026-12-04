@@ -23,8 +23,16 @@ label:
   name: "RET5"
 
 # Capability #2 default dataset; train --dataset Alpha360 to switch
+# Item #12 RD-Agent: dig factors → factor_candidates → factor_gate (no auto handler mutate)
 capabilities:
   dataset: Alpha158
+  rdagent:
+    enabled: true
+    output_dir: /data/ai/qlib/apps/studio/storage/rdagent_outputs
+    default_scenario: fin_factor
+    loop_n: 1
+    step_n: 1
+    # Flow: rdagent fin_factor → harvest → factor_candidates.yaml → factor_gates → (optional) handler
   rolling_online:   # #1
     enabled: true
     rolling_step: 40
@@ -75,6 +83,7 @@ capabilities:
       test: ["2019-01-01", "2024-12-31"]
   nested:           # #9
     enabled: true
+    provider_1min: /data/ai/qlib/qlib_data/cn_data_1min
     backtest_days: 40
     topk: 30
     n_drop: 5
@@ -82,6 +91,9 @@ capabilities:
     risk_degree: 0.95
     trade_impact_limit: 0.05
     account: 100000000
+  factor_promote:   # route 5 → handler (manual)
+    enabled: true
+    use_promoted_handler: true
 
 # Route 3 / Capability #6: multi-model AverageEnsemble
 ensemble:

@@ -1,0 +1,158 @@
+"""Manual factor promotion: accepted_factors → promoted registry → handler extras.
+
+Promotion is explicit (never auto from gate alone). Training/rolling must opt in
+via capabilities.factor_promote.enabled / use_promoted_handler.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from app.services.production.common import dump_json, state_path
+from app.services.production.config import load_pipeline_config
+
+_LOOKAHEAD = re.compile(r"Ref\s*\(\s*\$\w+\s*,\s*-\d+", re.I)
+
+
+def promoted_path(cfg: dict[str, Any] | None = None) -> Path:
+    cfg = cfg or load_pipeline_config()
+    return state_path(cfg, "promoted_factors.yaml")
+
+
+def accepted_path(cfg: dict[str, Any] | None = None) -> Path:
+    cfg = cfg or load_pipeline_config()
+    return Path(cfg["paths"]["state_dir"]) / "accepted_factors.json"
+
+
+def load_promoted(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    path = promoted_path(cfg)
+    if not path.exists():
+        return {"version": 0, "factors": [], "updated_at": None}
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data.get("factors"), list):
+        data["factors"] = []
+    return data
+
+
+def load_extra_features(cfg: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """Extras for Alpha158Promoted — empty when promote disabled."""
+    cfg = cfg or load_pipeline_config()
+    caps = (cfg.get("capabilities") or {}).get("factor_promote") or {}
+    if caps.get("enabled") is False:
+        return []
+    if not caps.get("use_promoted_handler", True):
+        return []
+    out: list[dict[str, str]] = []
+    for f in load_promoted(cfg).get("factors") or []:
+        if not isinstance(f, dict):
+            continue
+        name, expr = f.get("name"), f.get("expression")
+        if isinstance(name, str) and isinstance(expr, str) and name and expr:
+            out.append({"name": name, "expression": expr})
+    return out
+
+
+def _reject_lookahead(expr: str) -> str | None:
+    if _LOOKAHEAD.search(expr or ""):
+        return "lookahead_ref_negative"
+    return None
+
+
+def promote_accepted_factors(
+    cfg: dict[str, Any] | None = None,
+    *,
+    names: list[str] | None = None,
+    all_accepted: bool = False,
+    reviewer: str = "studio",
+) -> dict[str, Any]:
+    """Promote passed gate rows into promoted_factors.yaml (manual confirm)."""
+    import json
+
+    cfg = cfg or load_pipeline_config()
+    ap = accepted_path(cfg)
+    if not ap.exists():
+        return {"ok": False, "error": "accepted_factors.json missing — run factor-gates first"}
+    accepted = json.loads(ap.read_text(encoding="utf-8"))
+    if not isinstance(accepted, list):
+        return {"ok": False, "error": "accepted_factors.json malformed"}
+
+    by_name = {str(r.get("name")): r for r in accepted if isinstance(r, dict) and r.get("passed")}
+    if all_accepted:
+        selected = list(by_name.values())
+    elif names:
+        selected = []
+        missing = []
+        for n in names:
+            if n in by_name:
+                selected.append(by_name[n])
+            else:
+                missing.append(n)
+        if missing:
+            return {
+                "ok": False,
+                "error": "names not in accepted passed set",
+                "missing": missing,
+                "accepted_names": sorted(by_name),
+            }
+    else:
+        return {"ok": False, "error": "pass names=[...] or all_accepted=True"}
+
+    existing = load_promoted(cfg)
+    by_expr = {
+        str(f.get("expression")): f
+        for f in existing.get("factors") or []
+        if isinstance(f, dict) and f.get("expression")
+    }
+    added: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for row in selected:
+        name = str(row.get("name") or "").strip()
+        expr = str(row.get("expression") or "").strip()
+        bad = _reject_lookahead(expr)
+        if bad:
+            skipped.append({"name": name, "reason": bad})
+            continue
+        if not name or not expr:
+            skipped.append({"name": name or "?", "reason": "empty"})
+            continue
+        if expr in by_expr:
+            skipped.append({"name": name, "reason": "already_promoted"})
+            continue
+        entry = {
+            "name": name,
+            "expression": expr,
+            "description": str(row.get("description") or ""),
+            "ic_mean": row.get("ic_mean"),
+            "icir": row.get("icir"),
+            "coverage": row.get("coverage"),
+            "gate_reason": row.get("reason"),
+            "promoted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "reviewer": reviewer,
+            "source": "accepted_factors",
+        }
+        existing.setdefault("factors", []).append(entry)
+        by_expr[expr] = entry
+        added.append(name)
+
+    existing["version"] = int(existing.get("version") or 0) + (1 if added else 0)
+    existing["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    existing["reviewer"] = reviewer
+    path = promoted_path(cfg)
+    path.write_text(yaml.safe_dump(existing, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    dump_json(
+        state_path(cfg, "last_factor_promote.json"),
+        {"ok": True, "added": added, "skipped": skipped, "n_total": len(existing["factors"]), "path": str(path)},
+    )
+    return {
+        "ok": True,
+        "added": added,
+        "skipped": skipped,
+        "n_total": len(existing["factors"]),
+        "promoted_path": str(path),
+        "version": existing["version"],
+    }

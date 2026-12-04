@@ -36,7 +36,8 @@ RDAGENT_LOGS_DIR = STORAGE_DIR / "logs" / "rdagent"
 RDAGENT_LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 RDAGENT_WORKING_DIR = PROJECT_ROOT
-RDAGENT_OUTPUT_DIR = PROJECT_ROOT / "log"
+RDAGENT_OUTPUT_DIR = STORAGE_DIR / "rdagent_outputs"
+RDAGENT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Keep market data on the /data volume (not the system disk home).
 DEFAULT_QLIB_DATA_PATH = str(QLIB_REPO_ROOT / "qlib_data" / "cn_data")

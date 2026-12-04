@@ -2,13 +2,14 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 from datetime import datetime
 from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from app.core.config import PROJECT_ROOT, RDAGENT_LOGS_DIR
+from app.core.config import PROJECT_ROOT, RDAGENT_LOGS_DIR, RDAGENT_OUTPUT_DIR
 from app.db.database import SessionLocal
 from app.db.models import Job
 from app.services.secret_sanitizer import sanitize_command_args, sanitize_text
@@ -125,13 +126,59 @@ def _validate_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
     return validated
 
 
-def _build_env(env_vars: dict[str, str]) -> dict[str, str]:
-    """Merge user-provided env vars on top of the current process environment.
+def _load_dotenv_file(env_path: Path) -> dict[str, str]:
+    """Parse a simple KEY=VALUE .env without exposing values to callers/logs."""
+    loaded: dict[str, str] = {}
+    if not env_path.is_file():
+        return loaded
+    try:
+        text = env_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return loaded
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if not key or key.upper() in _DANGEROUS_ENV_KEYS:
+            continue
+        loaded[key] = value
+    return loaded
+
+
+def _build_env(env_vars: dict[str, str], *, working_dir: Path | None = None) -> dict[str, str]:
+    """Merge dotenv + user env on top of the current process environment.
 
     Never logs or returns the merged dict — caller must not print it.
     """
     merged = os.environ.copy()
+    # Prefer Studio venv so subprocess finds `rdagent`.
+    venv_bin = Path(sys.executable).resolve().parent
+    conda_shim = PROJECT_ROOT / "scripts" / "bin"
+    # venv must come before conda shim so `python` resolves to the real interpreter.
+    path_parts = [str(venv_bin), str(conda_shim), merged.get("PATH", "")]
+    merged["PATH"] = os.pathsep.join(p for p in path_parts if p)
+    merged.setdefault("QLIB_VENV_BIN", str(venv_bin))
+    # RD-Agent FactorCoSTEER uses CondaConf(CONDA_DEFAULT_ENV); point at our shim/venv.
+    merged.setdefault("CONDA_DEFAULT_ENV", "studio")
+    # Factor code is executed via bare `python_bin` (default "python"); force venv interpreter.
+    merged.setdefault("FACTOR_CoSTEER_python_bin", str(venv_bin / "python"))
+    if working_dir is not None:
+        dotenv = _load_dotenv_file(working_dir / ".env")
+        merged.update(dotenv)
     merged.update(env_vars)
+    # LiteLLM openai/* embeddings read OPENAI_API_BASE / OPENAI_BASE_URL, not
+    # EMBEDDING_OPENAI_*. Chat uses deepseek/* + DEEPSEEK_API_KEY, so it is safe
+    # to point OpenAI client vars at the local embedding server.
+    emb_base = (merged.get("EMBEDDING_OPENAI_BASE_URL") or "").strip()
+    emb_key = (merged.get("EMBEDDING_OPENAI_API_KEY") or "").strip()
+    if emb_base:
+        merged["OPENAI_API_BASE"] = emb_base
+        merged["OPENAI_BASE_URL"] = emb_base
+        if emb_key:
+            merged["OPENAI_API_KEY"] = emb_key
     return merged
 
 
@@ -182,6 +229,13 @@ def start_rdagent_job(
     run_dir = _resolve_working_dir(working_dir)
 
     safe_args = _validate_extra_args(extra_args or [])
+    # Short-loop defaults for fin_factor to limit token burn when UI omits args.
+    if scenario == "fin_factor":
+        joined = " ".join(safe_args)
+        if "--loop-n" not in joined:
+            safe_args.extend(["--loop-n", "1"])
+        if "--step-n" not in joined:
+            safe_args.extend(["--step-n", "1"])
     safe_env = _validate_env_vars(env_vars or {})
 
     cmd: list[str] = ["rdagent", scenario]
@@ -216,7 +270,10 @@ def start_rdagent_job(
     log_file.flush()
 
     try:
-        process_env = _build_env(safe_env)
+        RDAGENT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        process_env = _build_env(safe_env, working_dir=run_dir)
+        # Keep RD-Agent artifacts under Studio storage when supported by env.
+        process_env.setdefault("RD_AGENT_SETTINGS_CACHE", str(RDAGENT_OUTPUT_DIR / ".cache"))
 
         process = subprocess.Popen(
             cmd,

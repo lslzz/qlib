@@ -9,8 +9,14 @@ import pandas as pd
 
 
 def ensure_qlib(cfg: dict[str, Any], provider_uri: str | dict | None = None) -> None:
+    import os
+
     import qlib
     from qlib.constant import REG_CN
+
+    mlflow_uri = (cfg.get("paths") or {}).get("mlflow_uri")
+    if mlflow_uri:
+        os.environ["MLFLOW_TRACKING_URI"] = str(mlflow_uri)
 
     uri = provider_uri if provider_uri is not None else cfg["paths"]["provider_uri"]
     qlib.init(provider_uri=uri, region=REG_CN)

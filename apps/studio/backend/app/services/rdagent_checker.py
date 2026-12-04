@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import sys
@@ -25,9 +26,19 @@ def _get_python_version() -> str:
 
 
 def _check_rdagent_installed() -> tuple[bool, str | None]:
-    """Check if the rdagent CLI exists on PATH and get its version."""
-    if not shutil.which("rdagent"):
-        return False, None
+    """Check if the rdagent CLI exists on PATH (or next to sys.executable)."""
+    found = shutil.which("rdagent")
+    if not found:
+        sibling = Path(sys.executable).resolve().parent / "rdagent"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            found = str(sibling)
+    if not found:
+        # Package import is enough for Studio; CLI may still be launched via venv python -m.
+        try:
+            ver = version("rdagent")
+            return True, ver
+        except PackageNotFoundError:
+            return False, None
 
     try:
         return True, version("rdagent")
@@ -164,9 +175,15 @@ def check_rdagent_status(
             "Ensure at least OPENAI_API_KEY or CHAT_MODEL is set."
         )
 
-    # 8. Output directory
+    # 8. Output directory (auto-create Studio default)
     resolved_output_dir = _resolve_path(output_dir or RDAGENT_OUTPUT_DIR, project_root)
+    try:
+        resolved_output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     output_dir_exists = _check_output_dir(resolved_output_dir)
+    if not output_dir_exists:
+        warnings.append(f"RD-Agent output directory missing: {resolved_output_dir}")
 
     ready = rdagent_installed and docker_available and env_file_exists and llm_config_detected
 
@@ -200,7 +217,12 @@ def run_health_check() -> dict:
     """
     warnings: list[str] = []
 
-    if not shutil.which("rdagent"):
+    rdagent_bin = shutil.which("rdagent")
+    if not rdagent_bin:
+        sibling = Path(sys.executable).resolve().parent / "rdagent"
+        if sibling.is_file():
+            rdagent_bin = str(sibling)
+    if not rdagent_bin:
         warnings.append("RD-Agent is not installed. Install with: pip install rdagent")
         return {
             "success": False,
@@ -212,7 +234,7 @@ def run_health_check() -> dict:
 
     try:
         result = subprocess.run(
-            ["rdagent", "health_check", "--no-check-env"],
+            [rdagent_bin, "health_check", "--no-check-env"],
             capture_output=True,
             text=True,
             timeout=30,

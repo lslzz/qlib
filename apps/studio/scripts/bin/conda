@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Minimal conda shim so RD-Agent CondaConf can resolve PATH against the Studio venv.
+# Real Miniconda is not required for LocalEnv factor runs when this shim is first on PATH.
+set -euo pipefail
+
+VENV_BIN="${QLIB_VENV_BIN:-/data/ai/qlib/.venv/bin}"
+ENV_NAME_DEFAULT="${CONDA_DEFAULT_ENV:-studio}"
+
+_cmd="${1:-}"
+shift || true
+
+case "${_cmd}" in
+  run)
+    env_name="${ENV_NAME_DEFAULT}"
+    passthrough=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -n|--name)
+          env_name="${2:-$ENV_NAME_DEFAULT}"
+          shift 2 || true
+          ;;
+        --no-capture-output)
+          shift || true
+          ;;
+        *)
+          passthrough+=("$1")
+          shift || true
+          ;;
+      esac
+    done
+    if [[ ${#passthrough[@]} -eq 0 ]]; then
+      echo "conda shim: missing command" >&2
+      exit 2
+    fi
+    if [[ "${passthrough[0]}" == "env" ]]; then
+      # Emulate `conda run -n X env` used by CondaConf._update_bin_path
+      PATH_VALUE="${VENV_BIN}:${PATH:-}"
+      echo "PATH=${PATH_VALUE}"
+      exit 0
+    fi
+    export PATH="${VENV_BIN}:${PATH:-}"
+    exec "${passthrough[@]}"
+    ;;
+  info|env|list|--version|version)
+    echo "conda shim 0.1 (Studio) env=${ENV_NAME_DEFAULT} venv=${VENV_BIN}"
+    exit 0
+    ;;
+  *)
+    echo "conda shim: unsupported command '${_cmd}'" >&2
+    exit 0
+    ;;
+esac

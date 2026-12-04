@@ -23,6 +23,8 @@ def _manager_path(cfg: dict[str, Any]) -> Path:
 
 
 def _build_rolling_task(cfg: dict[str, Any], end: str) -> dict[str, Any]:
+    from app.services.production.factor_promote import load_extra_features
+
     caps = cfg.get("capabilities", {}).get("rolling_online") or {}
     segs = caps.get("segments") or cfg["segments"]
     train = tuple(segs["train"] if isinstance(segs["train"], (list, tuple)) else segs["train"])
@@ -51,24 +53,41 @@ def _build_rolling_task(cfg: dict[str, Any], end: str) -> dict[str, Any]:
             "subsample": 0.8,
         },
     }
+    extras = load_extra_features(cfg)
+    if extras:
+        handler_conf: dict[str, Any] = {
+            "class": "Alpha158Promoted",
+            "module_path": "app.services.production.handlers",
+            "kwargs": {
+                "start_time": handler_start,
+                "end_time": end,
+                "fit_start_time": train[0],
+                "fit_end_time": train[1],
+                "instruments": market,
+                "label": ([label_expr], [label_name]),
+                "extra_features": extras,
+            },
+        }
+    else:
+        handler_conf = {
+            "class": caps.get("handler_class") or "Alpha158",
+            "module_path": "qlib.contrib.data.handler",
+            "kwargs": {
+                "start_time": handler_start,
+                "end_time": end,
+                "fit_start_time": train[0],
+                "fit_end_time": train[1],
+                "instruments": market,
+                "label": ([label_expr], [label_name]),
+            },
+        }
     return {
         "model": model_conf,
         "dataset": {
             "class": "DatasetH",
             "module_path": "qlib.data.dataset",
             "kwargs": {
-                "handler": {
-                    "class": caps.get("handler_class") or "Alpha158",
-                    "module_path": "qlib.contrib.data.handler",
-                    "kwargs": {
-                        "start_time": handler_start,
-                        "end_time": end,
-                        "fit_start_time": train[0],
-                        "fit_end_time": train[1],
-                        "instruments": market,
-                        "label": ([label_expr], [label_name]),
-                    },
-                },
+                "handler": handler_conf,
                 "segments": {"train": train, "valid": valid, "test": test},
             },
         },
@@ -112,26 +131,30 @@ def first_train(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     manager, exp_name, rolling_step, task = _make_manager(cfg, end)
     manager.first_train()
     # first_train does not prepare signals; mirror OnlineManager.routine's last step
+    prepare_error = None
     try:
         manager.prepare_signals()
-    except Exception:
-        pass
+    except Exception as e:
+        prepare_error = str(e)
     signals = manager.get_signals()
     if signals is None:
         try:
             signals = manager.get_collector()()
-        except Exception:
+        except Exception as e:
+            prepare_error = prepare_error or str(e)
             signals = None
     path = _manager_path(cfg)
     manager.to_pickle(str(path))
     published = _publish_signals(cfg, signals, source="rolling_online.first_train")
     out = {
+        "ok": bool(published.get("ok")),
         "action": "first_train",
         "experiment_name": exp_name,
         "rolling_step": rolling_step,
         "calendar_end": end,
         "manager_path": str(path),
         "published": published,
+        "prepare_error": prepare_error,
         "task_segments": task["dataset"]["kwargs"]["segments"],
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -149,22 +172,27 @@ def routine(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         return first_train(cfg)
     manager = OnlineManager.load(str(path))
     manager.routine()
+    prepare_error = None
     signals = manager.get_signals()
     if signals is None:
         try:
             manager.prepare_signals()
             signals = manager.get_signals()
-        except Exception:
+        except Exception as e:
+            prepare_error = str(e)
             try:
                 signals = manager.get_collector()()
-            except Exception:
+            except Exception as e2:
+                prepare_error = f"{prepare_error}; {e2}"
                 signals = None
     manager.to_pickle(str(path))
     published = _publish_signals(cfg, signals, source="rolling_online.routine")
     out = {
+        "ok": bool(published.get("ok")),
         "action": "routine",
         "manager_path": str(path),
         "published": published,
+        "prepare_error": prepare_error,
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     dump_json(state_path(cfg, "last_rolling_online.json"), out)

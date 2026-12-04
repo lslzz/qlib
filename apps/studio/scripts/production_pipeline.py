@@ -17,6 +17,10 @@ Examples:
   python production_pipeline.py nested
   python production_pipeline.py capabilities
   python production_pipeline.py verify-all
+  python production_pipeline.py rdagent-import [--seed]
+  python production_pipeline.py rdagent-fin-factor
+  python production_pipeline.py factor-promote --all
+  python production_pipeline.py factor-promote neg_turn_z
 """
 
 from __future__ import annotations
@@ -61,6 +65,12 @@ def main(argv: list[str] | None = None) -> int:
         _print(get_production_status(cfg))
     elif cmd in {"factor-gates", "factors"}:
         _print(run_factor_gates(cfg))
+    elif cmd in {"factor-promote", "promote"}:
+        from app.services.production.factor_promote import promote_accepted_factors
+
+        names = [a for a in argv[1:] if not a.startswith("-")]
+        all_accepted = any(a in {"--all", "--all-accepted", "all"} for a in argv[1:])
+        _print(promote_accepted_factors(cfg, names=names or None, all_accepted=all_accepted))
     elif cmd == "train":
         dataset = None
         if len(argv) > 1 and argv[1] not in {"--", "-h"}:
@@ -105,6 +115,26 @@ def main(argv: list[str] | None = None) -> int:
         _print(run_nested(cfg, mode=mode))
     elif cmd == "capabilities":
         _print(run_capabilities_bundle(cfg))
+    elif cmd in {"rdagent-import", "rdagent_import"}:
+        from app.services.production.rdagent_import import import_rdagent_factors
+
+        seed = any(a in {"--seed", "--seed-if-empty", "seed"} for a in argv[1:])
+        _print(import_rdagent_factors(cfg, seed_if_empty=seed or True, run_gates=True))
+    elif cmd in {"rdagent-fin-factor", "rdagent_fin_factor", "fin_factor"}:
+        from app.db.database import SessionLocal
+        from app.services.rdagent_runner import start_rdagent_job
+
+        db = SessionLocal()
+        try:
+            job = start_rdagent_job(
+                db,
+                scenario="fin_factor",
+                working_dir=".",
+                extra_args=["--loop-n", "1", "--step-n", "1"],
+            )
+            _print({"ok": True, "job_id": job.id, "status": job.status, "log_path": job.log_path})
+        finally:
+            db.close()
     elif cmd == "verify-all":
         # Sequential smoke of capabilities 1-9 (may take long).
         results: dict = {"started": True}

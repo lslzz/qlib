@@ -190,3 +190,45 @@ def production_run_nested(mode: str = Query("auto")):
         return ProductionRunResponse(ok=True, result=run_nested(load_pipeline_config(), mode=mode))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@router.post("/production/run/rdagent-import", response_model=ProductionRunResponse)
+def production_run_rdagent_import(
+    seed_if_empty: bool = Query(True, description="无产出时写入 seed factors 再门控"),
+):
+    """Harvest RD-Agent factors → factor_candidates → factor_gate (no handler mutate)."""
+    try:
+        from app.services.production.rdagent_import import import_rdagent_factors
+
+        return ProductionRunResponse(
+            ok=True,
+            result=import_rdagent_factors(load_pipeline_config(), seed_if_empty=seed_if_empty),
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@router.post("/production/run/factor-promote", response_model=ProductionRunResponse)
+def production_run_factor_promote(
+    names: str | None = Query(None, description="逗号分隔因子名；空则需 all_accepted=true"),
+    all_accepted: bool = Query(False, description="晋升全部 passed 门控因子"),
+    reviewer: str = Query("studio"),
+):
+    """Manual promote: accepted_factors → promoted_factors.yaml → Alpha158Promoted."""
+    try:
+        from app.services.production.factor_promote import promote_accepted_factors
+
+        name_list = [x.strip() for x in (names or "").split(",") if x.strip()] or None
+        result = promote_accepted_factors(
+            load_pipeline_config(),
+            names=name_list,
+            all_accepted=all_accepted,
+            reviewer=reviewer,
+        )
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result)
+        return ProductionRunResponse(ok=True, result=result)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e

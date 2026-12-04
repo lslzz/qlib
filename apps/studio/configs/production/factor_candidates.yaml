@@ -1,15 +1,49 @@
-# Candidate factors for Route 5 gate evaluation.
-# Only expressions that pass IC gates should be promoted into handlers.
 factors:
-  - name: mom_20
-    expression: "Ref($close, -1) / Ref($close, 20) - 1"
-    description: "20日动量（近收/20日前）"
-  - name: vol_ratio_5
-    expression: "$volume / Mean($volume, 5)"
-    description: "5日量比"
-  - name: ma_bias_5
-    expression: "$close / Mean($close, 5) - 1"
-    description: "相对MA5偏离"
-  - name: amihud_20
-    expression: "Mean(Abs($close/Ref($close,1)-1)/($amount+1e-12), 20)"
-    description: "20日Amihud非流动性近似"
+- name: mom_20
+  expression: Ref($close, -1) / Ref($close, 20) - 1
+  description: 20日动量（近收/20日前）
+- name: vol_ratio_5
+  expression: $volume / Mean($volume, 5)
+  description: 5日量比
+- name: ma_bias_5
+  expression: $close / Mean($close, 5) - 1
+  description: 相对MA5偏离
+- name: amihud_20
+  expression: Mean(Abs($close/Ref($close,1)-1)/($amount+1e-12), 20)
+  description: 20日Amihud非流动性近似
+- name: rd_mom_10
+  expression: Ref($close, -1) / Ref($close, 10) - 1
+  description: 10日动量
+  source: rdagent_seed:factors.json
+- name: rd_vol_z_20
+  expression: ($volume - Mean($volume, 20)) / (Std($volume, 20) + 1e-12)
+  description: 20日成交量zscore
+  source: rdagent_seed:factors.json
+- name: rd_range_5
+  expression: Mean(($high - $low) / ($close + 1e-12), 5)
+  description: 5日均振幅
+  source: rdagent_seed:factors.json
+- name: rd_vwap_bias_5
+  expression: $close / (Sum($amount, 5) / (Sum($volume, 5) + 1e-12) + 1e-12) - 1
+  description: 相对5日近似VWAP偏离
+  source: rdagent_seed:factors.json
+- name: mom_5d
+  expression: $close / Ref($close, 5) - 1
+  description: '[Momentum Factor] 5-day price momentum from RD-Agent job6'
+  source: rdagent:live_job6_20261203174734/factors.json
+- name: mom_10d
+  expression: $close / Ref($close, 10) - 1
+  description: '[Momentum Factor] 10-day price momentum from RD-Agent job6'
+  source: rdagent:live_job6_20261203174734/factors.json
+- name: mom_20d
+  expression: $close / Ref($close, 20) - 1
+  description: '[Momentum Factor] 20-day price momentum from RD-Agent job6'
+  source: rdagent:live_job6_20261203174734/factors.json
+- name: neg_turn_z
+  expression: 0-($volume-Mean($volume, 20))/(Std($volume, 20)+1e-12)
+  description: 负向20日成交量zscore（门控筛选通过）
+  source: studio_screen
+- name: vol_expand_20
+  expression: Mean($volume, 20)/(Mean($volume, 5)+1e-12)
+  description: 相对5日的20日量能扩张（vol_shrink 取反）
+  source: studio_screen

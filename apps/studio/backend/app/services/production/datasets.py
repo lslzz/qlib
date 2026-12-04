@@ -19,6 +19,8 @@ def build_handler_dataset(
     from qlib.data.dataset import DatasetH
 
     from app.services.production.common import calendar_end, ensure_qlib
+    from app.services.production.factor_promote import load_extra_features
+    from app.services.production.handlers import Alpha158Promoted
 
     ensure_qlib(cfg)
     end = end or calendar_end(cfg["paths"]["provider_uri"])
@@ -29,20 +31,41 @@ def build_handler_dataset(
     label_name = cfg["label"].get("name") or "LABEL0"
     segs = cfg["segments"]
     handler_start = segs["train"][0]
+    extras = load_extra_features(cfg)
     if kind.lower() in {"alpha360", "360"}:
         cls = Alpha360
         kind_name = "Alpha360"
+        handler = cls(
+            instruments=market,
+            start_time=handler_start,
+            end_time=end,
+            fit_start_time=segs["train"][0],
+            fit_end_time=segs["train"][1],
+            label=([label_expr], [label_name]),
+        )
+    elif extras:
+        cls = Alpha158Promoted
+        kind_name = "Alpha158Promoted"
+        handler = cls(
+            instruments=market,
+            start_time=handler_start,
+            end_time=end,
+            fit_start_time=segs["train"][0],
+            fit_end_time=segs["train"][1],
+            label=([label_expr], [label_name]),
+            extra_features=extras,
+        )
     else:
         cls = Alpha158
         kind_name = "Alpha158"
-    handler = cls(
-        instruments=market,
-        start_time=handler_start,
-        end_time=end,
-        fit_start_time=segs["train"][0],
-        fit_end_time=segs["train"][1],
-        label=([label_expr], [label_name]),
-    )
+        handler = cls(
+            instruments=market,
+            start_time=handler_start,
+            end_time=end,
+            fit_start_time=segs["train"][0],
+            fit_end_time=segs["train"][1],
+            label=([label_expr], [label_name]),
+        )
     dataset = DatasetH(
         handler=handler,
         segments={
@@ -56,6 +79,7 @@ def build_handler_dataset(
         "handler_class": kind_name,
         "end": end,
         "instruments": market,
+        "extra_features": [e["name"] for e in extras] if kind_name == "Alpha158Promoted" else [],
         "segments": {
             "train": list(segs["train"]),
             "valid": list(segs["valid"]),

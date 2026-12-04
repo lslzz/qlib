@@ -73,10 +73,16 @@ def run_hyperparam(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         optimize_kwargs["timeout"] = int(timeout)
     study.optimize(objective, **optimize_kwargs)
 
+    from collections import Counter
+
+    status_counts = Counter(t.state.name for t in study.trials)
     best = {
         "study_name": study_name,
         "dataset": dataset_kind,
         "n_trials": len(study.trials),
+        "n_trials_requested": n_trials,
+        "trial_status": dict(status_counts),
+        "n_complete": int(status_counts.get("COMPLETE", 0)),
         "best_value": study.best_value,
         "best_params": study.best_params,
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

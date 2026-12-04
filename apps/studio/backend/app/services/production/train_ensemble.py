@@ -92,13 +92,17 @@ def train_and_publish(
             mod = importlib.import_module(spec["module_path"])
             cls = getattr(mod, spec["class"])
             kwargs = dict(spec.get("kwargs") or {})
-            # Alpha158 DNN needs matching input dim
+            # DNN input dim must match handler feature width (Alpha158 / Promoted / 360)
             if spec["class"] == "DNNModelPytorch":
                 pt = dict(kwargs.get("pt_model_kwargs") or {})
                 if kind.lower() in {"alpha360", "360"}:
                     pt["input_dim"] = 360
                 else:
-                    pt["input_dim"] = 158
+                    try:
+                        feat_df = dataset.prepare("train", col_set="feature", data_key="infer")
+                        pt["input_dim"] = int(feat_df.shape[1])
+                    except Exception:
+                        pt["input_dim"] = 158 + len(built.get("extra_features") or [])
                 kwargs["pt_model_kwargs"] = pt
                 kwargs.setdefault("GPU", -1)
                 # torch>=2.6 defaults weights_only=True; qlib checkpoint load needs False
@@ -170,6 +174,8 @@ def train_and_publish(
         "asof": asof,
         "calendar_end": end,
         "dataset": kind,
+        "handler_class": built.get("handler_class"),
+        "extra_features": built.get("extra_features") or [],
         "label": cfg["label"],
         "trained_models": trained,
         "skipped_models": skipped,
@@ -180,6 +186,12 @@ def train_and_publish(
         "n_tradeable_rows": int(len(ens_tradeable)),
         "signal_path": str(out),
     }
+    # Stamp current train evidence even if process later overwrites signal meta elsewhere.
+    meta["feature_dim_hint"] = (
+        360
+        if str(kind).lower() in {"alpha360", "360"}
+        else 158 + len(meta["extra_features"])
+    )
     signal_meta_path(cfg).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     state = Path(cfg["paths"]["state_dir"]) / "last_train.json"
     state.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -47,6 +47,9 @@ build/
 *.log
 logs/
 catboost_info/
+git_ignore_folder/
+prompt_cache.db
+prompt_cache.db-*
 
 # Test and browser artifacts
 .pytest_cache/
@@ -57,3 +60,7 @@ htmlcov/
 
 # Zip files
 *.zip
+
+# Runtime scratch
+pickle_cache/
+log/
