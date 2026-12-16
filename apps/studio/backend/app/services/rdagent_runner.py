@@ -238,7 +238,15 @@ def start_rdagent_job(
             safe_args.extend(["--step-n", "1"])
     safe_env = _validate_env_vars(env_vars or {})
 
-    cmd: list[str] = ["rdagent", scenario]
+    # Prefer the Studio venv entrypoint so jobs work even when PATH is thin.
+    # Do not resolve() sys.executable: uv venv python may point at a shared CPython
+    # directory that does not contain console scripts like `rdagent`.
+    candidates = [
+        Path(sys.prefix) / "bin" / "rdagent",
+        Path(sys.executable).parent / "rdagent",
+    ]
+    rdagent_bin = next((str(p) for p in candidates if p.is_file()), "rdagent")
+    cmd: list[str] = [rdagent_bin, scenario]
     cmd.extend(safe_args)
 
     job = Job(

@@ -15,6 +15,10 @@ from app.services.production.factor_gate import run_factor_gates
 from app.services.production.online import run_online_step
 
 
+def _evolve_enabled(cfg: dict[str, Any]) -> bool:
+    return bool((cfg.get("evolution") or {}).get("enabled", True))
+
+
 def _read_json(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
@@ -67,6 +71,24 @@ def get_production_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     # Prefer dedicated soft_topk file; fall back if portfolio bundle already embeds it.
     if soft_topk is None and isinstance(portfolio.get("soft_topk"), dict):
         soft_topk = portfolio.get("soft_topk")
+    if isinstance(soft_topk, dict) and not (soft_topk.get("holdings") or {}).get("holdings"):
+        try:
+            import pickle
+            from app.services.production.portfolio_run import latest_holdings
+
+            pos_path = report / "portfolio_soft_topk" / "positions.pkl"
+            if pos_path.exists():
+                with pos_path.open("rb") as f:
+                    soft_topk = {
+                        **soft_topk,
+                        "holdings": latest_holdings(pickle.load(f), cfg, resolve_names=False),
+                    }
+        except Exception:
+            pass
+    hyper = _read_json(state / "last_hyperparam.json") or {}
+    applied = _read_json(state / "applied_lgb_kwargs.json")
+    if applied:
+        hyper = {**hyper, "ok": True, "applied": applied}
     return {
         "roles": cfg.get("roles") or {},
         "label": cfg.get("label") or {},
@@ -86,7 +108,9 @@ def get_production_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "rolling_online": _read_json(state / "last_rolling_online.json"),
             "soft_topk": soft_topk,
             "portfolio": portfolio or None,
-            "hyperparam": _read_json(state / "last_hyperparam.json"),
+            "hyperparam": hyper or None,
+            "signal_challengers": _read_json(state / "last_signal_challengers.json"),
+            "label_ab": _read_json(state / "last_label_ab.json"),
             "interpret": _read_json(state / "last_interpret.json"),
             "official_report": official,
             "dynamic_bench": _read_json(state / "last_dynamic_bench.json"),
@@ -95,6 +119,13 @@ def get_production_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "train": _read_json(state / "last_train.json"),
             "rdagent_import": _read_json(state / "last_rdagent_import.json"),
             "factor_promote": _read_json(state / "last_factor_promote.json"),
+            "evolution": (
+                __import__(
+                    "app.services.production.evolve", fromlist=["evolution_status"]
+                ).evolution_status(cfg)
+                if _evolve_enabled(cfg)
+                else {"enabled": False}
+            ),
             "snapshot_1_9": _read_json(state / "capabilities_1_9_status.json"),
         },
         "config_path": str(Path(__file__).resolve().parents[4] / "configs" / "production" / "pipeline.yaml"),
@@ -102,8 +133,13 @@ def get_production_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def run_daily(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Route 1+2+3+4 (+ rolling online when preferred)."""
+    """Route 1+2+3+4 + champion/challenger evolution (Online Serving–style)."""
     cfg = cfg or load_pipeline_config()
+    if _evolve_enabled(cfg):
+        from app.services.production.evolve import run_evolve_daily
+
+        return run_evolve_daily(cfg)
+
     steps: dict[str, Any] = {"started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     steps["online"] = run_online_step(cfg)
     if cfg.get("loop", {}).get("backfill_on_daily", True):
@@ -125,7 +161,7 @@ def run_daily(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def run_weekly_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Route 1+5+6: full eval + factor gates + roles snapshot."""
+    """Route 1+5+6: full eval + factor gates + auto-promote + roles snapshot."""
     cfg = cfg or load_pipeline_config()
     report: dict[str, Any] = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -140,6 +176,26 @@ def run_weekly_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         report["factor_gates"] = run_factor_gates(cfg)
     except Exception as e:
         report["factor_gates_error"] = str(e)
+    if _evolve_enabled(cfg) and (cfg.get("evolution") or {}).get("auto_factor_promote", True):
+        try:
+            from app.services.production.evolve import auto_promote_factors
+
+            report["auto_factor_promote"] = auto_promote_factors(cfg)
+        except Exception as e:
+            report["auto_factor_promote_error"] = str(e)
+    if (cfg.get("capabilities") or {}).get("rdagent", {}).get("enabled") and (
+        cfg.get("evolution") or {}
+    ).get("weekly_rdagent_import", True):
+        try:
+            from app.services.production.rdagent_import import import_rdagent_factors
+
+            report["rdagent_import"] = import_rdagent_factors(cfg, seed_if_empty=True, run_gates=True)
+            if _evolve_enabled(cfg) and (cfg.get("evolution") or {}).get("auto_factor_promote", True):
+                from app.services.production.evolve import auto_promote_factors
+
+                report["auto_factor_promote_after_rd"] = auto_promote_factors(cfg)
+        except Exception as e:
+            report["rdagent_import_error"] = str(e)
     report["learning"] = learning_stats()
     report["signal_meta"] = _read_json(signal_meta_path(cfg)) or {}
     path = Path(cfg["paths"]["report_dir"]) / "weekly_report.json"
@@ -151,10 +207,35 @@ def run_capabilities_bundle(cfg: dict[str, Any] | None = None) -> dict[str, Any]
     """Run capabilities 3/5/7 (+ nested) that depend on an existing signal — weekly refresh."""
     cfg = cfg or load_pipeline_config()
     out: dict[str, Any] = {"started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    from app.services.production.challengers import run_signal_challengers
+    from app.services.production.dynamic_bench import run_dynamic_bench
+    from app.services.production.hyperparam import apply_best_hyperparams, run_hyperparam
     from app.services.production.interpret import run_interpret
+    from app.services.production.label_ab import run_label_ab
     from app.services.production.nested_day import run_nested
     from app.services.production.official_report import run_official_report
     from app.services.production.portfolio_run import run_portfolio
+    from app.services.production.train_ensemble import train_alpha360
+
+    evo = cfg.get("evolution") or {}
+    last_hp = _read_json(Path(cfg["paths"]["state_dir"]) / "last_hyperparam.json") or {}
+    stale_hp = True
+    try:
+        finished = str(last_hp.get("finished_at") or "")[:10]
+        if finished:
+            from pandas import Timestamp
+
+            stale_hp = (Timestamp(datetime.now().date()) - Timestamp(finished)).days > 14
+    except Exception:
+        stale_hp = True
+    try:
+        out["hyperparam"] = run_hyperparam(cfg) if stale_hp else apply_best_hyperparams(cfg)
+    except Exception as e:
+        out["hyperparam_error"] = str(e)
+        try:
+            out["hyperparam_apply"] = apply_best_hyperparams(cfg)
+        except Exception as e2:
+            out["hyperparam_apply_error"] = str(e2)
 
     try:
         out["portfolio"] = run_portfolio(cfg, mode="all")
@@ -172,6 +253,25 @@ def run_capabilities_bundle(cfg: dict[str, Any] | None = None) -> dict[str, Any]
         out["nested"] = run_nested(cfg, mode="day")
     except Exception as e:
         out["nested_error"] = str(e)
+    if evo.get("weekly_alpha360_challenger", True):
+        try:
+            out["alpha360"] = train_alpha360(cfg, publish=False)
+        except Exception as e:
+            out["alpha360_error"] = str(e)
+    if evo.get("weekly_dynamic_bench", True):
+        try:
+            out["dynamic_bench"] = run_dynamic_bench(cfg, mode="all")
+        except Exception as e:
+            out["dynamic_bench_error"] = str(e)
+    if evo.get("weekly_label_ab", True):
+        try:
+            out["label_ab"] = run_label_ab(cfg)
+        except Exception as e:
+            out["label_ab_error"] = str(e)
+    try:
+        out["signal_challengers"] = run_signal_challengers(cfg)
+    except Exception as e:
+        out["signal_challengers_error"] = str(e)
     out["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     Path(cfg["paths"]["state_dir"]).joinpath("last_capabilities_bundle.json").write_text(
         json.dumps(out, ensure_ascii=False, indent=2, default=str),

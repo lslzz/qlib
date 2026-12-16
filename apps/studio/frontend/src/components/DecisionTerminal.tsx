@@ -262,8 +262,8 @@ export default function DecisionTerminal() {
 
       {data.warnings.length > 0 && (
         <div className="terminal-panel p-4 text-xs text-tertiary space-y-1">
-          {data.warnings.map((w) => (
-            <div key={w}>⚠ {w}</div>
+          {data.warnings.map((w, i) => (
+            <div key={`${i}-${w}`}>{w}</div>
           ))}
         </div>
       )}

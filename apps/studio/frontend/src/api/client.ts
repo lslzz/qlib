@@ -29,6 +29,7 @@ import type {
   LeaderBoardResponse,
   FocusBoardResponse,
   ProductionStatus,
+  StockSearchResponse,
   WatchlistItem,
   RDagentStatusResponse,
   RDagentStartRequest,
@@ -270,6 +271,19 @@ export async function fetchLeaderBoard(
   const qs = new URLSearchParams({ topk: String(topk) });
   if (refresh) qs.set("refresh", "1");
   return request<LeaderBoardResponse>(`${BASE}/decision/leaders?${qs}`);
+}
+
+export async function searchStocks(
+  q: string,
+  limit = 8,
+  tradeableOnly = true,
+): Promise<StockSearchResponse> {
+  const qs = new URLSearchParams({
+    q,
+    limit: String(limit),
+    tradeable_only: tradeableOnly ? "true" : "false",
+  });
+  return request<StockSearchResponse>(`${BASE}/stocks/search?${qs}`);
 }
 
 export async function fetchWatchlist(tag?: string): Promise<WatchlistItem[]> {

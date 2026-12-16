@@ -1,5 +1,7 @@
 export const en = {
   // Navigation
+  'nav.desk': 'Decision Desk',
+  'nav.lab': 'Lab',
   'nav.decision': 'Decision Terminal',
   'nav.leaders': 'Leader Board',
   'nav.focus': 'Watch Focus',
@@ -12,6 +14,8 @@ export const en = {
   'nav.models': 'Models',
   'nav.systemSettings': 'System Settings',
 
+  'desk.title': 'Decision Desk',
+  'desk.subtitle': 'Leaders · watch diagnosis · Qlib signal pulse',
   'decision.title': 'Multi-Factor Decision Terminal',
   'decision.subtitle': 'Latest run · excess return · TopK candidates',
   'leaders.title': 'Hot Leader Trend Board',
@@ -282,6 +286,8 @@ export type Language = 'en' | 'zh-CN';
 
 export const zhCN: Record<TranslationKey, string> = {
   // Navigation
+  'nav.desk': '决策台',
+  'nav.lab': '实验室',
   'nav.decision': '研究决策',
   'nav.leaders': '龙头看板',
   'nav.focus': '特别关注',
@@ -294,6 +300,8 @@ export const zhCN: Record<TranslationKey, string> = {
   'nav.models': '模型',
   'nav.systemSettings': '系统设置',
 
+  'desk.title': '今日决策台',
+  'desk.subtitle': '龙头 · 自选诊断 · Qlib 信号脉搏',
   'decision.title': '多因子策略研究终端',
   'decision.subtitle': '最新一次运行 · 超额收益 · TopK 候选',
   'leaders.title': '热点龙头趋势看板',

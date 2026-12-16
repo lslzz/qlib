@@ -17,6 +17,33 @@ from app.services.production.common import (
     state_path,
 )
 from app.services.production.config import load_pipeline_config
+from app.services.production.universe import filter_pred_tradeable
+
+
+def _pred_for_backtest(cfg: dict[str, Any], start: str, end: str) -> pd.DataFrame:
+    """Tradeable signal only; drop names with any NaN/$None close in the window.
+
+    SoftTopk order valuation crashes when a held name has deal_price None
+    (qlib Exchange.calculate_amount_position_value with only_tradable=False).
+    """
+    pred = filter_pred_tradeable(load_signal_pred(cfg), cfg)
+    if not isinstance(pred.index, pd.MultiIndex) or "instrument" not in (pred.index.names or []):
+        return pred
+    from qlib.data import D
+
+    instruments = sorted({str(x) for x in pred.index.get_level_values("instrument")})
+    if not instruments:
+        return pred
+    close = D.features(instruments, ["$close"], start_time=start, end_time=end)
+    if close is None or close.empty:
+        return pred
+    bad = close["$close"].isna().groupby(level="instrument").any()
+    bad_inst = {str(i) for i, flag in bad.items() if bool(flag)}
+    if not bad_inst:
+        return pred
+    keep = [inst not in bad_inst for inst in pred.index.get_level_values("instrument")]
+    out = pred.loc[keep]
+    return out
 
 
 def riskdata_root(cfg: dict[str, Any]) -> Path:
@@ -108,6 +135,60 @@ def _backtest_window(cfg: dict[str, Any], pred: pd.DataFrame) -> tuple[str, str]
     return "2025-01-01", cal_end
 
 
+def latest_holdings(
+    positions: Any,
+    cfg: dict[str, Any],
+    *,
+    topn: int = 15,
+    resolve_names: bool = True,
+) -> dict[str, Any]:
+    """Extract latest SoftTopk/EI holdings for the decision desk (main-board only)."""
+    from app.services.production.universe import is_tradeable
+
+    if not isinstance(positions, dict) or not positions:
+        return {"asof": None, "holdings": []}
+    last = sorted(positions.keys())[-1]
+    pos = positions[last]
+    raw = getattr(pos, "position", None)
+    if raw is None and isinstance(pos, dict):
+        raw = pos.get("position") or pos
+    if not isinstance(raw, dict):
+        return {"asof": str(pd.Timestamp(last).date()), "holdings": []}
+    rows: list[dict[str, Any]] = []
+    for inst, info in raw.items():
+        if inst in {"cash", "now_account_value"} or not isinstance(info, dict):
+            continue
+        if not is_tradeable(str(inst), cfg):
+            continue
+        rows.append(
+            {
+                "instrument": str(inst),
+                "weight": None if info.get("weight") is None else float(info.get("weight")),
+                "amount": None if info.get("amount") is None else float(info.get("amount")),
+                "price": None if info.get("price") is None else float(info.get("price")),
+                "count_day": info.get("count_day"),
+            }
+        )
+    rows.sort(key=lambda r: float(r.get("weight") or 0.0), reverse=True)
+    if resolve_names:
+        try:
+            from app.services.leader_service import _fetch_stock_name
+
+            for row in rows[:topn]:
+                row["name"] = _fetch_stock_name(row["instrument"], fallback=row["instrument"])
+        except Exception:
+            for row in rows[:topn]:
+                row.setdefault("name", row["instrument"])
+    else:
+        for row in rows[:topn]:
+            row.setdefault("name", row["instrument"])
+    return {
+        "asof": str(pd.Timestamp(last).date()),
+        "n_holdings": len(rows),
+        "holdings": rows[:topn],
+    }
+
+
 def _analysis_to_dict(analysis: Any) -> dict[str, Any]:
     if analysis is None:
         return {}
@@ -126,8 +207,9 @@ def run_soft_topk(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     from qlib.contrib.evaluate import risk_analysis
 
     caps = cfg.get("capabilities", {}).get("portfolio") or {}
-    pred = load_signal_pred(cfg)
-    start, end = _backtest_window(cfg, pred)
+    raw = load_signal_pred(cfg)
+    start, end = _backtest_window(cfg, raw)
+    pred = _pred_for_backtest(cfg, start, end)
     topk = int(caps.get("soft_topk") or 30)
     risk_degree = float(caps.get("risk_degree") or 0.95)
     strategy_config = {
@@ -186,6 +268,7 @@ def run_soft_topk(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "start": start,
         "end": end,
         "analysis": _analysis_to_dict(analysis),
+        "holdings": latest_holdings(positions, cfg),
         "report_dir": str(out_dir),
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -206,8 +289,9 @@ def run_enhanced_indexing(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         prepare_riskdata(cfg)
 
     caps = cfg.get("capabilities", {}).get("portfolio") or {}
-    pred = load_signal_pred(cfg)
-    start, end = _backtest_window(cfg, pred)
+    raw = load_signal_pred(cfg)
+    start, end = _backtest_window(cfg, raw)
+    pred = _pred_for_backtest(cfg, start, end)
     # align window to available riskdata dates
     risk_days = sorted(p.name for p in root.iterdir() if p.is_dir())
     if risk_days:
@@ -271,6 +355,7 @@ def run_enhanced_indexing(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "start": start,
         "end": end,
         "analysis": _analysis_to_dict(analysis),
+        "holdings": latest_holdings(positions, cfg),
         "report_dir": str(out_dir),
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -292,3 +377,21 @@ def run_portfolio(cfg: dict[str, Any] | None = None, *, mode: str = "all") -> di
     out["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     dump_json(state_path(cfg, "last_portfolio.json"), out)
     return out
+
+
+def refresh_portfolio_if_stale(cfg: dict[str, Any] | None = None, *, max_age_days: int = 2) -> dict[str, Any]:
+    cfg = cfg or load_pipeline_config()
+    path = state_path(cfg, "last_portfolio.json")
+    if path.exists():
+        try:
+            import json
+
+            last = json.loads(path.read_text(encoding="utf-8"))
+            finished = str(last.get("finished_at") or "")[:10]
+            if finished:
+                age = (pd.Timestamp(datetime.now().date()) - pd.Timestamp(finished)).days
+                if age <= max_age_days:
+                    return {"ok": True, "skipped": True, "reason": f"fresh:{age}<={max_age_days}", "finished_at": last.get("finished_at")}
+        except Exception:
+            pass
+    return run_portfolio(cfg, mode="all")

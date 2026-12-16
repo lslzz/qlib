@@ -3,6 +3,8 @@
 
 Examples:
   python production_pipeline.py daily
+  python production_pipeline.py evolve-daily [--skip-challenger|--force-challenger]
+  python production_pipeline.py evolve [--skip-challenger|--force-challenger]
   python production_pipeline.py weekly
   python production_pipeline.py status
   python production_pipeline.py factor-gates
@@ -11,6 +13,9 @@ Examples:
   python production_pipeline.py rolling-online
   python production_pipeline.py portfolio
   python production_pipeline.py hyperparam
+  python production_pipeline.py apply-hyperparam
+  python production_pipeline.py challengers
+  python production_pipeline.py label-ab
   python production_pipeline.py interpret
   python production_pipeline.py official-report
   python production_pipeline.py dynamic-bench
@@ -59,6 +64,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "daily":
         _print(run_daily(cfg))
+    elif cmd in {"evolve-daily", "evolve_daily"}:
+        from app.services.production.evolve import run_evolve_daily
+
+        skip = any(a in {"--skip-challenger", "--skip_challenger"} for a in argv[1:])
+        force = any(a in {"--force-challenger", "--force_challenger"} for a in argv[1:])
+        _print(run_evolve_daily(cfg, skip_challenger=skip, force_challenger=force))
+    elif cmd in {"evolve", "evolution"}:
+        from app.services.production.evolve import evolution_status, run_evolve_steps
+
+        if any(a in {"--status", "status"} for a in argv[1:]):
+            _print(evolution_status(cfg))
+        else:
+            skip = any(a in {"--skip-challenger", "--skip_challenger"} for a in argv[1:])
+            force = any(a in {"--force-challenger", "--force_challenger"} for a in argv[1:])
+            _print(run_evolve_steps(cfg, skip_challenger=skip, force_challenger=force))
     elif cmd == "weekly":
         _print(run_weekly_report(cfg))
     elif cmd == "status":
@@ -94,6 +114,18 @@ def main(argv: list[str] | None = None) -> int:
         from app.services.production.hyperparam import run_hyperparam
 
         _print(run_hyperparam(cfg))
+    elif cmd in {"apply-hyperparam", "apply_hyperparam"}:
+        from app.services.production.hyperparam import apply_best_hyperparams
+
+        _print(apply_best_hyperparams(cfg))
+    elif cmd in {"challengers", "signal-challengers"}:
+        from app.services.production.challengers import run_signal_challengers
+
+        _print(run_signal_challengers(cfg))
+    elif cmd in {"label-ab", "label_ab"}:
+        from app.services.production.label_ab import run_label_ab
+
+        _print(run_label_ab(cfg))
     elif cmd == "interpret":
         from app.services.production.interpret import run_interpret
 

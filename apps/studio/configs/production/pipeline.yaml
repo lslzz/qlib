@@ -13,6 +13,8 @@ paths:
 
 market:
   instruments: csi300
+  # Train on the broader CSI800 pool; desk/eval still rank CSI300 + 主板.
+  train_instruments: csi800
   benchmark: SH000300
   tradeable_boards: [主板]
   exclude_prefixes: ["300", "301", "688", "689"]
@@ -66,8 +68,8 @@ capabilities:
     enabled: true
     rolling_step: 40
     horizon: 5
-    rolling_model: linear
-    ddgda_model: linear
+    rolling_model: lgb
+    ddgda_model: lgb
     ddgda_step: 40
     sim_task_model: linear
     meta_1st_train_end: "2016-12-31"
@@ -83,7 +85,9 @@ capabilities:
       test: ["2019-01-01", "2024-12-31"]
   nested:           # #9
     enabled: true
-    provider_1min: /data/ai/qlib/qlib_data/cn_data_1min
+    # Prefer recent CSI300 1min pack (Yahoo dump); keep 2021 full pack as fallback via nested_day.py candidates.
+    # Prefer latest CSI300 1min dump when present; keep 2021 pack as fallback path in code.
+    provider_1min: /data/ai/qlib/qlib_data/cn_data_1min_latest
     backtest_days: 40
     topk: 30
     n_drop: 5
@@ -191,6 +195,28 @@ online:
   # Capability #1 preference: rolling OnlineManager when enabled
   prefer_rolling_online: true
 
+# Champion/challenger evolution (inspired by Online Serving + gated promote)
+evolution:
+  enabled: true
+  challenger_every_n_days: 5
+  lookback_days: 40
+  promote_min_ic_lift: 0.001
+  promote_min_icir_lift: -0.02
+  force_challenger_on_ic_drop: 0.008
+  auto_factor_promote: true
+  auto_factor_promote_max: 8
+  adapt_ensemble_weights: true
+  adapt_temperature: 8.0
+  adapt_min_ic_lift: 0.0005
+  record_ic_history: true
+  sync_instruments_on_daily: true
+  weekly_rdagent_import: true
+  daily_signal_challengers: true
+  daily_portfolio_refresh: true
+  weekly_label_ab: true
+  weekly_alpha360_challenger: true
+  weekly_dynamic_bench: true
+
 loop:
   backfill_on_daily: true
   publish_signal: true
@@ -209,6 +235,7 @@ roles:
   user: "是否开仓、仓位与止损；系统不做下单"
 
 schedule:
+  # Daily: data sync (or patch) → evolve-daily (online + weight adapt + gated challenger)
   daily_cron: "30 20 * * 1-5"
   weekly_report_cron: "0 21 * * 5"
   # Friday after weekly: capability refresh (portfolio + interpret + official report)

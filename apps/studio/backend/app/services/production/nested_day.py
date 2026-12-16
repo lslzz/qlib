@@ -26,14 +26,22 @@ def _hf_provider(cfg: dict[str, Any] | None = None) -> Path | None:
         candidates.append(Path(str(configured)))
     candidates.extend(
         [
+            Path("/data/ai/qlib/qlib_data/cn_data_1min_latest"),
             Path("/data/ai/qlib/qlib_data/cn_data_1min"),
             Path.home() / ".qlib" / "qlib_data" / "cn_data_1min",
         ]
     )
+    found: list[tuple[str, Path]] = []
     for p in candidates:
         if p.exists() and any(p.iterdir()) and (p / "calendars").exists():
-            return p
-    return None
+            bounds = _1min_calendar_bounds(p)
+            end = bounds[1] if bounds else ""
+            found.append((end, p))
+    if not found:
+        return None
+    # Prefer the pack whose 1min calendar reaches the latest date.
+    found.sort(key=lambda x: x[0], reverse=True)
+    return found[0][1]
 
 
 def _window(cfg: dict[str, Any], pred: pd.DataFrame) -> tuple[str, str]:

@@ -17,6 +17,8 @@ from app.schemas.watchlist import (
     RelativeStrengthBlock,
     RetroBlock,
     RuleHealthBlock,
+    StockSearchItem,
+    StockSearchResponse,
     WatchlistAddRequest,
     WatchlistItem,
     WatchlistTagCount,
@@ -25,6 +27,7 @@ from app.schemas.watchlist import (
 )
 from app.services.focus_service import get_focus_board
 from app.services.settings_store import get_mlflow_tracking_uri
+from app.services.stock_search import search_stocks
 from app.services import watchlist_store
 
 router = APIRouter(tags=["watchlist"])
@@ -35,6 +38,22 @@ def _sub(model, raw: dict):
         return model()
     fields = model.model_fields
     return model(**{k: raw[k] for k in fields if k in raw})
+
+
+@router.get("/stocks/search", response_model=StockSearchResponse)
+def stocks_search(
+    q: str = Query(..., min_length=1, description="中文名 / 代码 / 拼音片段"),
+    limit: int = Query(8, ge=1, le=20),
+    tradeable_only: bool = Query(True, description="默认只返回可买主板"),
+):
+    try:
+        items = search_stocks(q, limit=limit, tradeable_only=tradeable_only)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"搜股失败: {e}") from e
+    return StockSearchResponse(
+        query=q,
+        items=[StockSearchItem(**x) for x in items],
+    )
 
 
 @router.get("/watchlist", response_model=list[WatchlistItem])

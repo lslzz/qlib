@@ -92,12 +92,20 @@ def add_watchlist(code: str, name: str = "", tag: str = "特别关注") -> dict[
     if not is_watchlist_allowed(inst):
         board = _board_label(inst)
         raise ValueError(f"{inst} 为{board}，账户无权买入，不加入自选")
+    resolved = (name or "").strip()
+    if not resolved:
+        try:
+            from app.services.leader_service import _fetch_stock_name
+
+            resolved = _fetch_stock_name(inst, fallback=inst)
+        except Exception:
+            resolved = inst
     with _LOCK:
         data = _read()
         items: list[dict[str, Any]] = list(data.get("items") or [])
         for it in items:
             if it.get("instrument") == inst:
-                it["name"] = name or it.get("name") or inst
+                it["name"] = resolved or it.get("name") or inst
                 it["tag"] = tag or it.get("tag") or "特别关注"
                 it["updated_at"] = _now()
                 data["items"] = items
@@ -105,7 +113,7 @@ def add_watchlist(code: str, name: str = "", tag: str = "特别关注") -> dict[
                 return it
         row = {
             "instrument": inst,
-            "name": name or inst,
+            "name": resolved or inst,
             "tag": tag or "特别关注",
             "created_at": _now(),
             "updated_at": _now(),

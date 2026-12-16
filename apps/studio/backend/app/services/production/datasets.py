@@ -26,7 +26,11 @@ def build_handler_dataset(
     end = end or calendar_end(cfg["paths"]["provider_uri"])
     caps = cfg.get("capabilities") or {}
     kind = (dataset_kind or caps.get("dataset") or "Alpha158").strip()
-    market = instruments or cfg["market"]["instruments"]
+    market = (
+        instruments
+        or (cfg.get("market") or {}).get("train_instruments")
+        or cfg["market"]["instruments"]
+    )
     label_expr = cfg["label"]["expression"]
     label_name = cfg["label"].get("name") or "LABEL0"
     segs = cfg["segments"]

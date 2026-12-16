@@ -39,12 +39,8 @@ def fetch_money_flow(instrument: str) -> dict[str, Any]:
     if hit and now - hit[0] < (_OK_TTL if hit[1].get("status") == "ok" else _FAIL_TTL):
         return hit[1]
 
-    hosts = (
-        "push2his.eastmoney.com",
-        "33.push2his.eastmoney.com",
-        "82.push2his.eastmoney.com",
-        "push2delay.eastmoney.com",
-    )
+    # One host + short timeout: desk latency > exhaustive retry.
+    hosts = ("push2his.eastmoney.com",)
     params = {
         "lmt": "0",
         "klt": "101",
@@ -66,7 +62,7 @@ def fetch_money_flow(instrument: str) -> dict[str, Any]:
                     "Accept": "application/json,text/plain,*/*",
                 },
             )
-            with urllib.request.urlopen(req, timeout=4) as resp:
+            with urllib.request.urlopen(req, timeout=2) as resp:
                 data = json.loads(resp.read().decode())
             klines = ((data.get("data") or {}).get("klines")) or []
             for line in klines[-20:]:

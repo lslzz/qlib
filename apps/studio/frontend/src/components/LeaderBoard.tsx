@@ -172,9 +172,15 @@ function ProductionCapStrip({ prod }: { prod: ProductionStatus }) {
           />
           <CapChip ok={Boolean(soft)} label="#3 SoftTopk" detail={soft ? `年化 ${pct(soft.annualized_return)}` : undefined} />
           <CapChip
-            ok={Boolean(hp?.best_value != null)}
+            ok={Boolean(hp?.applied?.ok || hp?.best_value != null)}
             label="#4 Optuna"
-            detail={hp?.best_value != null ? `best ${hp.best_value.toFixed(3)}` : undefined}
+            detail={
+              hp?.applied?.ok
+                ? "已回灌 LGB"
+                : hp?.best_value != null
+                  ? `best ${hp.best_value.toFixed(3)}`
+                  : undefined
+            }
           />
           <CapChip
             ok={Boolean(caps.interpret?.ok)}
@@ -602,8 +608,8 @@ export default function LeaderBoard() {
 
       {(data.warnings || []).filter((w) => w !== "cached").length > 0 && (
         <div className="text-xs text-tertiary space-y-1">
-          {data.warnings.filter((w) => w !== "cached").map((w) => (
-            <div key={w}>⚠ {w}</div>
+          {data.warnings.filter((w) => w !== "cached" && w !== "stale-cached").map((w, i) => (
+            <div key={`${i}-${w}`}>⚠ {w}</div>
           ))}
         </div>
       )}

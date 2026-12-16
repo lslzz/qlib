@@ -50,6 +50,41 @@ def production_run_daily(
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+@router.post("/production/run/evolve", response_model=ProductionRunResponse)
+def production_run_evolve(
+    background: BackgroundTasks,
+    async_mode: bool = Query(True, description="默认后台（challenger 重训可能较久）"),
+    skip_challenger: bool = Query(False),
+    force_challenger: bool = Query(False),
+    full_daily: bool = Query(False, description="true=含 online/eval 的完整日更进化"),
+):
+    from app.services.production.evolve import run_evolve_daily, run_evolve_steps
+
+    def _job():
+        if full_daily:
+            return run_evolve_daily(
+                skip_challenger=skip_challenger, force_challenger=force_challenger
+            )
+        return run_evolve_steps(skip_challenger=skip_challenger, force_challenger=force_challenger)
+
+    if async_mode:
+        background.add_task(_job)
+        return ProductionRunResponse(
+            ok=True,
+            result={
+                "started": True,
+                "mode": "background",
+                "skip_challenger": skip_challenger,
+                "force_challenger": force_challenger,
+                "full_daily": full_daily,
+            },
+        )
+    try:
+        return ProductionRunResponse(ok=True, result=_job())
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
 @router.post("/production/run/weekly", response_model=ProductionRunResponse)
 def production_run_weekly():
     try:

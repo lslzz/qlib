@@ -108,6 +108,65 @@ def topk_hit_rate(
     }
 
 
+def recent_window_bounds(
+    cfg: dict[str, Any],
+    pred: pd.DataFrame,
+    *,
+    lookback_days: int = 40,
+) -> tuple[str, str]:
+    """Labeled window ending before incomplete forward-return horizon."""
+    horizon = int((cfg.get("label") or {}).get("horizon_days") or 5)
+    if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
+        dts = pd.DatetimeIndex(pred.index.get_level_values("datetime").unique()).sort_values()
+    else:
+        raise ValueError("pred needs MultiIndex datetime")
+    if len(dts) == 0:
+        raise ValueError("empty pred datetime")
+    # Drop last `horizon` days — labels use future closes and are NaN there.
+    usable = dts[:-horizon] if len(dts) > horizon else dts
+    end = usable[-1]
+    start = usable[max(0, len(usable) - lookback_days)]
+    return str(pd.Timestamp(start).date()), str(pd.Timestamp(end).date())
+
+
+def evaluate_pred_frame(
+    cfg: dict[str, Any],
+    pred: pd.DataFrame,
+    *,
+    start: str | None = None,
+    end: str | None = None,
+    topk: int = 10,
+) -> dict[str, Any]:
+    """Evaluate an arbitrary pred frame (used by champion/challenger gates)."""
+    if start is None or end is None:
+        if isinstance(pred.index, pd.MultiIndex):
+            dts = pred.index.get_level_values("datetime")
+            start = start or str(pd.Timestamp(dts.min()).date())
+            end = end or str(pd.Timestamp(dts.max()).date())
+        else:
+            start = start or "2025-01-01"
+            end = end or datetime.now().strftime("%Y-%m-%d")
+    # Slice pred to window when MultiIndex
+    if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
+        dts = pred.index.get_level_values("datetime")
+        mask = (dts >= pd.Timestamp(start)) & (dts <= pd.Timestamp(end))
+        pred_w = pred.loc[mask]
+    else:
+        pred_w = pred
+    label = _label_frame(cfg, start, end)
+    metrics = compute_ic_metrics(pred_w, label)
+    hit = topk_hit_rate(pred_w, label, cfg, topk=topk)
+    metrics_mb = compute_ic_metrics(filter_pred_tradeable(pred_w, cfg), label)
+    return {
+        "evaluated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "range": {"start": start, "end": end},
+        "label": cfg.get("label"),
+        "ic_all": metrics,
+        "ic_main_board": metrics_mb,
+        "topk_main_board": hit,
+    }
+
+
 def evaluate_production_signal(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg = cfg or load_pipeline_config()
     pred = _load_pred(cfg)
@@ -117,19 +176,7 @@ def evaluate_production_signal(cfg: dict[str, Any] | None = None) -> dict[str, A
         end = str(pd.Timestamp(dts.max()).date())
     else:
         start, end = "2025-01-01", datetime.now().strftime("%Y-%m-%d")
-    label = _label_frame(cfg, start, end)
-    metrics = compute_ic_metrics(pred, label)
-    hit = topk_hit_rate(pred, label, cfg, topk=10)
-    # tradeable-only IC
-    metrics_mb = compute_ic_metrics(filter_pred_tradeable(pred, cfg), label)
-    out = {
-        "evaluated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "range": {"start": start, "end": end},
-        "label": cfg["label"],
-        "ic_all": metrics,
-        "ic_main_board": metrics_mb,
-        "topk_main_board": hit,
-    }
+    out = evaluate_pred_frame(cfg, pred, start=start, end=end)
     path = Path(cfg["paths"]["report_dir"]) / "latest_eval.json"
     path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     return out

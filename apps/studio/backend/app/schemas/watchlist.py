@@ -15,6 +15,19 @@ class WatchlistAddRequest(BaseModel):
     tag: str = "特别关注"
 
 
+class StockSearchItem(BaseModel):
+    instrument: str
+    code: str
+    name: str = ""
+    board: str = ""
+    tradeable: bool = True
+
+
+class StockSearchResponse(BaseModel):
+    query: str
+    items: list[StockSearchItem]
+
+
 class WatchlistTagUpdate(BaseModel):
     tag: str
 

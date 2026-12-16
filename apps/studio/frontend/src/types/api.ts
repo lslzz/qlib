@@ -483,6 +483,19 @@ export interface FocusBoardResponse {
   warnings: string[];
 }
 
+export interface StockSearchItem {
+  instrument: string;
+  code: string;
+  name: string;
+  board: string;
+  tradeable: boolean;
+}
+
+export interface StockSearchResponse {
+  query: string;
+  items: StockSearchItem[];
+}
+
 export interface RiskRow {
   group: string;
   metric: string;
@@ -565,6 +578,12 @@ export interface PortfolioAnalysis {
   excess_return_without_cost?: { risk?: RiskBlock };
 }
 
+export interface SoftTopkHolding {
+  instrument: string;
+  name?: string;
+  weight?: number | null;
+}
+
 export interface SoftTopkCapability {
   ok?: boolean;
   strategy?: string;
@@ -572,6 +591,7 @@ export interface SoftTopkCapability {
   start?: string;
   end?: string;
   analysis?: PortfolioAnalysis;
+  holdings?: { asof?: string | null; holdings?: SoftTopkHolding[] };
   finished_at?: string;
 }
 
@@ -596,6 +616,16 @@ export interface ProductionCapabilities {
     best_value?: number;
     best_params?: Record<string, number>;
     n_trials?: number;
+    finished_at?: string;
+    applied?: { ok?: boolean; applied_at?: string; kwargs?: Record<string, number> };
+  } | null;
+  signal_challengers?: {
+    decision?: string;
+    winner?: string;
+    finished_at?: string;
+  } | null;
+  label_ab?: {
+    decision?: string;
     finished_at?: string;
   } | null;
   interpret?: {

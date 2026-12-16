@@ -10,7 +10,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from app.services.board_cache import cache_get, cache_set
+from app.services.board_cache import (
+    cache_begin_refresh,
+    cache_end_refresh,
+    cache_get,
+    cache_set,
+)
+import threading
 from app.services.decision_service import get_decision_overview
 
 _NAME_CACHE: dict[str, str] = {}
@@ -527,14 +533,33 @@ def _fetch_etf_board(theme_hint: str = "") -> list[dict[str, Any]]:
 def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) -> dict[str, Any]:
     cache_key = f"leaders:{tracking_uri}:{topk}"
     if not refresh:
-        cached = cache_get(cache_key)
-        if cached is not None:
-            out = dict(cached)
+        fresh = cache_get(cache_key, allow_stale=False)
+        if fresh is not None:
+            out = dict(fresh)
             warnings = list(out.get("warnings") or [])
             if "cached" not in warnings:
                 warnings.append("cached")
-            out["warnings"] = warnings
+            out["warnings"] = list(dict.fromkeys(warnings))
             out["cached"] = True
+            out["stale"] = False
+            return out
+        stale = cache_get(cache_key, allow_stale=True)
+        if stale is not None:
+            if cache_begin_refresh(cache_key):
+                def _bg() -> None:
+                    try:
+                        get_leader_board(tracking_uri, topk=topk, refresh=True)
+                    finally:
+                        cache_end_refresh(cache_key)
+
+                threading.Thread(target=_bg, daemon=True, name="leaders-swr").start()
+            out = dict(stale)
+            warnings = list(out.get("warnings") or [])
+            if "stale-cached" not in warnings:
+                warnings.append("stale-cached")
+            out["warnings"] = list(dict.fromkeys(warnings))
+            out["cached"] = True
+            out["stale"] = True
             return out
     overview = get_decision_overview(tracking_uri, topk=max(topk * 20, 80))
     asof = overview.get("topk_asof")

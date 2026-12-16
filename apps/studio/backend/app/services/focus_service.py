@@ -7,9 +7,15 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 
-from app.services.board_cache import cache_get, cache_set
+from app.services.board_cache import (
+    cache_begin_refresh,
+    cache_end_refresh,
+    cache_get,
+    cache_set,
+)
 from app.services.decision_service import load_latest_day_scores
 from app.services.ensemble_lite import evaluate_from_closes, price_position_52w
 from app.services.leader_service import (
@@ -338,6 +344,25 @@ def _analyze_one(
     return row, log_row
 
 
+def _annotate_cached(payload: dict[str, Any], *, stale: bool = False) -> dict[str, Any]:
+    out = dict(payload)
+    warnings = list(out.get("warnings") or [])
+    tag = "stale-cached" if stale else "cached"
+    if tag not in warnings:
+        warnings.append(tag)
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for w in warnings:
+        if w in seen:
+            continue
+        seen.add(w)
+        uniq.append(w)
+    out["warnings"] = uniq
+    out["cached"] = True
+    out["stale"] = stale
+    return out
+
+
 def get_focus_board(
     tracking_uri: str,
     tag: str | None = None,
@@ -346,15 +371,22 @@ def get_focus_board(
 ) -> dict[str, Any]:
     cache_key = f"focus:{tracking_uri}:{tag or ''}"
     if not refresh:
-        cached = cache_get(cache_key)
-        if cached is not None:
-            out = dict(cached)
-            warnings = list(out.get("warnings") or [])
-            if "cached" not in warnings:
-                warnings.append("cached")
-            out["warnings"] = warnings
-            out["cached"] = True
-            return out
+        fresh = cache_get(cache_key, allow_stale=False)
+        if fresh is not None:
+            return _annotate_cached(fresh, stale=False)
+        stale = cache_get(cache_key, allow_stale=True)
+        if stale is not None:
+            if cache_begin_refresh(cache_key):
+                def _bg() -> None:
+                    try:
+                        get_focus_board(
+                            tracking_uri, tag=tag, log_preds=log_preds, refresh=True
+                        )
+                    finally:
+                        cache_end_refresh(cache_key)
+
+                threading.Thread(target=_bg, daemon=True, name="focus-swr").start()
+            return _annotate_cached(stale, stale=True)
 
     pruned = prune_non_tradeable()
     watch = [w for w in list_watchlist(tag) if _tradeable_for_user(w.get("instrument") or "")]
@@ -400,20 +432,29 @@ def get_focus_board(
     live_quotes = _fetch_sina_quotes_many(union) if union else {}
     money_flows: dict[str, dict[str, Any]] = {}
     if union:
+        missing_mf = {
+            "status": "missing",
+            "label": "资金流暂不可用（超时跳过）",
+            "bias": "—",
+            "latest_main_net": None,
+            "five_day_main_net": None,
+        }
         with ThreadPoolExecutor(max_workers=min(8, len(union))) as pool:
             futs = {pool.submit(fetch_money_flow, inst): inst for inst in union}
-            for fut in futs:
+            done, pending = wait(futs, timeout=3.0)
+            for fut in done:
                 inst = futs[fut]
                 try:
                     money_flows[inst] = fut.result()
                 except Exception as e:
                     money_flows[inst] = {
-                        "status": "missing",
+                        **missing_mf,
                         "label": f"资金流失败:{e}",
-                        "bias": "—",
-                        "latest_main_net": None,
-                        "five_day_main_net": None,
                     }
+            for fut in pending:
+                inst = futs[fut]
+                money_flows[inst] = dict(missing_mf)
+                fut.cancel()
 
     analyzed: dict[str, dict[str, Any]] = {}
     log_rows: list[dict[str, Any]] = []

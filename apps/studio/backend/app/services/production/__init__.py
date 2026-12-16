@@ -1,4 +1,4 @@
-"""Production pipeline: 6 routes + capabilities 1-9."""
+"""Production pipeline: 6 routes + capabilities 1-9 + evolution."""
 
 from app.services.production.factor_gate import run_factor_gates
 from app.services.production.pipeline import (

@@ -14,8 +14,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from app.services.production.common import ensure_qlib
 from app.services.production.config import load_pipeline_config, signal_meta_path, signal_pred_path
 from app.services.production.datasets import build_handler_dataset, predict_to_frame
+from app.services.production.hyperparam import load_applied_lgb_kwargs
 from app.services.production.universe import filter_pred_tradeable
 
 
@@ -59,29 +61,39 @@ def train_and_publish(
     cfg: dict[str, Any] | None = None,
     *,
     dataset_kind: str | None = None,
+    publish: bool = True,
+    model_names: list[str] | None = None,
+    instruments: str | None = None,
+    label: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    cfg = cfg or load_pipeline_config()
+    cfg = dict(cfg or load_pipeline_config())
+    if label:
+        cfg = {**cfg, "label": {**(cfg.get("label") or {}), **label}}
     caps = cfg.get("capabilities") or {}
     kind = dataset_kind or caps.get("dataset") or "Alpha158"
+    applied = load_applied_lgb_kwargs(cfg)
+    want = {n.lower() for n in model_names} if model_names else None
 
-    import qlib
-    from qlib.constant import REG_CN
     from qlib.workflow import R
 
-    qlib.init(provider_uri=cfg["paths"]["provider_uri"], region=REG_CN)
-    built = build_handler_dataset(cfg, dataset_kind=kind)
+    ensure_qlib(cfg)
+    built = build_handler_dataset(cfg, dataset_kind=kind, instruments=instruments)
     dataset = built["dataset"]
     end = built["end"]
 
     pred_map: dict[str, pd.DataFrame] = {}
     trained: list[str] = []
     skipped: list[str] = []
-    model_dir = Path(cfg["paths"]["signal_dir"]) / "models"
+    signal_dir = Path(cfg["paths"]["signal_dir"])
+    model_dir = signal_dir / ("models" if publish else f"models_challenger/{kind.lower()}")
     model_dir.mkdir(parents=True, exist_ok=True)
 
     exp_name = cfg["ensemble"]["experiment_name"]
     with R.start(experiment_name=exp_name):
         for spec in cfg["ensemble"]["models"]:
+            if want is not None and spec["name"].lower() not in want:
+                skipped.append(f"{spec['name']}:not_selected")
+                continue
             if not spec.get("enabled", True):
                 skipped.append(f"{spec['name']}:disabled")
                 continue
@@ -92,6 +104,9 @@ def train_and_publish(
             mod = importlib.import_module(spec["module_path"])
             cls = getattr(mod, spec["class"])
             kwargs = dict(spec.get("kwargs") or {})
+            if spec["name"] == "lightgbm" and applied:
+                kwargs.update(applied)
+                kwargs.setdefault("loss", "mse")
             # DNN input dim must match handler feature width (Alpha158 / Promoted / 360)
             if spec["class"] == "DNNModelPytorch":
                 pt = dict(kwargs.get("pt_model_kwargs") or {})
@@ -156,14 +171,14 @@ def train_and_publish(
 
     out = signal_pred_path(cfg)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("wb") as f:
-        pickle.dump(ens, f)
-    with (out.parent / "pred_tradeable.pkl").open("wb") as f:
-        pickle.dump(ens_tradeable, f)
-    # also stash dataset-specific signal
     tag = kind.lower().replace("alpha", "a")
     with (out.parent / f"pred_{tag}.pkl").open("wb") as f:
         pickle.dump(ens, f)
+    if publish:
+        with out.open("wb") as f:
+            pickle.dump(ens, f)
+        with (out.parent / "pred_tradeable.pkl").open("wb") as f:
+            pickle.dump(ens_tradeable, f)
 
     asof = None
     if isinstance(ens.index, pd.MultiIndex):
@@ -176,7 +191,10 @@ def train_and_publish(
         "dataset": kind,
         "handler_class": built.get("handler_class"),
         "extra_features": built.get("extra_features") or [],
+        "instruments": built.get("instruments"),
         "label": cfg["label"],
+        "publish": publish,
+        "lgb_kwargs_applied": applied or None,
         "trained_models": trained,
         "skipped_models": skipped,
         "ensemble_method": cfg["ensemble"].get("method"),
@@ -192,12 +210,16 @@ def train_and_publish(
         if str(kind).lower() in {"alpha360", "360"}
         else 158 + len(meta["extra_features"])
     )
-    signal_meta_path(cfg).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    state = Path(cfg["paths"]["state_dir"]) / "last_train.json"
-    state.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    if publish:
+        signal_meta_path(cfg).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        state = Path(cfg["paths"]["state_dir"]) / "last_train.json"
+        state.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    else:
+        state = Path(cfg["paths"]["state_dir"]) / f"last_train_{tag}.json"
+        state.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return meta
 
 
-def train_alpha360(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def train_alpha360(cfg: dict[str, Any] | None = None, *, publish: bool = True) -> dict[str, Any]:
     """Explicit Alpha360 training entry (capability #2)."""
-    return train_and_publish(cfg, dataset_kind="Alpha360")
+    return train_and_publish(cfg, dataset_kind="Alpha360", publish=publish)

@@ -6,10 +6,33 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import yaml
 
 from app.services.production.common import calendar_end, dump_json, ensure_qlib, report_subdir, state_path
 from app.services.production.config import load_pipeline_config
+
+
+def harvest_rolling_pred(cfg: dict[str, Any], exp_name: str, *, dest_name: str) -> dict[str, Any]:
+    """Copy Rolling/DDG-DA combined pred.pkl into the production signal dir as a challenger."""
+    import pickle
+
+    from qlib.workflow import R
+
+    dest = Path(cfg["paths"]["signal_dir"]) / dest_name
+    try:
+        rec = R.get_recorder(experiment_name=exp_name, recorder_name=None)
+        pred = rec.load_object("pred.pkl")
+    except Exception as e:
+        return {"ok": False, "error": str(e), "exp_name": exp_name}
+    if isinstance(pred, pd.Series):
+        pred = pred.to_frame(name="score")
+    elif hasattr(pred, "to_frame") and not hasattr(pred, "columns"):
+        pred = pred.to_frame(name="score")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("wb") as f:
+        pickle.dump(pred, f)
+    return {"ok": True, "exp_name": exp_name, "path": str(dest), "n_rows": int(len(pred))}
 
 
 def _write_rolling_conf(cfg: dict[str, Any], end: str, *, model: str = "linear") -> Path:
@@ -20,7 +43,7 @@ def _write_rolling_conf(cfg: dict[str, Any], end: str, *, model: str = "linear")
         "valid": ["2023-01-01", "2023-12-31"],
         "test": ["2024-01-01", end],
     }
-    market = cfg["market"]["instruments"]
+    market = (cfg.get("market") or {}).get("train_instruments") or cfg["market"]["instruments"]
     benchmark = cfg["market"]["benchmark"]
     label_expr = cfg["label"]["expression"]
     label_name = cfg["label"].get("name") or "LABEL0"
@@ -37,18 +60,22 @@ def _write_rolling_conf(cfg: dict[str, Any], end: str, *, model: str = "linear")
     handler_end = max(str(end), str(test[1]))
 
     if model == "lgb":
+        from app.services.production.hyperparam import load_applied_lgb_kwargs
+
+        lgb_kwargs = {
+            "loss": "mse",
+            "learning_rate": 0.05,
+            "max_depth": 6,
+            "num_leaves": 64,
+            "num_threads": 8,
+            "lambda_l1": 10,
+            "lambda_l2": 10,
+        }
+        lgb_kwargs.update(load_applied_lgb_kwargs(cfg))
         model_block = {
             "class": "LGBModel",
             "module_path": "qlib.contrib.model.gbdt",
-            "kwargs": {
-                "loss": "mse",
-                "learning_rate": 0.05,
-                "max_depth": 6,
-                "num_leaves": 64,
-                "num_threads": 8,
-                "lambda_l1": 10,
-                "lambda_l2": 10,
-            },
+            "kwargs": lgb_kwargs,
         }
     else:
         model_block = {
@@ -159,12 +186,14 @@ def run_rolling_baseline(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         rolling_exp=rolling_exp,
     )
     runner.run()
+    harvested = harvest_rolling_pred(cfg, exp_name, dest_name="pred_rolling_lgb.pkl")
     out_dir = report_subdir(cfg, "dynamic_bench")
     result = {
         "ok": True,
         "mode": "rolling_baseline",
         "conf_path": str(conf_path),
         "exp_name": exp_name,
+        "harvested": harvested,
         "rolling_exp": rolling_exp,
         "step": step,
         "horizon": horizon,
@@ -204,7 +233,8 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     }
     conf_path = _write_rolling_conf(ddgda_cfg, end, model=caps.get("ddgda_model") or "linear")
     # rewrite conf file name for clarity
-    ddgda_conf = Path(cfg["paths"]["state_dir"]) / "rolling_conf_ddgda_linear.yaml"
+    ddgda_model = str(caps.get("ddgda_model") or "linear")
+    ddgda_conf = Path(cfg["paths"]["state_dir"]) / f"rolling_conf_ddgda_{ddgda_model}.yaml"
     ddgda_conf.write_text(conf_path.read_text(encoding="utf-8"), encoding="utf-8")
     conf_path = ddgda_conf
 
@@ -283,12 +313,17 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         train_start=caps.get("train_start") or "2008-01-01",
     )
     runner.run()
+    ddgda_exp = caps.get("ddgda_exp_name") or f"studio_ddgda_{stamp}"
+    harvested = harvest_rolling_pred(cfg, ddgda_exp, dest_name="pred_ddgda.pkl")
     out_dir = report_subdir(cfg, "dynamic_bench")
     result = {
         "ok": True,
         "mode": "ddgda",
+        "model": ddgda_model,
         "conf_path": str(conf_path),
         "working_dir": str(working_dir),
+        "exp_name": ddgda_exp,
+        "harvested": harvested,
         "step": step,
         "horizon": horizon,
         "calendar_end": end,

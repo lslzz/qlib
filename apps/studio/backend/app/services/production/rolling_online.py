@@ -24,6 +24,7 @@ def _manager_path(cfg: dict[str, Any]) -> Path:
 
 def _build_rolling_task(cfg: dict[str, Any], end: str) -> dict[str, Any]:
     from app.services.production.factor_promote import load_extra_features
+    from app.services.production.hyperparam import load_applied_lgb_kwargs
 
     caps = cfg.get("capabilities", {}).get("rolling_online") or {}
     segs = caps.get("segments") or cfg["segments"]
@@ -37,21 +38,23 @@ def _build_rolling_task(cfg: dict[str, Any], end: str) -> dict[str, Any]:
     handler_start = train[0]
     label_expr = cfg["label"]["expression"]
     label_name = cfg["label"].get("name") or "LABEL0"
-    market = cfg["market"]["instruments"]
+    market = (cfg.get("market") or {}).get("train_instruments") or cfg["market"]["instruments"]
+    lgb_kwargs = {
+        "loss": "mse",
+        "learning_rate": 0.05,
+        "max_depth": 8,
+        "num_leaves": 128,
+        "num_threads": 8,
+        "lambda_l1": 50,
+        "lambda_l2": 50,
+        "colsample_bytree": 0.8,
+        "subsample": 0.8,
+    }
+    lgb_kwargs.update(load_applied_lgb_kwargs(cfg))
     model_conf = caps.get("model") or {
         "class": "LGBModel",
         "module_path": "qlib.contrib.model.gbdt",
-        "kwargs": {
-            "loss": "mse",
-            "learning_rate": 0.05,
-            "max_depth": 8,
-            "num_leaves": 128,
-            "num_threads": 8,
-            "lambda_l1": 50,
-            "lambda_l2": 50,
-            "colsample_bytree": 0.8,
-            "subsample": 0.8,
-        },
+        "kwargs": lgb_kwargs,
     }
     extras = load_extra_features(cfg)
     if extras:
@@ -239,11 +242,17 @@ def _publish_signals(cfg: dict[str, Any], signals: Any, *, source: str) -> dict[
     pred = pred.sort_index()
     out = signal_pred_path(cfg)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("wb") as f:
+    rolling_path = out.parent / "pred_rolling.pkl"
+    with rolling_path.open("wb") as f:
         pickle.dump(pred, f)
     tradeable = filter_pred_tradeable(pred, cfg)
-    with (out.parent / "pred_tradeable.pkl").open("wb") as f:
-        pickle.dump(tradeable, f)
+    # Keep production champion intact; rolling is a gated challenger candidate.
+    publish_live = not out.exists()
+    if publish_live:
+        with out.open("wb") as f:
+            pickle.dump(pred, f)
+        with (out.parent / "pred_tradeable.pkl").open("wb") as f:
+            pickle.dump(tradeable, f)
     asof = None
     if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
         asof = str(pd.Timestamp(pred.index.get_level_values("datetime").max()).date())
@@ -253,12 +262,15 @@ def _publish_signals(cfg: dict[str, Any], signals: Any, *, source: str) -> dict[
         "source": source,
         "n_rows": int(len(pred)),
         "n_tradeable_rows": int(len(tradeable)),
-        "signal_path": str(out),
+        "signal_path": str(out if publish_live else rolling_path),
+        "candidate_path": str(rolling_path),
+        "published_live": publish_live,
     }
-    signal_meta_path(cfg).write_text(
-        __import__("json").dumps(meta, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    if publish_live:
+        signal_meta_path(cfg).write_text(
+            __import__("json").dumps(meta, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     # keep a rolling-specific copy
     rdir = report_subdir(cfg, "rolling_online")
     with (rdir / "signals.pkl").open("wb") as f:

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Daily sync of A-share cn_data from chenditc/investment_data releases,
-# then refresh LightGBM Alpha158_latest predictions.
+# then run production evolve-daily (online + weight adapt + gated challenger).
 #
 # Usage:
-#   daily_cn_data_update.sh            # normal: skip if tag unchanged
+#   daily_cn_data_update.sh            # update data if new tag; always run evolve
 #   daily_cn_data_update.sh --force    # re-apply latest even if tag matches
 #   daily_cn_data_update.sh --data-only
 #   daily_cn_data_update.sh --skip-qrun
+#   daily_cn_data_update.sh --skip-challenger  # evolve without full retrain
 set -euo pipefail
 
 QLIB_ROOT="${QLIB_ROOT:-/data/ai/qlib}"
@@ -25,12 +26,14 @@ STUDIO_YAML="$QLIB_ROOT/apps/studio/configs/qlib_templates/lightgbm_Alpha158_lat
 FORCE=0
 DATA_ONLY=0
 SKIP_QRUN=0
+SKIP_CHALLENGER=0
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=1 ;;
     --data-only|--skip-qrun) DATA_ONLY=1; SKIP_QRUN=1 ;;
+    --skip-challenger) SKIP_CHALLENGER=1 ;;
     -h|--help)
-      sed -n '2,12p' "$0"
+      sed -n '2,14p' "$0"
       exit 0
       ;;
     *)
@@ -58,6 +61,20 @@ exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   log "Another update is running (lock: $LOCK_FILE); exit"
   exit 0
+fi
+
+# If a heavy production_pipeline (e.g. DDG-DA) is still running, postpone.
+WAIT_IDLE="${QLIB_ROOT}/apps/studio/scripts/run_when_pipeline_idle.sh"
+if [[ -x "$WAIT_IDLE" ]]; then
+  busy="$(pgrep -f '/data/ai/qlib/\.venv/bin/python .*/production_pipeline\.py' 2>/dev/null || true)"
+  # Ignore ourselves if somehow matched; daily script is bash, not the python pipeline.
+  if [[ -n "$busy" ]]; then
+    log "Heavy pipeline running (pids: $(echo "$busy" | tr '\n' ' ')); waiting until idle before daily work"
+    # Already holding flock; wait inline so cron start is effectively postponed.
+    MAX_WAIT_SEC="${MAX_WAIT_SEC:-21600}" POLL_SEC="${POLL_SEC:-60}" \
+      "$WAIT_IDLE" /bin/true
+    log "Pipeline idle; continue daily update"
+  fi
 fi
 
 fetch_json() {
@@ -128,61 +145,62 @@ log "latest tag=$TAG"
 
 PREV=""
 [[ -f "$STATE_FILE" ]] && PREV="$(cat "$STATE_FILE")"
+DATA_UPDATED=0
+CAL_END=""
+[[ -f "$CN_DATA/calendars/day.txt" ]] && CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
+
 if [[ "$FORCE" -eq 0 && "$PREV" == "$TAG" ]]; then
-  CAL_END=""
-  [[ -f "$CN_DATA/calendars/day.txt" ]] && CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
-  log "Already on tag=$TAG (calendar_end=$CAL_END); skip"
-  exit 0
-fi
+  log "Already on tag=$TAG (calendar_end=$CAL_END); skip download, continue evolve"
+else
+  TAR="$WORKDIR/qlib_bin_${TAG}.tar.gz"
+  rm -f "$TAR"
+  if ! DL_SRC="$(download_file "$ASSET_URL" "$TAR")"; then
+    log "ERROR: download failed for $ASSET_URL"
+    exit 1
+  fi
+  log "downloaded via $DL_SRC size=$(du -h "$TAR" | awk '{print $1}')"
 
-TAR="$WORKDIR/qlib_bin_${TAG}.tar.gz"
-rm -f "$TAR"
-if ! DL_SRC="$(download_file "$ASSET_URL" "$TAR")"; then
-  log "ERROR: download failed for $ASSET_URL"
-  exit 1
-fi
-log "downloaded via $DL_SRC size=$(du -h "$TAR" | awk '{print $1}')"
+  # sanity: gzip header
+  if ! gzip -t "$TAR" 2>/dev/null; then
+    log "ERROR: archive is not valid gzip"
+    exit 1
+  fi
 
-# sanity: gzip header
-if ! gzip -t "$TAR" 2>/dev/null; then
-  log "ERROR: archive is not valid gzip"
-  exit 1
-fi
+  TS="$(date '+%Y%m%d_%H%M%S')"
+  BAK=""
+  if [[ -d "$CN_DATA" ]]; then
+    BAK="$DATA_ROOT/cn_data.bak_$TS"
+    log "backup $CN_DATA -> $BAK"
+    mv "$CN_DATA" "$BAK"
+  fi
+  mkdir -p "$CN_DATA"
+  log "extract into $CN_DATA"
+  tar -zxf "$TAR" -C "$CN_DATA" --strip-components=1
 
-TS="$(date '+%Y%m%d_%H%M%S')"
-BAK=""
-if [[ -d "$CN_DATA" ]]; then
-  BAK="$DATA_ROOT/cn_data.bak_$TS"
-  log "backup $CN_DATA -> $BAK"
-  mv "$CN_DATA" "$BAK"
-fi
-mkdir -p "$CN_DATA"
-log "extract into $CN_DATA"
-tar -zxf "$TAR" -C "$CN_DATA" --strip-components=1
+  if [[ ! -f "$CN_DATA/calendars/day.txt" ]]; then
+    log "ERROR: extract missing calendars/day.txt; restoring backup"
+    rm -rf "$CN_DATA"
+    [[ -n "$BAK" ]] && mv "$BAK" "$CN_DATA"
+    exit 1
+  fi
 
-if [[ ! -f "$CN_DATA/calendars/day.txt" ]]; then
-  log "ERROR: extract missing calendars/day.txt; restoring backup"
-  rm -rf "$CN_DATA"
-  [[ -n "$BAK" ]] && mv "$BAK" "$CN_DATA"
-  exit 1
-fi
+  CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
+  log "calendar_end=$CAL_END"
+  DATA_UPDATED=1
 
-CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
-log "calendar_end=$CAL_END"
+  # prune old backups
+  mapfile -t OLD_BAKS < <(ls -1dt "$DATA_ROOT"/cn_data.bak_* 2>/dev/null || true)
+  if ((${#OLD_BAKS[@]} > KEEP_BACKUPS)); then
+    for ((i=KEEP_BACKUPS; i<${#OLD_BAKS[@]}; i++)); do
+      log "prune backup ${OLD_BAKS[$i]}"
+      rm -rf "${OLD_BAKS[$i]}"
+    done
+  fi
 
-# prune old backups
-mapfile -t OLD_BAKS < <(ls -1dt "$DATA_ROOT"/cn_data.bak_* 2>/dev/null || true)
-if ((${#OLD_BAKS[@]} > KEEP_BACKUPS)); then
-  for ((i=KEEP_BACKUPS; i<${#OLD_BAKS[@]}; i++)); do
-    log "prune backup ${OLD_BAKS[$i]}"
-    rm -rf "${OLD_BAKS[$i]}"
-  done
-fi
-
-patch_yaml_end() {
-  local yaml="$1" end="$2"
-  [[ -f "$yaml" ]] || { log "WARN: missing yaml $yaml"; return 0; }
-  "$VENV/bin/python" - <<'PY' "$yaml" "$end"
+  patch_yaml_end() {
+    local yaml="$1" end="$2"
+    [[ -f "$yaml" ]] || { log "WARN: missing yaml $yaml"; return 0; }
+    "$VENV/bin/python" - <<'PY' "$yaml" "$end"
 from pathlib import Path
 import re, sys
 path = Path(sys.argv[1])
@@ -202,45 +220,120 @@ if text2 != text:
 else:
     print(f"no change {path}")
 PY
-}
+  }
 
-patch_yaml_end "$QRUN_YAML" "$CAL_END"
-patch_yaml_end "$STUDIO_YAML" "$CAL_END"
+  patch_yaml_end "$QRUN_YAML" "$CAL_END"
+  patch_yaml_end "$STUDIO_YAML" "$CAL_END"
 
-echo "$TAG" > "$STATE_FILE"
-log "state updated: tag=$TAG"
+  echo "$TAG" > "$STATE_FILE"
+  log "state updated: tag=$TAG"
 
-# keep last downloaded tar only for current tag
-find "$WORKDIR" -maxdepth 1 -name 'qlib_bin_*.tar.gz' ! -name "qlib_bin_${TAG}.tar.gz" -delete 2>/dev/null || true
+  # keep last downloaded tar only for current tag
+  find "$WORKDIR" -maxdepth 1 -name 'qlib_bin_*.tar.gz' ! -name "qlib_bin_${TAG}.tar.gz" -delete 2>/dev/null || true
+fi
+
+# Interim patch when official release lags (weekdays). Catch up day-by-day up to yesterday
+# (avoid patching an incomplete session before close).
+TODAY="$(date '+%Y-%m-%d')"
+DOW="$(date '+%u')"  # 1=Mon .. 5=Fri
+PATCH_UNTIL="$TODAY"
+# Before 16:00 local, only catch up through previous calendar day.
+if [[ "$(date '+%H%M')" < "1600" ]]; then
+  PATCH_UNTIL="$("$VENV/bin/python" - <<'PY'
+from datetime import date, timedelta
+d = date.today() - timedelta(days=1)
+while d.weekday() >= 5:
+    d -= timedelta(days=1)
+print(d.isoformat())
+PY
+)"
+fi
+if [[ "$DOW" -le 5 && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" ]]; then
+  log "calendar_end=$CAL_END < patch_until=$PATCH_UNTIL; try sina scaled patch + dump_update"
+  PATCH_OK=0
+  # Limit catch-up loops to avoid runaway (max 5 trading days).
+  for _i in 1 2 3 4 5; do
+    CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
+    [[ "$CAL_END" < "$PATCH_UNTIL" ]] || break
+    CSV_DIR="$WORKDIR/scaled_patch_csv"
+    if ! "$VENV/bin/python" "$QLIB_ROOT/apps/studio/scripts/patch_cn_data_today_scaled.py" --workers 12; then
+      log "WARN: scaled csv build failed at calendar_end=$CAL_END"
+      break
+    fi
+    if ! (
+      cd "$QLIB_ROOT"
+      "$VENV/bin/python" scripts/dump_bin.py dump_update \
+        --data_path "$CSV_DIR" \
+        --qlib_dir "$CN_DATA" \
+        --include_fields open,close,high,low,volume,amount,factor,change,adjclose,vwap \
+        --date_field_name date \
+        --symbol_field_name symbol \
+        --max_workers 16
+    ); then
+      log "WARN: dump_update failed after scaled csv"
+      break
+    fi
+    CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
+    echo "${CAL_END}-sina-scaled" > "$STATE_DIR/last_intraday_patch"
+    log "patched+dumped calendar_end=$CAL_END"
+    PATCH_OK=1
+    DATA_UPDATED=1
+  done
+  if [[ "$PATCH_OK" -eq 0 ]]; then
+    log "WARN: interim patch did not advance calendar; continue with calendar_end=$CAL_END"
+  fi
+fi
+
+# Align csi*/all instrument ends with calendar (avoid stale prediction pool).
+log "sync instrument ends"
+(
+  cd "$QLIB_ROOT/apps/studio"
+  export PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}"
+  "$VENV/bin/python" - <<'PY'
+from app.services.production.instruments_sync import sync_instrument_ends
+print(sync_instrument_ends())
+PY
+) || log "WARN: instruments sync failed"
 
 if [[ "$SKIP_QRUN" -eq 1 ]]; then
-  log "skip qrun (--data-only/--skip-qrun)"
+  log "skip evolve (--data-only/--skip-qrun) data_updated=$DATA_UPDATED"
   log "==== done (data only) ===="
   exit 0
 fi
 
-# Production pipeline (6 routes): ensemble/online + backfill + eval
-# Legacy single qrun kept as fallback if production pipeline fails.
-log "production_pipeline daily"
+# Production evolve-daily: online + IC history + weight adapt + gated challenger
+EVOLVE_ARGS=(evolve-daily)
+if [[ "$SKIP_CHALLENGER" -eq 1 ]]; then
+  EVOLVE_ARGS+=(--skip-challenger)
+fi
+log "production_pipeline ${EVOLVE_ARGS[*]}"
 if ! (
   cd "$QLIB_ROOT/apps/studio"
   export PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}"
   export MLFLOW_TRACKING_URI="file:${QLIB_ROOT}/examples/mlruns"
-  "$VENV/bin/python" scripts/production_pipeline.py daily
+  "$VENV/bin/python" scripts/production_pipeline.py "${EVOLVE_ARGS[@]}"
 ); then
-  log "WARN: production_pipeline failed; fallback qrun"
-  cd "$QLIB_ROOT/examples"
-  qrun "$QRUN_YAML"
-  (
-    cd "$QLIB_ROOT/apps/studio/backend"
+  log "WARN: evolve-daily failed; fallback evolve-daily --skip-challenger"
+  if ! (
+    cd "$QLIB_ROOT/apps/studio"
     export PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}"
-    "$VENV/bin/python" - <<'PY'
+    export MLFLOW_TRACKING_URI="file:${QLIB_ROOT}/examples/mlruns"
+    "$VENV/bin/python" scripts/production_pipeline.py evolve-daily --skip-challenger
+  ); then
+    log "WARN: production_pipeline failed; fallback qrun"
+    cd "$QLIB_ROOT/examples"
+    qrun "$QRUN_YAML"
+    (
+      cd "$QLIB_ROOT/apps/studio/backend"
+      export PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}"
+      "$VENV/bin/python" - <<'PY'
 from app.services.board_cache import cache_clear
 from app.services.prediction_tracker import backfill_prediction_outcomes, learning_stats
 cache_clear()
 print("backfill", backfill_prediction_outcomes())
 print("stats", learning_stats())
 PY
-  )
+    )
+  fi
 fi
-log "==== done (data + production pipeline) ===="
+log "==== done (data + evolve-daily) data_updated=$DATA_UPDATED ===="

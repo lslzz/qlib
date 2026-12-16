@@ -14,6 +14,7 @@ import DataHealth from "./components/DataHealth";
 import Warnings from "./components/Warnings";
 import { useTranslation } from "./i18n";
 
+const DecisionDesk = lazy(() => import("./components/DecisionDesk"));
 const LeaderBoard = lazy(() => import("./components/LeaderBoard"));
 const WatchFocus = lazy(() => import("./components/WatchFocus"));
 const DecisionTerminal = lazy(() => import("./components/DecisionTerminal"));
@@ -23,18 +24,16 @@ const BacktestAnalyzer = lazy(() => import("./components/BacktestAnalyzer"));
 const RDAgentRunner = lazy(() => import("./components/RDAgentRunner"));
 
 export default function App() {
-  const [loading, setLoading] = useState(true);
   const [backendOk, setBackendOk] = useState(false);
   const [backendError, setBackendError] = useState(false);
   const [qlibStatus, setQlibStatus] = useState<QlibStatusResponse | null>(null);
   const [dataPath, setDataPath] = useState("");
   const [appVersion, setAppVersion] = useState("");
-  const [currentPage, setCurrentPage] = useState("leaders");
+  const [currentPage, setCurrentPage] = useState("desk");
 
   const { t, language, setLanguage } = useTranslation();
 
   const loadAll = useCallback(async () => {
-    setLoading(true);
     setBackendError(false);
     try {
       const [health, status, settings] = await Promise.all([
@@ -49,8 +48,6 @@ export default function App() {
     } catch {
       setBackendOk(false);
       setBackendError(true);
-    } finally {
-      setLoading(false);
     }
   }, []);
 
@@ -67,54 +64,46 @@ export default function App() {
 
   const ready = qlibStatus?.ready ?? false;
 
-  if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary mx-auto mb-4"></div>
-          <p className="font-body-md text-on-surface-variant">
-            {t('dashboard.loadingStatus')}
-          </p>
-        </div>
-      </div>
-    );
-  }
-
   const pageTitle =
-    currentPage === "leaders"
-      ? t("leaders.title")
-      : currentPage === "focus"
-        ? t("focus.title")
-        : currentPage === "decision"
-          ? t("decision.title")
-          : currentPage === "dashboard"
-            ? t("dashboard.title")
-            : currentPage === "workflows"
-              ? t("workflow.title")
-              : currentPage === "experiments"
-                ? t("experiment.title")
-                : currentPage === "backtest"
-                  ? t("backtest.title")
-                  : t("rdagent.title");
+    currentPage === "desk"
+      ? t("desk.title")
+      : currentPage === "leaders"
+        ? t("leaders.title")
+        : currentPage === "focus"
+          ? t("focus.title")
+          : currentPage === "decision"
+            ? t("decision.title")
+            : currentPage === "dashboard"
+              ? t("dashboard.title")
+              : currentPage === "workflows"
+                ? t("workflow.title")
+                : currentPage === "experiments"
+                  ? t("experiment.title")
+                  : currentPage === "backtest"
+                    ? t("backtest.title")
+                    : t("rdagent.title");
 
   const pageSubtitle =
-    currentPage === "leaders"
-      ? t("leaders.subtitle")
-      : currentPage === "focus"
-        ? t("focus.subtitle")
-        : currentPage === "decision"
-          ? t("decision.subtitle")
-          : currentPage === "dashboard"
-            ? t("dashboard.subtitle")
-            : currentPage === "workflows"
-              ? t("workflow.subtitle")
-              : currentPage === "experiments"
-                ? t("experiment.subtitle")
-                : currentPage === "backtest"
-                  ? t("backtest.subtitle")
-                  : t("rdagent.subtitle");
+    currentPage === "desk"
+      ? t("desk.subtitle")
+      : currentPage === "leaders"
+        ? t("leaders.subtitle")
+        : currentPage === "focus"
+          ? t("focus.subtitle")
+          : currentPage === "decision"
+            ? t("decision.subtitle")
+            : currentPage === "dashboard"
+              ? t("dashboard.subtitle")
+              : currentPage === "workflows"
+                ? t("workflow.subtitle")
+                : currentPage === "experiments"
+                  ? t("experiment.subtitle")
+                  : currentPage === "backtest"
+                    ? t("backtest.subtitle")
+                    : t("rdagent.subtitle");
 
   const mobilePages: { id: string; label: string }[] = [
+    { id: "desk", label: t("nav.desk") },
     { id: "leaders", label: t("nav.leaders") },
     { id: "focus", label: t("nav.focus") },
     { id: "decision", label: t("nav.decision") },
@@ -125,6 +114,8 @@ export default function App() {
     { id: "rdagent", label: t("nav.rdAgentCenter") },
   ];
 
+  const hideChromeHeader = currentPage === "desk";
+
   return (
     <div className="min-h-screen flex bg-background">
       <Sidebar
@@ -134,7 +125,6 @@ export default function App() {
       />
 
       <main className="flex-1 flex flex-col md:ml-64 w-full">
-        {/* Mobile Top Bar */}
         <header className="bg-surface-container-lowest text-on-surface font-body-sm border-b border-outline-variant flex justify-between items-center h-12 px-4 w-full z-50 md:hidden">
           <div className="flex items-center space-x-1 overflow-x-auto">
             {mobilePages.map((p) => (
@@ -154,7 +144,7 @@ export default function App() {
           <div className="flex items-center space-x-2">
             <select
               value={language}
-              onChange={(e) => setLanguage(e.target.value as 'en' | 'zh-CN')}
+              onChange={(e) => setLanguage(e.target.value as "en" | "zh-CN")}
               className="bg-surface-container-low border border-outline-variant rounded px-1 py-0.5 text-[10px] text-on-surface focus:outline-none focus:border-primary"
             >
               <option value="en">EN</option>
@@ -169,33 +159,33 @@ export default function App() {
           </div>
         </header>
 
-        {/* Dashboard Content */}
         <div className="p-container-margin md:p-8 space-y-8 flex-1">
-          {/* Page Header */}
-          <div className="flex justify-between items-end border-b border-outline-variant pb-4">
-            <div>
-              <h2 className="font-headline-sm text-headline-sm text-on-surface">
-                {pageTitle}
-              </h2>
-              <p className="font-body-md text-body-md text-on-surface-variant mt-1">
-                {pageSubtitle}
-              </p>
-            </div>
-            {currentPage === "dashboard" && (
-              <button
-                onClick={loadAll}
-                className="bg-primary text-on-primary border border-primary px-3 py-1.5 rounded font-body-sm text-body-sm hover:opacity-90 transition-opacity flex items-center shadow-sm"
-              >
-                <span
-                  className="material-symbols-outlined text-[16px] mr-1"
-                  style={{ fontVariationSettings: "'FILL' 1" }}
+          {!hideChromeHeader && (
+            <div className="flex justify-between items-end border-b border-outline-variant pb-4">
+              <div>
+                <h2 className="font-headline-sm text-headline-sm text-on-surface">
+                  {pageTitle}
+                </h2>
+                <p className="font-body-md text-body-md text-on-surface-variant mt-1">
+                  {pageSubtitle}
+                </p>
+              </div>
+              {currentPage === "dashboard" && (
+                <button
+                  onClick={loadAll}
+                  className="bg-primary text-on-primary border border-primary px-3 py-1.5 rounded font-body-sm text-body-sm hover:opacity-90 transition-opacity flex items-center shadow-sm"
                 >
-                  refresh
-                </span>
-                {t('dashboard.refreshStatus')}
-              </button>
-            )}
-          </div>
+                  <span
+                    className="material-symbols-outlined text-[16px] mr-1"
+                    style={{ fontVariationSettings: "'FILL' 1" }}
+                  >
+                    refresh
+                  </span>
+                  {t("dashboard.refreshStatus")}
+                </button>
+              )}
+            </div>
+          )}
 
           {currentPage === "dashboard" ? (
             <>
@@ -234,7 +224,9 @@ export default function App() {
                 </div>
               }
             >
-              {currentPage === "leaders" ? (
+              {currentPage === "desk" ? (
+                <DecisionDesk />
+              ) : currentPage === "leaders" ? (
                 <LeaderBoard />
               ) : currentPage === "focus" ? (
                 <WatchFocus />

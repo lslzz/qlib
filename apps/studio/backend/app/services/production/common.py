@@ -19,7 +19,14 @@ def ensure_qlib(cfg: dict[str, Any], provider_uri: str | dict | None = None) -> 
         os.environ["MLFLOW_TRACKING_URI"] = str(mlflow_uri)
 
     uri = provider_uri if provider_uri is not None else cfg["paths"]["provider_uri"]
-    qlib.init(provider_uri=uri, region=REG_CN)
+    init_kwargs: dict[str, Any] = {"provider_uri": uri, "region": REG_CN}
+    kernels = os.environ.get("STUDIO_QLIB_KERNELS")
+    if kernels:
+        init_kwargs["kernels"] = max(1, int(kernels))
+    mem_cache = os.environ.get("STUDIO_QLIB_MEM_CACHE")
+    if mem_cache:
+        init_kwargs["mem_cache_size_limit"] = int(mem_cache)
+    qlib.init(**init_kwargs)
 
 
 def calendar_end(provider_uri: str, start: str = "2020-01-01") -> str:

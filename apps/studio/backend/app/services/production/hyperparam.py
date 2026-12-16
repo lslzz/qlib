@@ -9,6 +9,63 @@ from app.services.production.common import dump_json, ensure_qlib, report_subdir
 from app.services.production.config import load_pipeline_config
 from app.services.production.datasets import build_handler_dataset
 
+LGB_OVERLAY_KEYS = (
+    "colsample_bytree",
+    "learning_rate",
+    "subsample",
+    "lambda_l1",
+    "lambda_l2",
+    "max_depth",
+    "num_leaves",
+)
+
+
+def load_applied_lgb_kwargs(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    cfg = cfg or load_pipeline_config()
+    path = state_path(cfg, "applied_lgb_kwargs.json")
+    if not path.exists():
+        return {}
+    try:
+        import json
+
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    kwargs = raw.get("kwargs") if isinstance(raw, dict) else None
+    return dict(kwargs) if isinstance(kwargs, dict) else {}
+
+
+def apply_best_hyperparams(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Persist Optuna best LGB params so daily train / rolling actually use them."""
+    import json
+
+    cfg = cfg or load_pipeline_config()
+    src = state_path(cfg, "last_hyperparam.json")
+    if not src.exists():
+        return {"ok": False, "skipped": True, "reason": "no_last_hyperparam"}
+    try:
+        best = json.loads(src.read_text(encoding="utf-8"))
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    params = dict(best.get("best_params") or {})
+    if not params:
+        return {"ok": False, "skipped": True, "reason": "no_best_params"}
+    caps = (cfg.get("capabilities") or {}).get("hyperparam") or {}
+    kwargs: dict[str, Any] = {"loss": "mse", "num_threads": int(caps.get("num_threads") or 8)}
+    for key in LGB_OVERLAY_KEYS:
+        if key in params:
+            kwargs[key] = params[key]
+    payload = {
+        "ok": True,
+        "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "source_finished_at": best.get("finished_at"),
+        "best_value": best.get("best_value"),
+        "kwargs": kwargs,
+    }
+    dump_json(state_path(cfg, "applied_lgb_kwargs.json"), payload)
+    dump_json(report_subdir(cfg, "hyperparam") / "applied_lgb_kwargs.json", payload)
+    return payload
+
 
 def run_hyperparam(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg = cfg or load_pipeline_config()
@@ -92,4 +149,6 @@ def run_hyperparam(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     dump_json(state_path(cfg, "last_hyperparam.json"), best)
     # also write suggested overlay for ensemble lightgbm kwargs
     dump_json(out_dir / "suggested_lgb_kwargs.json", {"kwargs": best["best_params"]})
+    best["applied"] = apply_best_hyperparams(cfg)
+    dump_json(state_path(cfg, "last_hyperparam.json"), best)
     return best

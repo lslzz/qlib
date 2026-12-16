@@ -47,3 +47,16 @@ factors:
   expression: Mean($volume, 20)/(Mean($volume, 5)+1e-12)
   description: 相对5日的20日量能扩张（vol_shrink 取反）
   source: studio_screen
+- name: reversal_10d
+  expression: 0-($close / Ref($close, 10) - 1)
+  description: '[Reversal] negative 10-day return from RD-Agent job17 SUCCESS'
+  source: rdagent:live_job17_20261216/factors.json
+- name: vol_20d
+  expression: Std($close/Ref($close,1)-1, 20)
+  description: '[Volatility] 20-day return std from RD-Agent job16 SUCCESS'
+  source: rdagent:live_job17_20261216/factors.json
+- name: vwap_dev_20d
+  expression: ($close - Sum($close*$volume, 20)/(Sum($volume, 20)+1e-12))/(Sum($close*$volume,
+    20)/(Sum($volume, 20)+1e-12)+1e-12)
+  description: '[VWAP Deviation] 20-day close vs VWAP from RD-Agent job17 SUCCESS'
+  source: rdagent:live_job17_20261216/factors.json
