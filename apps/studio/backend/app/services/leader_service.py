@@ -262,7 +262,7 @@ def _candidate_advice(c: dict[str, Any], sentiment_label: str) -> str:
     elif chg is not None and chg <= -0.05:
         parts.append("当日调整较大，优先看承接而非抄底")
 
-    parts.append("不匹配形态则放弃")
+    parts.append("模型对应 T+1 尾盘→T+5 持有节奏，次日优先午后/尾盘低吸，不早盘追开盘")
     return "；".join(parts) + "。"
 
 
@@ -719,14 +719,26 @@ def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) ->
     label = sentiment.get("label") or "中性"
     weak = label in {"弱", "偏弱"}
 
-    # Prefer model score; in weak tape heavily boost MA5 pullback setups
+    # Always keep model_score as the primary ranking signal; use MA5 / extreme
+    # tape conditions only as bounded adjustments so top model picks are never
+    # evicted by a hard binary near_ma5 gate.
     def _rank_key(c: dict[str, Any]) -> tuple:
+        score = float(c.get("model_score") or 0.0)
         ma5 = c.get("ma5_bias")
-        near_ma5 = 1 if (ma5 is not None and abs(ma5) <= 0.025) else 0
-        not_extended = 1 if (ma5 is not None and ma5 < 0.05) else 0
-        if weak:
-            return (near_ma5, not_extended, c["model_score"], c["composite_score"])
-        return (c["model_score"], near_ma5, c["composite_score"])
+        chg = c.get("change")
+        adj = 0.0
+        # Mild bonus for healthy MA5 pullback within the same score tier
+        if ma5 is not None and -0.02 <= ma5 <= 0.025:
+            adj += 0.08 if weak else 0.04
+        # Penalize unbuyable limit-up / overextended chase setups
+        if chg is not None and chg >= 0.085:
+            adj -= 0.60
+        if ma5 is not None and ma5 > 0.08:
+            adj -= 0.50 if weak else 0.35
+        # Penalize sharp breakdown falling knives (big red day well below MA5)
+        if chg is not None and chg <= -0.05 and ma5 is not None and ma5 < -0.04:
+            adj -= 0.50
+        return (round(score + adj, 6), score, float(c.get("composite_score") or 0.0))
 
     ranked = sorted(candidates, key=_rank_key, reverse=True)
     picks = ranked[:topk]

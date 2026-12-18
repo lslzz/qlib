@@ -182,6 +182,10 @@ class LearningBlock(BaseModel):
     filled: int = 0
     buy_n: int | None = None
     buy_hit_rate_5d: float | None = None
+    buy_n_1d: int | None = None
+    buy_hit_rate_1d: float | None = None
+    buy_n_t1_t5: int | None = None
+    buy_hit_rate_t1_t5: float | None = None
     sell_n: int | None = None
     sell_hit_rate_5d: float | None = None
     note: str = ""
