@@ -296,6 +296,35 @@ def portfolio_client(tmp_path: Path, monkeypatch):
             for i in insts
         },
     )
+    monkeypatch.setattr(
+        rs,
+        "screen_events_batch",
+        lambda insts, stock_names=None, force_refresh=False, ref_date=None: {
+            i: {
+                "level": "YELLOW" if i == "SH600183" else "GREEN",
+                "label": "事件提示" if i == "SH600183" else "近7日无雷",
+                "flags": ["指数成分调整：重要指数调整，今日盘后生效（12-18）"] if i == "SH600183" else [],
+                "events": (
+                    [
+                        {
+                            "severity": "YELLOW",
+                            "category": "INDEX_ADJUST",
+                            "category_label": "指数成分调整",
+                            "date": "2026-12-18",
+                            "title": "重要指数调整，今日盘后生效",
+                            "source": "新浪资讯",
+                            "url": "https://finance.sina.com.cn/example",
+                        }
+                    ]
+                    if i == "SH600183"
+                    else []
+                ),
+                "checked_count": 3,
+                "summary": "指数成分调整：重要指数调整，今日盘后生效（12-18）" if i == "SH600183" else "近 7 日无重大负面事件",
+            }
+            for i in insts
+        },
+    )
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
@@ -378,6 +407,18 @@ def test_portfolio_api_full_lifecycle(portfolio_client: TestClient):
     r_s2 = portfolio_client.post("/api/portfolio/snapshot?snap_date=2026-12-18")
     assert r_s2.status_code == 200
     assert r_s2.json()["snap_date"] == "2026-12-18"
+
+    # 9. Webhook notify dry-run renders markdown with event risk alert; missing URL fails with 400
+    r_dry = portfolio_client.post("/api/portfolio/notify", json={"live_check": True, "dry_run": True})
+    assert r_dry.status_code == 200
+    dry = r_dry.json()
+    assert dry["ok"] is True
+    assert dry["dry_run"] is True
+    assert "生益科技" in dry["markdown"]
+    assert "重要指数调整" in dry["markdown"]
+
+    r_no_url = portfolio_client.post("/api/portfolio/notify", json={"live_check": False, "dry_run": False})
+    assert r_no_url.status_code == 400
 
 
 # ---------------------------------------------------------------------------
@@ -483,3 +524,90 @@ def test_industry_relative_factors_and_dual_window_gate():
     ev = evaluate_factor_dual_window(f, f * 0.5 + 0.01, short_days=20, long_days=60)
     assert ev["passed"] is True
     assert ev["long_252d"]["ic_mean"] > 0.99
+
+
+# ---------------------------------------------------------------------------
+# 5. Event / Announcement Risk Screening & Webhook Notification Tests
+# ---------------------------------------------------------------------------
+
+def test_event_risk_rules_and_false_positive_guards():
+    from app.services.event_risk import evaluate_event_risk
+
+    ref = date(2026, 12, 18)
+
+    # 1. Benign announcements + negative-reduction/positive-earnings/futures noise -> GREEN
+    clean = evaluate_event_risk(
+        {
+            "announcements": [
+                {"date": "2026-12-17", "title": "关于控股股东承诺不减持公司股份的公告", "columns": []},
+                {"date": "2026-12-16", "title": "关于部分限制性股票回购注销完成的公告", "columns": []},
+                {"date": "2026-12-15", "title": "2026年度业绩预增公告", "columns": []},
+                {"date": "2026-12-01", "title": "关于股东减持计划预披露公告（超过7天前）", "columns": []},
+            ],
+            "unlocks": [
+                {"date": "2026-12-25", "free_ratio": 0.002, "market_cap_wan": 5000.0, "share_type": "股权激励限售股份"},
+            ],
+            "news": [
+                {"date": "2026-12-18", "title": "富时中国A50指数期货开盘涨0.41%", "url": "https://example.com/1"},
+            ],
+        },
+        stock_name="三花智控",
+        ref_date=ref,
+    )
+    assert clean["level"] == "GREEN"
+    assert clean["events"] == []
+
+    # 2. Index adjustment external news (like today's 生益科技 FTSE A50 shock) -> YELLOW
+    idx_warn = evaluate_event_risk(
+        {
+            "announcements": [],
+            "unlocks": [],
+            "news": [
+                {
+                    "date": "2026-12-18",
+                    "title": "重要指数调整，今日盘后生效，涉多只热门股",
+                    "url": "https://finance.sina.com.cn/doc-123",
+                }
+            ],
+        },
+        stock_name="生益科技",
+        ref_date=ref,
+    )
+    assert idx_warn["level"] == "YELLOW"
+    assert idx_warn["events"][0]["category"] == "INDEX_ADJUST"
+
+    # 3. Direct exclusion naming stock + shareholder reduction + large unlock -> RED
+    severe = evaluate_event_risk(
+        {
+            "announcements": [
+                {"date": "2026-12-17", "title": "关于持股5%以上股东减持股份预披露公告", "columns": []},
+                {"date": "2026-12-16", "title": "关于收到中国证监会立案告知书的公告", "columns": []},
+            ],
+            "unlocks": [
+                {"date": "2026-12-22", "free_ratio": 0.085, "market_cap_wan": 320000.0, "share_type": "首发原股东限售股份"},
+            ],
+            "news": [
+                {"date": "2026-12-18", "title": "富时A50季调生效：生益科技被剔除出指数成分股", "url": "https://example.com/2"},
+            ],
+        },
+        stock_name="生益科技",
+        ref_date=ref,
+    )
+    assert severe["level"] == "RED"
+    cats = {e["category"] for e in severe["events"]}
+    assert {"REGULATORY", "REDUCTION", "UNLOCK", "INDEX_ADJUST"} <= cats
+
+
+def test_webhook_payload_adapters():
+    from app.services.notify_service import build_webhook_payload
+
+    fs = build_webhook_payload("https://open.feishu.cn/open-apis/bot/v2/hook/abc", "标题", "内容")
+    assert fs["msg_type"] == "interactive"
+
+    wc = build_webhook_payload("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc", "标题", "内容")
+    assert wc["msgtype"] == "markdown"
+
+    dt = build_webhook_payload("https://oapi.dingtalk.com/robot/send?access_token=abc", "标题", "内容")
+    assert dt["msgtype"] == "markdown"
+    assert dt["markdown"]["title"] == "标题"
+

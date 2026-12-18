@@ -19,6 +19,7 @@ import {
   updatePortfolioConfig,
 } from "../api/client";
 import type {
+  EventRiskInfo,
   FundamentalRiskInfo,
   PortfolioDashboardResponse,
   ProductionStatus,
@@ -84,6 +85,45 @@ function FundamentalBadge({ info }: { info?: FundamentalRiskInfo }) {
   );
 }
 
+function EventRiskBadge({ info }: { info?: EventRiskInfo }) {
+  if (!info || info.level === "UNKNOWN") {
+    return null;
+  }
+  const cls =
+    info.level === "RED"
+      ? "bg-loss/20 text-loss border-loss/40"
+      : info.level === "YELLOW"
+        ? "bg-tertiary/20 text-tertiary border-tertiary/40"
+        : "bg-gain/10 text-gain/90 border-gain/25";
+  const topEvent = info.events?.[0];
+  return (
+    <div title={info.summary} className="space-y-0.5">
+      <span className={`inline-block px-1.5 py-0.5 rounded border text-[10px] font-medium ${cls}`}>
+        {info.label}
+      </span>
+      {topEvent && (
+        <div className="text-[10px] text-tertiary truncate max-w-[195px]">
+          {topEvent.url ? (
+            <a
+              href={topEvent.url}
+              target="_blank"
+              rel="noreferrer"
+              className="hover:underline"
+              title={`${topEvent.date} · ${topEvent.source} · ${topEvent.title}`}
+            >
+              {topEvent.category_label}：{topEvent.title}
+            </a>
+          ) : (
+            <span>
+              {topEvent.category_label}：{topEvent.title}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface EditableOrder {
   key: string;
   side: "SELL" | "BUY";
@@ -102,6 +142,7 @@ interface EditableOrder {
   reason: string;
   riskNote?: string;
   fundamental?: FundamentalRiskInfo;
+  eventRisk?: EventRiskInfo;
   heldDays?: number;
   pnlPct?: number | null;
   selected: boolean;
@@ -173,6 +214,7 @@ export default function DecisionDesk() {
         reason: b.reason,
         riskNote: b.risk_note,
         fundamental: b.fundamental,
+        eventRisk: b.event_risk,
         selected: true,
       });
     }
@@ -194,7 +236,7 @@ export default function DecisionDesk() {
         setCashInput(String(Math.round(res.config.cash_balance)));
         hydrateOrders(res);
         if (liveCheck) {
-          setToast("已完成 14:45 实时涨跌停与停牌校验，调仓清单已按最新报价更新");
+          setToast("已完成 14:45 实时盘口、财务与近 7 日公告/事件校验，调仓清单已按最新状态更新");
         }
       } catch (e) {
         setError(e instanceof Error ? e.message : "加载实战组合台失败");
@@ -429,7 +471,7 @@ export default function DecisionDesk() {
               className="bg-primary text-on-primary px-3.5 py-2 rounded-md text-xs font-medium hover:opacity-90 disabled:opacity-50 flex items-center gap-1.5 shadow-sm"
             >
               <span className="material-symbols-outlined text-[16px]">verified</span>
-              {checkingLive ? "校验实时盘口…" : "14:45 实时涨跌停校验"}
+              {checkingLive ? "校验盘口与公告…" : "14:45 盘口 & 公告校验"}
             </button>
             <button
               onClick={() => {
@@ -883,7 +925,7 @@ export default function DecisionDesk() {
                             <th className="px-2.5 py-2 text-right">买入股数</th>
                             <th className="px-2.5 py-2 text-right">参考价 / 涨跌</th>
                             <th className="px-2.5 py-2 text-right">预计金额</th>
-                            <th className="px-2.5 py-2">财务排雷</th>
+                            <th className="px-2.5 py-2">财务 / 事件排雷</th>
                             <th className="px-2.5 py-2">盘口风控</th>
                           </tr>
                         </thead>
@@ -965,8 +1007,9 @@ export default function DecisionDesk() {
                               <td className="px-2.5 py-2 text-right font-label-mono tabular-nums">
                                 {fmtMoney(o.shares * o.price)}
                               </td>
-                              <td className="px-2.5 py-2">
+                              <td className="px-2.5 py-2 space-y-1">
                                 <FundamentalBadge info={o.fundamental} />
+                                <EventRiskBadge info={o.eventRisk} />
                               </td>
                               <td className="px-2.5 py-2">
                                 {o.limitStatus === "HIGH_CHASE_WARN" ? (
@@ -1109,7 +1152,7 @@ export default function DecisionDesk() {
                           <th className="px-3 py-2 text-right">市值</th>
                           <th className="px-3 py-2 text-right">浮盈亏</th>
                           <th className="px-3 py-2 text-right">模型排名 / 权重</th>
-                          <th className="px-3 py-2">财务排雷</th>
+                          <th className="px-3 py-2">财务 / 事件排雷</th>
                           <th className="px-3 py-2 text-right">持仓天数</th>
                           <th className="px-3 py-2 text-right">操作</th>
                         </tr>
@@ -1153,8 +1196,9 @@ export default function DecisionDesk() {
                                 实 {(h.current_weight * 100).toFixed(1)}% / 目 {(h.target_weight * 100).toFixed(1)}%
                               </div>
                             </td>
-                            <td className="px-3 py-2">
+                            <td className="px-3 py-2 space-y-1">
                               <FundamentalBadge info={h.fundamental} />
+                              <EventRiskBadge info={h.event_risk} />
                             </td>
                             <td className="px-3 py-2 text-right font-label-mono text-on-surface-variant">
                               T+{h.held_days}

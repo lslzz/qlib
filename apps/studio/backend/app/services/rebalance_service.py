@@ -29,6 +29,7 @@ from app.db.models import (
     PortfolioPosition,
     PortfolioTrade,
 )
+from app.services.event_risk import screen_events_batch
 from app.services.fundamental_risk import screen_fundamentals_batch
 from app.services.industry_service import (
     get_industry,
@@ -1409,7 +1410,7 @@ def get_portfolio_dashboard(
         rebalance_weekday=int(cfg.rebalance_weekday),
     )
 
-    # Attach zero-lookahead pre-trade fundamental risk badges to buys & holds
+    # Attach zero-lookahead pre-trade fundamental + 7-day event/announcement risk badges
     screen_insts = list(
         dict.fromkeys(
             [b["instrument"] for b in plan["buys"]]
@@ -1417,6 +1418,10 @@ def get_portfolio_dashboard(
         )
     )
     if screen_insts:
+        stock_names = {
+            item["instrument"]: item.get("name") or ""
+            for item in (plan["buys"] + plan["holds"])
+        }
         try:
             fmap = screen_fundamentals_batch(
                 screen_insts,
@@ -1425,16 +1430,32 @@ def get_portfolio_dashboard(
             )
         except Exception:
             fmap = {}
+        try:
+            emap = screen_events_batch(
+                screen_insts,
+                stock_names=stock_names,
+                force_refresh=live_check,
+            )
+        except Exception:
+            emap = {}
         for b in plan["buys"]:
             finfo = fmap.get(b["instrument"])
             if finfo:
                 b["fundamental"] = finfo
                 if finfo["level"] == "RED":
                     b["risk_note"] = (b.get("risk_note") + "；" if b.get("risk_note") else "") + finfo["summary"]
+            einfo = emap.get(b["instrument"])
+            if einfo:
+                b["event_risk"] = einfo
+                if einfo["level"] in {"RED", "YELLOW"}:
+                    b["risk_note"] = (b.get("risk_note") + "；" if b.get("risk_note") else "") + einfo["summary"]
         for h in plan["holds"]:
             finfo = fmap.get(h["instrument"])
             if finfo:
                 h["fundamental"] = finfo
+            einfo = emap.get(h["instrument"])
+            if einfo:
+                h["event_risk"] = einfo
 
     trades = (
         db.query(PortfolioTrade)

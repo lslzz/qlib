@@ -8,10 +8,12 @@ from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.schemas.portfolio import (
     ExecuteRebalanceRequest,
+    NotifyWebhookRequest,
     PortfolioConfigUpdate,
     PositionUpsertRequest,
 )
 from app.services.industry_service import refresh_industry_map
+from app.services.notify_service import send_rebalance_webhook
 from app.services.rebalance_service import (
     config_to_dict,
     delete_position,
@@ -112,3 +114,21 @@ def portfolio_record_snapshot(
     db: Session = Depends(get_db),
 ):
     return record_daily_nav_snapshot(db, snap_date=snap_date)
+
+
+@router.post("/notify")
+def portfolio_notify_webhook(
+    payload: NotifyWebhookRequest,
+    db: Session = Depends(get_db),
+):
+    dash = get_portfolio_dashboard(db, live_check=payload.live_check)
+    try:
+        return send_rebalance_webhook(
+            dash,
+            webhook_url=payload.webhook_url,
+            dry_run=payload.dry_run,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Webhook 推送失败: {exc}") from exc

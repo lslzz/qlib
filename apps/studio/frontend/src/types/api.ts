@@ -753,6 +753,25 @@ export interface FundamentalRiskInfo {
   summary: string;
 }
 
+export interface EventRiskItem {
+  severity: "RED" | "YELLOW";
+  category: string;
+  category_label: string;
+  date: string;
+  title: string;
+  source: string;
+  url: string;
+}
+
+export interface EventRiskInfo {
+  level: "GREEN" | "YELLOW" | "RED" | "UNKNOWN";
+  label: string;
+  flags: string[];
+  events: EventRiskItem[];
+  checked_count: number;
+  summary: string;
+}
+
 export interface RebalanceBuyOrder {
   action: "ENTER" | "ADD";
   instrument: string;
@@ -774,6 +793,7 @@ export interface RebalanceBuyOrder {
   risk_note: string;
   reason: string;
   fundamental?: FundamentalRiskInfo;
+  event_risk?: EventRiskInfo;
 }
 
 export interface RebalanceHoldItem {
@@ -797,6 +817,7 @@ export interface RebalanceHoldItem {
   limit_status: string;
   note: string;
   fundamental?: FundamentalRiskInfo;
+  event_risk?: EventRiskInfo;
 }
 
 export interface SkippedCandidate {

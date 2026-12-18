@@ -41,3 +41,9 @@ class ExecuteRebalanceRequest(BaseModel):
     orders: list[ExecuteOrderItem] = Field(..., min_length=1)
     trade_date: Optional[str] = None
     signal_asof: Optional[str] = None
+
+
+class NotifyWebhookRequest(BaseModel):
+    webhook_url: Optional[str] = Field(default=None, description="Feishu / WeCom / DingTalk webhook URL")
+    live_check: bool = Field(default=True, description="Run 14:45 live check before formatting briefing")
+    dry_run: bool = Field(default=False, description="Preview formatted message without sending HTTP")
