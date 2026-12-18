@@ -167,7 +167,10 @@ def test_rdagent_logs_and_command_args_are_redacted(client, monkeypatch, tmp_pat
 
 
 def test_missing_rdagent_command_fails_gracefully(client, monkeypatch, tmp_path):
+    from app.services import rdagent_runner
+
     monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(rdagent_runner, "_resolve_rdagent_bin", lambda: "rdagent")
 
     response = client.post(
         "/api/rdagent/jobs",

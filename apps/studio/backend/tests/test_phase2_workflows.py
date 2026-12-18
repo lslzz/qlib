@@ -117,8 +117,8 @@ def test_missing_qrun_fails_gracefully(client, workflow_name, monkeypatch, tmp_p
 
 def test_mlflow_tracking_uri_is_normalized_and_reported(client, tmp_path):
     cases = [
-        ("file:./mlruns", PROJECT_ROOT / "mlruns"),
-        ("./mlruns", PROJECT_ROOT / "mlruns"),
+        ("file:./mlruns", (PROJECT_ROOT / "mlruns").resolve()),
+        ("./mlruns", (PROJECT_ROOT / "mlruns").resolve()),
         (str(tmp_path / "absolute_mlruns"), (tmp_path / "absolute_mlruns").resolve()),
     ]
 
