@@ -27,11 +27,13 @@ FORCE=0
 DATA_ONLY=0
 SKIP_QRUN=0
 SKIP_CHALLENGER=0
+SKIP_GITHUB=0
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=1 ;;
     --data-only|--skip-qrun) DATA_ONLY=1; SKIP_QRUN=1 ;;
     --skip-challenger) SKIP_CHALLENGER=1 ;;
+    --skip-github) SKIP_GITHUB=1 ;;
     -h|--help)
       sed -n '2,14p' "$0"
       exit 0
@@ -106,101 +108,22 @@ download_file() {
   local m
   for m in "${mirrors[@]}"; do
     log "download try: $m" >&2
-    if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 1800 -o "$out" "$m"; then
+    if curl -fsSL --retry 1 --retry-delay 2 --connect-timeout 15 \
+      --speed-time 30 --speed-limit 204800 --max-time 600 -o "$out" "$m"; then
       if [[ -s "$out" ]]; then
         printf '%s\n' "$m"
         return 0
       fi
     fi
+    rm -f "$out"
   done
   return 1
 }
 
-log "==== daily cn_data update start ===="
-API_URL="https://api.github.com/repos/chenditc/investment_data/releases/latest"
-REL_JSON="$WORKDIR/latest_release.json"
-if ! SRC="$(fetch_json "$API_URL" "$REL_JSON")"; then
-  log "ERROR: cannot fetch latest release metadata"
-  exit 1
-fi
-log "release metadata from: $SRC"
-
-TAG="$("$VENV/bin/python" - <<'PY' "$REL_JSON"
-import json, sys
-print(json.load(open(sys.argv[1]))["tag_name"])
-PY
-)"
-ASSET_URL="$("$VENV/bin/python" - <<'PY' "$REL_JSON"
-import json, sys
-d = json.load(open(sys.argv[1]))
-for a in d.get("assets", []):
-    if a.get("name") == "qlib_bin.tar.gz":
-        print(a["browser_download_url"])
-        break
-else:
-    raise SystemExit("qlib_bin.tar.gz not found in release assets")
-PY
-)"
-log "latest tag=$TAG"
-
-PREV=""
-[[ -f "$STATE_FILE" ]] && PREV="$(cat "$STATE_FILE")"
-DATA_UPDATED=0
-CAL_END=""
-[[ -f "$CN_DATA/calendars/day.txt" ]] && CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
-
-if [[ "$FORCE" -eq 0 && "$PREV" == "$TAG" ]]; then
-  log "Already on tag=$TAG (calendar_end=$CAL_END); skip download, continue evolve"
-else
-  TAR="$WORKDIR/qlib_bin_${TAG}.tar.gz"
-  rm -f "$TAR"
-  if ! DL_SRC="$(download_file "$ASSET_URL" "$TAR")"; then
-    log "ERROR: download failed for $ASSET_URL"
-    exit 1
-  fi
-  log "downloaded via $DL_SRC size=$(du -h "$TAR" | awk '{print $1}')"
-
-  # sanity: gzip header
-  if ! gzip -t "$TAR" 2>/dev/null; then
-    log "ERROR: archive is not valid gzip"
-    exit 1
-  fi
-
-  TS="$(date '+%Y%m%d_%H%M%S')"
-  BAK=""
-  if [[ -d "$CN_DATA" ]]; then
-    BAK="$DATA_ROOT/cn_data.bak_$TS"
-    log "backup $CN_DATA -> $BAK"
-    mv "$CN_DATA" "$BAK"
-  fi
-  mkdir -p "$CN_DATA"
-  log "extract into $CN_DATA"
-  tar -zxf "$TAR" -C "$CN_DATA" --strip-components=1
-
-  if [[ ! -f "$CN_DATA/calendars/day.txt" ]]; then
-    log "ERROR: extract missing calendars/day.txt; restoring backup"
-    rm -rf "$CN_DATA"
-    [[ -n "$BAK" ]] && mv "$BAK" "$CN_DATA"
-    exit 1
-  fi
-
-  CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
-  log "calendar_end=$CAL_END"
-  DATA_UPDATED=1
-
-  # prune old backups
-  mapfile -t OLD_BAKS < <(ls -1dt "$DATA_ROOT"/cn_data.bak_* 2>/dev/null || true)
-  if ((${#OLD_BAKS[@]} > KEEP_BACKUPS)); then
-    for ((i=KEEP_BACKUPS; i<${#OLD_BAKS[@]}; i++)); do
-      log "prune backup ${OLD_BAKS[$i]}"
-      rm -rf "${OLD_BAKS[$i]}"
-    done
-  fi
-
-  patch_yaml_end() {
-    local yaml="$1" end="$2"
-    [[ -f "$yaml" ]] || { log "WARN: missing yaml $yaml"; return 0; }
-    "$VENV/bin/python" - <<'PY' "$yaml" "$end"
+patch_yaml_end() {
+  local yaml="$1" end="$2"
+  [[ -f "$yaml" ]] || { log "WARN: missing yaml $yaml"; return 0; }
+  "$VENV/bin/python" - <<'PY' "$yaml" "$end"
 from pathlib import Path
 import re, sys
 path = Path(sys.argv[1])
@@ -220,16 +143,97 @@ if text2 != text:
 else:
     print(f"no change {path}")
 PY
-  }
+}
 
-  patch_yaml_end "$QRUN_YAML" "$CAL_END"
-  patch_yaml_end "$STUDIO_YAML" "$CAL_END"
+log "==== daily cn_data update start ===="
+PREV=""
+[[ -f "$STATE_FILE" ]] && PREV="$(cat "$STATE_FILE")"
+DATA_UPDATED=0
+CAL_END=""
+[[ -f "$CN_DATA/calendars/day.txt" ]] && CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
 
-  echo "$TAG" > "$STATE_FILE"
-  log "state updated: tag=$TAG"
+if [[ "$SKIP_GITHUB" -eq 1 ]]; then
+  log "skip GitHub full release (--skip-github); calendar_end=$CAL_END"
+else
+  API_URL="https://api.github.com/repos/chenditc/investment_data/releases/latest"
+  REL_JSON="$WORKDIR/latest_release.json"
+  if ! SRC="$(fetch_json "$API_URL" "$REL_JSON")"; then
+    log "WARN: cannot fetch latest release metadata; fallback to Sina incremental patch"
+  else
+    log "release metadata from: $SRC"
+    TAG="$("$VENV/bin/python" - <<'PY' "$REL_JSON"
+import json, sys
+print(json.load(open(sys.argv[1]))["tag_name"])
+PY
+)"
+    ASSET_URL="$("$VENV/bin/python" - <<'PY' "$REL_JSON"
+import json, sys
+d = json.load(open(sys.argv[1]))
+for a in d.get("assets", []):
+    if a.get("name") == "qlib_bin.tar.gz":
+        print(a["browser_download_url"])
+        break
+else:
+    raise SystemExit("qlib_bin.tar.gz not found in release assets")
+PY
+)"
+    log "latest tag=$TAG"
 
-  # keep last downloaded tar only for current tag
-  find "$WORKDIR" -maxdepth 1 -name 'qlib_bin_*.tar.gz' ! -name "qlib_bin_${TAG}.tar.gz" -delete 2>/dev/null || true
+    if [[ "$FORCE" -eq 0 && "$PREV" == "$TAG" ]]; then
+      log "Already on tag=$TAG (calendar_end=$CAL_END); skip download, continue patch/evolve"
+    else
+      TAR="$WORKDIR/qlib_bin_${TAG}.tar.gz"
+      rm -f "$TAR"
+      if ! DL_SRC="$(download_file "$ASSET_URL" "$TAR")"; then
+        log "WARN: download failed for $ASSET_URL; fallback to Sina incremental patch"
+        rm -f "$TAR"
+      elif ! gzip -t "$TAR" 2>/dev/null; then
+        log "WARN: archive is not valid gzip; fallback to Sina incremental patch"
+        rm -f "$TAR"
+      else
+        log "downloaded via $DL_SRC size=$(du -h "$TAR" | awk '{print $1}')"
+        TS="$(date '+%Y%m%d_%H%M%S')"
+        BAK=""
+        if [[ -d "$CN_DATA" ]]; then
+          BAK="$DATA_ROOT/cn_data.bak_$TS"
+          log "backup $CN_DATA -> $BAK"
+          mv "$CN_DATA" "$BAK"
+        fi
+        mkdir -p "$CN_DATA"
+        log "extract into $CN_DATA"
+        tar -zxf "$TAR" -C "$CN_DATA" --strip-components=1
+
+        if [[ ! -f "$CN_DATA/calendars/day.txt" ]]; then
+          log "ERROR: extract missing calendars/day.txt; restoring backup"
+          rm -rf "$CN_DATA"
+          [[ -n "$BAK" ]] && mv "$BAK" "$CN_DATA"
+          exit 1
+        fi
+
+        CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
+        log "calendar_end=$CAL_END"
+        DATA_UPDATED=1
+
+        # prune old backups
+        mapfile -t OLD_BAKS < <(ls -1dt "$DATA_ROOT"/cn_data.bak_* 2>/dev/null || true)
+        if ((${#OLD_BAKS[@]} > KEEP_BACKUPS)); then
+          for ((i=KEEP_BACKUPS; i<${#OLD_BAKS[@]}; i++)); do
+            log "prune backup ${OLD_BAKS[$i]}"
+            rm -rf "${OLD_BAKS[$i]}"
+          done
+        fi
+
+        patch_yaml_end "$QRUN_YAML" "$CAL_END"
+        patch_yaml_end "$STUDIO_YAML" "$CAL_END"
+
+        echo "$TAG" > "$STATE_FILE"
+        log "state updated: tag=$TAG"
+
+        # keep last downloaded tar only for current tag
+        find "$WORKDIR" -maxdepth 1 -name 'qlib_bin_*.tar.gz' ! -name "qlib_bin_${TAG}.tar.gz" -delete 2>/dev/null || true
+      fi
+    fi
+  fi
 fi
 
 # Interim patch when official release lags (weekdays). Catch up day-by-day up to yesterday
@@ -276,6 +280,8 @@ if [[ "$DOW" -le 5 && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" ]]; then
     CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
     echo "${CAL_END}-sina-scaled" > "$STATE_DIR/last_intraday_patch"
     log "patched+dumped calendar_end=$CAL_END"
+    patch_yaml_end "$QRUN_YAML" "$CAL_END"
+    patch_yaml_end "$STUDIO_YAML" "$CAL_END"
     PATCH_OK=1
     DATA_UPDATED=1
   done
