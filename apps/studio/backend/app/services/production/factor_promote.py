@@ -39,22 +39,59 @@ def load_promoted(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     return data
 
 
-def load_extra_features(cfg: dict[str, Any] | None = None) -> list[dict[str, str]]:
-    """Extras for Alpha158Promoted — empty when promote disabled."""
+def load_extra_features(
+    cfg: dict[str, Any] | None = None,
+    *,
+    names: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Extras for Alpha158Promoted — empty when promote disabled.
+
+    If ``names`` is provided, only those promoted factors are returned (order
+    preserved). Used to keep predict-time feature dim aligned with models that
+    were trained before newer factors were promoted (e.g. 159 vs 160).
+    """
     cfg = cfg or load_pipeline_config()
     caps = (cfg.get("capabilities") or {}).get("factor_promote") or {}
     if caps.get("enabled") is False:
         return []
     if not caps.get("use_promoted_handler", True):
         return []
+    allow = {str(n).strip() for n in names} if names is not None else None
     out: list[dict[str, str]] = []
     for f in load_promoted(cfg).get("factors") or []:
         if not isinstance(f, dict):
             continue
         name, expr = f.get("name"), f.get("expression")
-        if isinstance(name, str) and isinstance(expr, str) and name and expr:
-            out.append({"name": name, "expression": expr})
+        if not (isinstance(name, str) and isinstance(expr, str) and name and expr):
+            continue
+        if allow is not None and name not in allow:
+            continue
+        out.append({"name": name, "expression": expr})
+    if allow is not None:
+        # Stable order matching the requested names list (skip missing).
+        by_name = {e["name"]: e for e in out}
+        out = [by_name[n] for n in names if n in by_name]  # type: ignore[misc]
     return out
+
+
+def signal_meta_extra_names(cfg: dict[str, Any] | None = None) -> list[str] | None:
+    """Return live signal meta ``extra_features`` names, or None if unavailable."""
+    cfg = cfg or load_pipeline_config()
+    try:
+        from app.services.production.config import signal_meta_path
+
+        path = signal_meta_path(cfg)
+        if not path.exists():
+            return None
+        import json
+
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        extras = meta.get("extra_features")
+        if isinstance(extras, list) and all(isinstance(x, str) for x in extras):
+            return list(extras)
+    except Exception:
+        return None
+    return None
 
 
 def _reject_lookahead(expr: str) -> str | None:

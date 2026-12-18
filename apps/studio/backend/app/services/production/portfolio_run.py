@@ -199,6 +199,112 @@ def _analysis_to_dict(analysis: Any) -> dict[str, Any]:
     return {"value": str(analysis)}
 
 
+def _exchange_kwargs_official() -> dict[str, Any]:
+    """Match examples/benchmarks LightGBM Alpha158 backtest costs."""
+    return {
+        "limit_threshold": 0.095,
+        "deal_price": "close",
+        "open_cost": 0.0005,
+        "close_cost": 0.0015,
+        "min_cost": 5,
+    }
+
+
+def _window_days(cfg: dict[str, Any], pred: pd.DataFrame, *, days: int | None) -> tuple[str, str]:
+    """days<=0 → full signal span; else last N unique dates."""
+    if days is None:
+        return _backtest_window(cfg, pred)
+    if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
+        dates = pred.index.get_level_values("datetime")
+        end = str(pd.Timestamp(dates.max()).date())
+        uniq = sorted(pd.Timestamp(x).normalize() for x in dates.unique())
+        if int(days) <= 0:
+            start = str(uniq[0].date())
+        else:
+            start = str(uniq[max(0, len(uniq) - int(days))].date())
+        return start, end
+    return _backtest_window(cfg, pred)
+
+
+def run_topk_dropout(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Official-protocol TopkDropoutStrategy on the live champion signal.
+
+    Defaults mirror examples/benchmarks/LightGBM/workflow_config_lightgbm_Alpha158.yaml:
+    topk=50, n_drop=5, same exchange costs. Window uses full signal span unless
+    capabilities.portfolio.topk_dropout_days is set.
+    """
+    cfg = cfg or load_pipeline_config()
+    ensure_qlib(cfg)
+    from qlib.backtest import backtest as qlib_backtest
+    from qlib.contrib.evaluate import risk_analysis
+
+    caps = cfg.get("capabilities", {}).get("portfolio") or {}
+    raw = load_signal_pred(cfg)
+    days = caps.get("topk_dropout_days")
+    days_i = 0 if days is None else int(days)
+    start, end = _window_days(cfg, raw, days=days_i)
+    pred = _pred_for_backtest(cfg, start, end)
+    topk = int(caps.get("topk_dropout") or caps.get("official_topk") or 50)
+    n_drop = int(caps.get("n_drop") or 5)
+    strategy_config = {
+        "class": "TopkDropoutStrategy",
+        "module_path": "qlib.contrib.strategy",
+        "kwargs": {
+            "signal": pred["score"],
+            "topk": topk,
+            "n_drop": n_drop,
+        },
+    }
+    executor_config = {
+        "class": "SimulatorExecutor",
+        "module_path": "qlib.backtest.executor",
+        "kwargs": {"time_per_step": "day", "generate_portfolio_metrics": True},
+    }
+    portfolio_metric_dict, _indicator = qlib_backtest(
+        executor=executor_config,
+        strategy=strategy_config,
+        start_time=start,
+        end_time=end,
+        account=float(caps.get("account") or 100_000_000),
+        benchmark=cfg["market"]["benchmark"],
+        exchange_kwargs=_exchange_kwargs_official(),
+    )
+    report_normal, positions = portfolio_metric_dict.get("1day", (None, None))
+    analysis: dict[str, Any] = {}
+    if report_normal is not None and "return" in report_normal.columns:
+        analysis["excess_return_without_cost"] = risk_analysis(
+            report_normal["return"] - report_normal["bench"]
+        )
+        if "cost" in report_normal.columns:
+            analysis["excess_return_with_cost"] = risk_analysis(
+                report_normal["return"] - report_normal["bench"] - report_normal["cost"]
+            )
+    out_dir = report_subdir(cfg, "portfolio_topk_dropout")
+    if report_normal is not None:
+        report_normal.to_pickle(out_dir / "report_normal.pkl")
+    if positions is not None:
+        import pickle
+
+        with (out_dir / "positions.pkl").open("wb") as f:
+            pickle.dump(positions, f)
+    result = {
+        "ok": True,
+        "strategy": "TopkDropoutStrategy",
+        "protocol": "official_benchmark_like",
+        "topk": topk,
+        "n_drop": n_drop,
+        "start": start,
+        "end": end,
+        "analysis": _analysis_to_dict(analysis),
+        "holdings": latest_holdings(positions, cfg),
+        "report_dir": str(out_dir),
+        "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    dump_json(out_dir / "summary.json", result)
+    dump_json(state_path(cfg, "last_topk_dropout.json"), result)
+    return result
+
+
 def run_soft_topk(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Backtest SoftTopkStrategy on production signal."""
     cfg = cfg or load_pipeline_config()
@@ -227,13 +333,6 @@ def run_soft_topk(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "module_path": "qlib.backtest.executor",
         "kwargs": {"time_per_step": "day", "generate_portfolio_metrics": True},
     }
-    exchange_kwargs = {
-        "limit_threshold": 0.095,
-        "deal_price": "close",
-        "open_cost": 0.0005,
-        "close_cost": 0.0015,
-        "min_cost": 5,
-    }
     portfolio_metric_dict, indicator_dict = qlib_backtest(
         executor=executor_config,
         strategy=strategy_config,
@@ -241,7 +340,7 @@ def run_soft_topk(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         end_time=end,
         account=float(caps.get("account") or 100_000_000),
         benchmark=cfg["market"]["benchmark"],
-        exchange_kwargs=exchange_kwargs,
+        exchange_kwargs=_exchange_kwargs_official(),
     )
     report_normal, positions = portfolio_metric_dict.get("1day", (None, None))
     analysis = {}
@@ -314,13 +413,6 @@ def run_enhanced_indexing(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "module_path": "qlib.backtest.executor",
         "kwargs": {"time_per_step": "day", "generate_portfolio_metrics": True},
     }
-    exchange_kwargs = {
-        "limit_threshold": 0.095,
-        "deal_price": "close",
-        "open_cost": 0.0005,
-        "close_cost": 0.0015,
-        "min_cost": 5,
-    }
     portfolio_metric_dict, _indicator = qlib_backtest(
         executor=executor_config,
         strategy=strategy_config,
@@ -328,7 +420,7 @@ def run_enhanced_indexing(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         end_time=end,
         account=float(caps.get("account") or 100_000_000),
         benchmark=cfg["market"]["benchmark"],
-        exchange_kwargs=exchange_kwargs,
+        exchange_kwargs=_exchange_kwargs_official(),
     )
     report_normal, positions = portfolio_metric_dict.get("1day", (None, None))
     analysis = {}
@@ -370,6 +462,8 @@ def run_portfolio(cfg: dict[str, Any] | None = None, *, mode: str = "all") -> di
     out: dict[str, Any] = {"started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     if mode in {"riskdata", "all"}:
         out["riskdata"] = prepare_riskdata(cfg)
+    if mode in {"topk_dropout", "topk", "official", "all"}:
+        out["topk_dropout"] = run_topk_dropout(cfg)
     if mode in {"soft_topk", "all"}:
         out["soft_topk"] = run_soft_topk(cfg)
     if mode in {"enhanced", "enhanced_indexing", "all"}:

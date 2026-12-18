@@ -36,25 +36,210 @@ def _model_available(module_path: str, class_name: str) -> tuple[bool, str]:
         return False, str(e)
 
 
-def average_ensemble(pred_map: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """qlib.model.ens.ensemble.AverageEnsemble equivalent (day zscore → mean)."""
+def _normalize_score_matrix(mat: pd.DataFrame, norm: str) -> pd.DataFrame:
+    """Cross-sectional per-day normalization on a [datetime x instrument] score matrix."""
+    mode = (norm or "zscore").lower()
+    if mode in {"zscore", "average_zscore"}:
+        std = mat.std(axis=1, ddof=0).replace(0, np.nan)
+        return mat.sub(mat.mean(axis=1), axis=0).div(std, axis=0)
+    if mode == "clip_z":
+        std = mat.std(axis=1, ddof=0).replace(0, np.nan)
+        return mat.sub(mat.mean(axis=1), axis=0).div(std, axis=0).clip(-3.0, 3.0)
+    if mode == "rank":
+        return mat.rank(axis=1, pct=True) - 0.5
+    if mode in {"rank_gauss", "valid_icir_rank_gauss"}:
+        from scipy.stats import norm as sp_norm
+
+        r = mat.rank(axis=1, pct=True).clip(0.002, 0.998)
+        vals = sp_norm.ppf(r.to_numpy(dtype=float))
+        return pd.DataFrame(vals, index=r.index, columns=r.columns)
+    raise ValueError(f"unsupported ensemble norm: {norm}")
+
+
+def combine_ensemble(
+    pred_map: dict[str, pd.DataFrame],
+    *,
+    weights: dict[str, float] | None = None,
+    norm: str = "zscore",
+    ema_span: int = 1,
+) -> pd.DataFrame:
+    """Vectorized cross-sectional ensemble blend with optional weights and causal EMA.
+
+    ``norm``: ``zscore`` | ``clip_z`` | ``rank`` | ``rank_gauss``.
+    ``ema_span``: causal per-instrument EWM span along datetime (1 = disabled; zero lookahead).
+    """
     if not pred_map:
         raise ValueError("empty pred_map")
-    if len(pred_map) == 1:
-        return next(iter(pred_map.values())).copy()
-    frames = []
-    for name, df in pred_map.items():
-        frames.append(df["score"].rename(name))
-    wide = pd.concat(frames, axis=1)
+    names = [n for n in pred_map if weights is None or n in weights]
+    if not names:
+        names = list(pred_map.keys())
+        weights = None
 
-    def _z(g: pd.DataFrame) -> pd.DataFrame:
-        return (g - g.mean()) / (g.std(ddof=0).replace(0, np.nan))
-
-    if isinstance(wide.index, pd.MultiIndex) and "datetime" in (wide.index.names or []):
-        z = wide.groupby(level="datetime", group_keys=False).apply(_z)
+    if weights is None:
+        w_map = {n: 1.0 / len(names) for n in names}
     else:
-        z = _z(wide)
-    return z.mean(axis=1).to_frame(name="score").sort_index()
+        raw = {n: max(float(weights.get(n, 0.0)), 0.0) for n in names}
+        s = sum(raw.values())
+        w_map = {n: (v / s if s > 0 else 1.0 / len(names)) for n, v in raw.items()}
+
+    sample = pred_map[names[0]]
+    is_mi = isinstance(sample.index, pd.MultiIndex) and "datetime" in (sample.index.names or [])
+    if not is_mi:
+        frames = [pred_map[n]["score"].rename(n) for n in names]
+        wide = pd.concat(frames, axis=1)
+        z = (wide - wide.mean()) / wide.std(ddof=0).replace(0, np.nan)
+        w = pd.Series(w_map)
+        return z.mul(w, axis=1).sum(axis=1).to_frame(name="score").sort_index()
+
+    acc: pd.DataFrame | None = None
+    wsum: pd.DataFrame | None = None
+    for n in names:
+        wt = w_map[n]
+        if wt <= 0:
+            continue
+        mat = pred_map[n]["score"].unstack(level="instrument").sort_index()
+        nm = _normalize_score_matrix(mat, norm)
+        vm = nm.notna().astype(float) * wt
+        mf = nm.fillna(0.0) * wt
+        if acc is None:
+            acc = mf
+            wsum = vm
+        else:
+            acc = acc.add(mf, fill_value=0.0)
+            wsum = wsum.add(vm, fill_value=0.0)
+    assert acc is not None and wsum is not None
+    out_mat = acc.div(wsum.replace(0, np.nan))
+
+    span = int(ema_span or 1)
+    if span > 1:
+        # Strictly causal per-instrument EMA along datetime (past & present only)
+        out_mat = out_mat.ewm(span=span, min_periods=1).mean()
+        std = out_mat.std(axis=1, ddof=0).replace(0, np.nan)
+        out_mat = out_mat.sub(out_mat.mean(axis=1), axis=0).div(std, axis=0)
+
+    s = out_mat.stack().rename("score")
+    s.index.names = ["datetime", "instrument"]
+    return s.to_frame().sort_index()
+
+
+def average_ensemble(
+    pred_map: dict[str, pd.DataFrame],
+    *,
+    weights: dict[str, float] | None = None,
+    norm: str = "zscore",
+    ema_span: int = 1,
+) -> pd.DataFrame:
+    """qlib.model.ens.ensemble.AverageEnsemble equivalent (supports rank_gauss + weights + EMA)."""
+    if not pred_map:
+        raise ValueError("empty pred_map")
+    if len(pred_map) == 1 and norm in {"zscore", "average_zscore"} and int(ema_span or 1) <= 1:
+        return next(iter(pred_map.values())).copy()
+    return combine_ensemble(pred_map, weights=weights, norm=norm, ema_span=ema_span)
+
+
+def _ensemble_blend_params(cfg: dict[str, Any]) -> tuple[str, int, str, float, float, float]:
+    ens_cfg = cfg.get("ensemble") or {}
+    method = str(ens_cfg.get("method") or "average_zscore").lower()
+    norm = str(ens_cfg.get("norm") or ("rank_gauss" if "rank_gauss" in method else "zscore")).lower()
+    ema_span = int(ens_cfg.get("ema_span") or 1)
+    weight_mode = str(
+        ens_cfg.get("weight_mode") or ("valid_icir" if "valid_icir" in method else "equal")
+    ).lower()
+    temp = float(ens_cfg.get("weight_temperature") or 0.05)
+    min_w = float(ens_cfg.get("min_model_weight") or 0.05)
+    max_w = float(ens_cfg.get("max_model_weight") or 0.35)
+    return norm, ema_span, weight_mode, temp, min_w, max_w
+
+
+def compute_valid_icir_weights(
+    cfg: dict[str, Any],
+    dataset,
+    valid_pred_map: dict[str, pd.DataFrame],
+    *,
+    temperature: float = 0.05,
+    min_weight: float = 0.05,
+    max_weight: float = 0.35,
+) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
+    """Compute strictly out-of-sample model weights from valid-segment eval-universe main-board ICIR."""
+    names = list(valid_pred_map.keys())
+    if not names:
+        return {}, {}
+    try:
+        from qlib.data import D
+
+        segs = cfg.get("segments") or {}
+        v_start, v_end = segs.get("valid", ["2024-01-01", "2024-12-31"])
+        eval_insts = D.instruments(cfg["market"]["instruments"])
+        lbl = D.features(eval_insts, [cfg["label"]["expression"]], start_time=v_start, end_time=v_end)
+        lbl.columns = ["score"]
+        lbl = lbl.swaplevel().sort_index()
+        lbl_mb = filter_pred_tradeable(lbl, cfg)["score"].unstack(level="instrument").sort_index()
+    except Exception:
+        try:
+            y_df = dataset.prepare("valid", col_set="label", data_key="infer")
+            y_s = y_df.iloc[:, 0] if isinstance(y_df, pd.DataFrame) else y_df
+            lbl_df = y_s.rename("score").to_frame()
+            lbl_mb = filter_pred_tradeable(lbl_df, cfg)["score"].unstack(level="instrument").sort_index()
+        except Exception:
+            eq = {n: 1.0 / len(names) for n in names}
+            return eq, {}
+
+    metrics: dict[str, dict[str, float]] = {}
+    icirs: list[float] = []
+    for n in names:
+        mat = valid_pred_map[n]["score"].unstack(level="instrument").sort_index()
+        cols = mat.columns.intersection(lbl_mb.columns)
+        a = mat[cols]
+        b = lbl_mb.reindex(a.index)[cols]
+        keep = (a.notna() & b.notna()).sum(axis=1) >= 20
+        a, b = a[keep], b[keep]
+        if len(a) < 10:
+            metrics[n] = {"ic": 0.0, "icir": 0.0, "rank_ic": 0.0, "rank_icir": 0.0, "n_days": int(len(a))}
+            icirs.append(0.0)
+            continue
+        am = a.where(b.notna())
+        bm = b.where(a.notna())
+        ac = am.sub(am.mean(axis=1), axis=0)
+        bc = bm.sub(bm.mean(axis=1), axis=0)
+        denom = np.sqrt((ac**2).sum(axis=1) * (bc**2).sum(axis=1)).replace(0, np.nan)
+        ic_s = ((ac * bc).sum(axis=1) / denom).dropna()
+        ar = am.rank(axis=1)
+        br = bm.rank(axis=1)
+        arc = ar.sub(ar.mean(axis=1), axis=0)
+        brc = br.sub(br.mean(axis=1), axis=0)
+        rdenom = np.sqrt((arc**2).sum(axis=1) * (brc**2).sum(axis=1)).replace(0, np.nan)
+        ric_s = ((arc * brc).sum(axis=1) / rdenom).dropna()
+
+        ic_m = float(ic_s.mean()) if len(ic_s) else 0.0
+        ic_sd = float(ic_s.std()) if len(ic_s) > 1 else 0.0
+        icir = ic_m / ic_sd if ic_sd > 1e-12 else 0.0
+        ric_m = float(ric_s.mean()) if len(ric_s) else 0.0
+        ric_sd = float(ric_s.std()) if len(ric_s) > 1 else 0.0
+        ricir = ric_m / ric_sd if ric_sd > 1e-12 else 0.0
+        metrics[n] = {
+            "ic": round(ic_m, 6),
+            "icir": round(icir, 6),
+            "rank_ic": round(ric_m, 6),
+            "rank_icir": round(ricir, 6),
+            "n_days": int(len(ic_s)),
+        }
+        icirs.append(max(icir, 0.0))
+
+    arr = np.array(icirs, dtype=float)
+    if float(arr.sum()) <= 1e-12:
+        eq = {n: 1.0 / len(names) for n in names}
+        return eq, metrics
+    t = max(float(temperature), 1e-4)
+    z = (arr - np.max(arr)) / t
+    e = np.exp(z)
+    w = e / e.sum()
+    lo = float(min_weight) if (min_weight > 0 and min_weight * len(names) < 1.0) else 0.0
+    hi = float(max_weight) if (max_weight > 0 and max_weight * len(names) > 1.0) else 1.0
+    if lo > 0.0 or hi < 1.0:
+        for _ in range(12):
+            w = np.clip(w, lo, hi)
+            w = w / w.sum()
+    return {n: round(float(v), 6) for n, v in zip(names, w)}, metrics
 
 
 def train_and_publish(
@@ -82,11 +267,18 @@ def train_and_publish(
     end = built["end"]
 
     pred_map: dict[str, pd.DataFrame] = {}
+    valid_pred_map: dict[str, pd.DataFrame] = {}
     trained: list[str] = []
     skipped: list[str] = []
     signal_dir = Path(cfg["paths"]["signal_dir"])
     model_dir = signal_dir / ("models" if publish else f"models_challenger/{kind.lower()}")
     model_dir.mkdir(parents=True, exist_ok=True)
+    if want is None:
+        for old_pkl in model_dir.glob("*.pkl"):
+            try:
+                old_pkl.unlink()
+            except OSError:
+                pass
 
     exp_name = cfg["ensemble"]["experiment_name"]
     with R.start(experiment_name=exp_name):
@@ -150,7 +342,11 @@ def train_and_publish(
                             pass
                 else:
                     model.fit(dataset)
-                pred = predict_to_frame(model, dataset)
+                pred = predict_to_frame(model, dataset, segment="test")
+                try:
+                    valid_pred_map[spec["name"]] = predict_to_frame(model, dataset, segment="valid")
+                except Exception:
+                    pass
             except Exception as e:
                 skipped.append(f"{spec['name']}:fit_error:{e}")
                 continue
@@ -160,7 +356,19 @@ def train_and_publish(
                 pickle.dump(model, mf)
             R.save_objects(**{f"pred_{spec['name']}.pkl": pred})
 
-        ens = average_ensemble(pred_map)
+        norm, ema_span, weight_mode, w_temp, min_w, max_w = _ensemble_blend_params(cfg)
+        ens_weights: dict[str, float] | None = None
+        valid_metrics: dict[str, dict[str, float]] = {}
+        if weight_mode == "valid_icir" and len(valid_pred_map) >= 2:
+            ens_weights, valid_metrics = compute_valid_icir_weights(
+                cfg,
+                dataset,
+                valid_pred_map,
+                temperature=w_temp,
+                min_weight=min_w,
+                max_weight=max_w,
+            )
+        ens = combine_ensemble(pred_map, weights=ens_weights, norm=norm, ema_span=ema_span)
         ens_tradeable = filter_pred_tradeable(ens, cfg)
         R.save_objects(**{"pred.pkl": ens, "pred_tradeable.pkl": ens_tradeable})
         recorder = R.get_recorder()
@@ -198,6 +406,11 @@ def train_and_publish(
         "trained_models": trained,
         "skipped_models": skipped,
         "ensemble_method": cfg["ensemble"].get("method"),
+        "ensemble_norm": norm,
+        "ensemble_ema_span": ema_span,
+        "ensemble_weight_mode": weight_mode,
+        "ensemble_weights": ens_weights,
+        "valid_model_metrics": valid_metrics or None,
         "experiment_name": exp_name,
         "run_id": run_id,
         "n_rows": int(len(ens)),

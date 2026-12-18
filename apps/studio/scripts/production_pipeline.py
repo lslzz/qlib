@@ -11,7 +11,8 @@ Examples:
   python production_pipeline.py train
   python production_pipeline.py train-alpha360
   python production_pipeline.py rolling-online
-  python production_pipeline.py portfolio
+  python production_pipeline.py portfolio [all|topk_dropout|soft_topk|enhanced]
+  python production_pipeline.py accuracy-report
   python production_pipeline.py hyperparam
   python production_pipeline.py apply-hyperparam
   python production_pipeline.py challengers
@@ -110,6 +111,10 @@ def main(argv: list[str] | None = None) -> int:
 
         mode = argv[1] if len(argv) > 1 else "all"
         _print(run_portfolio(cfg, mode=mode))
+    elif cmd in {"accuracy-report", "accuracy_report", "accuracy"}:
+        from app.services.production.evaluate import run_accuracy_report
+
+        _print(run_accuracy_report(cfg))
     elif cmd in {"hyperparam", "optuna"}:
         from app.services.production.hyperparam import run_hyperparam
 

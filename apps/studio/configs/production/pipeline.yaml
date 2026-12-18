@@ -47,6 +47,10 @@ capabilities:
   portfolio:        # #3
     enabled: true
     soft_topk: 30
+    # Official-protocol TopkDropout (examples/benchmarks LightGBM Alpha158)
+    topk_dropout: 50
+    n_drop: 5
+    topk_dropout_days: 0   # 0 = full champion signal span
     risk_degree: 0.95
     trade_impact_limit: 0.05
     backtest_days: 60
@@ -56,10 +60,13 @@ capabilities:
     riskdata_root: /data/ai/qlib/apps/studio/storage/production/state/riskdata
   hyperparam:       # #4
     enabled: true
-    n_trials: 20
+    n_trials: 30
+    # Gate uses IC/ICIR — optimize valid ICIR directly (MSE path kept champion).
+    # Full promoted extras (incl. neg_turn_z_10) are used at train time.
+    objective: icir
     dataset: Alpha158
     num_threads: 8
-    study_name: studio_lgb_alpha158
+    study_name: studio_lgb_alpha158_icir_v2
   interpret:        # #5
     enabled: true
   official_report:  # #7
@@ -117,30 +124,55 @@ ensemble:
         lambda_l2: 50
         colsample_bytree: 0.8
         subsample: 0.8
+    - name: lightgbm_slow
+      class: LGBModel
+      module_path: qlib.contrib.model.gbdt
+      enabled: false
+      kwargs:
+        loss: mse
+        learning_rate: 0.03
+        max_depth: 7
+        num_leaves: 64
+        num_threads: 8
+        lambda_l1: 50.0
+        lambda_l2: 200.0
+        colsample_bytree: 0.75
+        subsample: 0.8
     - name: xgboost
       class: XGBModel
       module_path: qlib.contrib.model.xgboost
       enabled: true
+      # Depth-6 regularized hist XGBoost (depth-8 unregularized overfit valid on CSI800)
       kwargs:
-        n_estimators: 200
-        max_depth: 6
-        learning_rate: 0.05
-        subsample: 0.8
+        eval_metric: rmse
         colsample_bytree: 0.8
-        n_jobs: 8
+        eta: 0.05
+        max_depth: 6
+        subsample: 0.8
+        reg_alpha: 10.0
+        reg_lambda: 100.0
+        tree_method: hist
+        nthread: 8
     - name: catboost
       class: CatBoostModel
       module_path: qlib.contrib.model.catboost_model
       enabled: true
+      # Align with examples/benchmarks/CatBoost/workflow_config_catboost_Alpha158.yaml (CPU Bernoulli)
       kwargs:
         loss: RMSE
-        learning_rate: 0.05
-        depth: 6
+        learning_rate: 0.0421
+        subsample: 0.8789
+        max_depth: 6
+        max_leaves: 100
+        grow_policy: Lossguide
+        bootstrap_type: Bernoulli
+        l2_leaf_reg: 30.0
         thread_count: 8
     - name: double_ensemble
       class: DEnsembleModel
       module_path: qlib.contrib.model.double_ensemble
       enabled: true
+      # Align with examples/benchmarks/DoubleEnsemble/workflow_config_doubleensemble_Alpha158.yaml
       kwargs:
         base_model: gbm
         loss: mse
@@ -153,12 +185,17 @@ ensemble:
         bins_fs: 5
         decay: 0.5
         sample_ratios: [0.8, 0.7, 0.6, 0.5, 0.4]
-        epochs: 100
-        early_stopping_rounds: 50
+        sub_weights: [1, 1, 1]
+        epochs: 28
         num_threads: 8
-        learning_rate: 0.05
-        max_depth: 6
-        num_leaves: 64
+        colsample_bytree: 0.8879
+        learning_rate: 0.2
+        subsample: 0.8789
+        lambda_l1: 205.6999
+        lambda_l2: 580.9768
+        max_depth: 8
+        num_leaves: 210
+        verbosity: -1
     - name: linear
       class: LinearModel
       module_path: qlib.contrib.model.linear
@@ -169,7 +206,8 @@ ensemble:
     - name: dnn
       class: DNNModelPytorch
       module_path: qlib.contrib.model.pytorch_nn
-      enabled: true
+      # CPU DNN previously produced NaN scores and diluted the ensemble.
+      enabled: false
       kwargs:
         lr: 0.001
         max_steps: 200
@@ -181,7 +219,13 @@ ensemble:
         pt_model_kwargs:
           input_dim: 158
           layers: [128, 64]
-  method: average_zscore
+  method: valid_icir_rank_gauss
+  norm: rank_gauss
+  weight_mode: valid_icir
+  weight_temperature: 0.05
+  min_model_weight: 0.05
+  max_model_weight: 0.35
+  ema_span: 2
 
 segments:
   train: ["2015-01-01", "2023-12-31"]
@@ -200,13 +244,16 @@ evolution:
   enabled: true
   challenger_every_n_days: 5
   lookback_days: 40
+  long_lookback_days: 252
   promote_min_ic_lift: 0.001
   promote_min_icir_lift: -0.02
+  promote_long_icir_lift: 0.02
+  promote_long_max_ic_drop: 0.003
   force_challenger_on_ic_drop: 0.008
-  auto_factor_promote: true
+  auto_factor_promote: false  # temp: prevent re-adding parked factors mid-challenger
   auto_factor_promote_max: 8
   adapt_ensemble_weights: true
-  adapt_temperature: 8.0
+  adapt_temperature: 0.03
   adapt_min_ic_lift: 0.0005
   record_ic_history: true
   sync_instruments_on_daily: true

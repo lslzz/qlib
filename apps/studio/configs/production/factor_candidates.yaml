@@ -60,3 +60,19 @@ factors:
     20)/(Sum($volume, 20)+1e-12)+1e-12)
   description: '[VWAP Deviation] 20-day close vs VWAP from RD-Agent job17 SUCCESS'
   source: rdagent:live_job17_20261216/factors.json
+- name: neg_turn_z_10
+  expression: 0-($volume-Mean($volume, 10))/(Std($volume, 10)+1e-12)
+  description: 负向10日成交量zscore（neg_turn_z 短窗变体）
+  source: studio_icir_lift
+- name: neg_turn_z_40
+  expression: 0-($volume-Mean($volume, 40))/(Std($volume, 40)+1e-12)
+  description: 负向40日成交量zscore（neg_turn_z 长窗变体）
+  source: studio_icir_lift
+- name: neg_turn_z_smooth
+  expression: 0-Mean(($volume-Mean($volume, 20))/(Std($volume, 20)+1e-12), 5)
+  description: 负向20日量zscore再5日平滑（稳 ICIR）
+  source: studio_icir_lift
+- name: amt_turn_z_20
+  expression: 0-($amount-Mean($amount, 20))/(Std($amount, 20)+1e-12)
+  description: 负向20日成交额zscore（流动性变体）
+  source: studio_icir_lift

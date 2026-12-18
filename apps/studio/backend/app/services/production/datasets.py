@@ -13,13 +13,20 @@ def build_handler_dataset(
     *,
     dataset_kind: str | None = None,
     instruments: str | None = None,
+    extra_names: list[str] | None = None,
+    align_signal_meta: bool = False,
 ):
-    """Build DatasetH with Alpha158 or Alpha360 + production RET label."""
+    """Build DatasetH with Alpha158 or Alpha360 + production RET label.
+
+    ``extra_names``: restrict promoted extras to these names.
+    ``align_signal_meta``: when True, pin extras to live signal meta so predict
+    feature dim matches already-trained models (avoids 159 vs 160 mismatches).
+    """
     from qlib.contrib.data.handler import Alpha158, Alpha360
     from qlib.data.dataset import DatasetH
 
     from app.services.production.common import calendar_end, ensure_qlib
-    from app.services.production.factor_promote import load_extra_features
+    from app.services.production.factor_promote import load_extra_features, signal_meta_extra_names
     from app.services.production.handlers import Alpha158Promoted
 
     ensure_qlib(cfg)
@@ -35,7 +42,10 @@ def build_handler_dataset(
     label_name = cfg["label"].get("name") or "LABEL0"
     segs = cfg["segments"]
     handler_start = segs["train"][0]
-    extras = load_extra_features(cfg)
+    names = extra_names
+    if names is None and align_signal_meta:
+        names = signal_meta_extra_names(cfg)
+    extras = load_extra_features(cfg, names=names)
     if kind.lower() in {"alpha360", "360"}:
         cls = Alpha360
         kind_name = "Alpha360"
@@ -92,8 +102,13 @@ def build_handler_dataset(
     }
 
 
-def predict_to_frame(model, dataset) -> pd.DataFrame:
-    pred = model.predict(dataset)
+def predict_to_frame(model, dataset, segment: str = "test") -> pd.DataFrame:
+    try:
+        pred = model.predict(dataset, segment=segment)
+    except TypeError:
+        if segment != "test":
+            raise
+        pred = model.predict(dataset)
     if isinstance(pred, pd.Series):
         return pred.to_frame(name="score")
     if isinstance(pred, pd.DataFrame):

@@ -180,3 +180,65 @@ def evaluate_production_signal(cfg: dict[str, Any] | None = None) -> dict[str, A
     path = Path(cfg["paths"]["report_dir"]) / "latest_eval.json"
     path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     return out
+
+
+def run_accuracy_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Multi-window IC/ICIR on the live champion signal (production SoT).
+
+    Windows:
+      - full: all labeled dates in the signal
+      - test_segment: cfg.segments.test_start → usable end
+      - recent_252 / recent_40: rolling labeled lookbacks (official-style stability)
+    """
+    from app.services.production.common import dump_json, state_path
+
+    cfg = cfg or load_pipeline_config()
+    pred = _load_pred(cfg)
+    if not isinstance(pred.index, pd.MultiIndex) or "datetime" not in (pred.index.names or []):
+        raise ValueError("production signal must be MultiIndex(datetime, instrument)")
+
+    full_start, full_end = recent_window_bounds(cfg, pred, lookback_days=10_000)
+    test_start = str((cfg.get("segments") or {}).get("test_start") or full_start)
+    # Clamp test window into labeled usable range.
+    test_lo = max(pd.Timestamp(test_start), pd.Timestamp(full_start))
+    test_hi = pd.Timestamp(full_end)
+    windows: dict[str, tuple[str, str]] = {
+        "full": (full_start, full_end),
+        "test_segment": (str(test_lo.date()), str(test_hi.date())),
+        "recent_252": recent_window_bounds(cfg, pred, lookback_days=252),
+        "recent_40": recent_window_bounds(cfg, pred, lookback_days=40),
+    }
+
+    meta_path = Path(cfg["paths"]["signal_dir"]) / "pred_latest.meta.json"
+    signal_meta = {}
+    if meta_path.exists():
+        try:
+            signal_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            signal_meta = {}
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "signal_meta": {
+            "asof": signal_meta.get("asof"),
+            "published_at": signal_meta.get("published_at"),
+            "promoted_at": signal_meta.get("promoted_at"),
+            "instruments": signal_meta.get("instruments"),
+            "lgb_lr": ((signal_meta.get("lgb_kwargs_applied") or {}).get("learning_rate")),
+            "trained_models": signal_meta.get("trained_models"),
+        },
+        "windows": {},
+        "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    for name, (start, end) in windows.items():
+        out["windows"][name] = evaluate_pred_frame(cfg, pred, start=start, end=end)
+
+    report_dir = Path(cfg["paths"]["report_dir"])
+    report_dir.mkdir(parents=True, exist_ok=True)
+    (report_dir / "accuracy_report.json").write_text(
+        json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    dump_json(state_path(cfg, "last_accuracy_report.json"), out)
+    # Keep latest_eval aligned to the long usable window (SoT for dashboards).
+    dump_json(report_dir / "latest_eval.json", out["windows"]["full"])
+    return out

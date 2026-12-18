@@ -5,6 +5,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+import numpy as np
+import pandas as pd
+
 from app.services.production.common import dump_json, ensure_qlib, report_subdir, state_path
 from app.services.production.config import load_pipeline_config
 from app.services.production.datasets import build_handler_dataset
@@ -60,11 +63,41 @@ def apply_best_hyperparams(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "source_finished_at": best.get("finished_at"),
         "best_value": best.get("best_value"),
+        "objective": best.get("objective"),
         "kwargs": kwargs,
     }
     dump_json(state_path(cfg, "applied_lgb_kwargs.json"), payload)
     dump_json(report_subdir(cfg, "hyperparam") / "applied_lgb_kwargs.json", payload)
     return payload
+
+
+def _valid_icir(model, dataset) -> float:
+    """ICIR on the validation segment using real labels (production accuracy objective)."""
+    from qlib.data.dataset.handler import DataHandlerLP
+
+    pred = model.predict(dataset, segment="valid")
+    if pred is None or len(pred) == 0:
+        return float("-inf")
+    label = dataset.prepare("valid", col_set="label", data_key=DataHandlerLP.DK_L)
+    if isinstance(label, pd.DataFrame):
+        label = label.iloc[:, 0]
+    aligned = pred.align(label, join="inner")
+    score, lab = aligned[0], aligned[1]
+    df = pd.DataFrame({"score": score, "label": lab}).dropna()
+    if not isinstance(df.index, pd.MultiIndex) or len(df) < 50:
+        return float("-inf")
+    ics: list[float] = []
+    for _, g in df.groupby(level="datetime"):
+        if len(g) < 5:
+            continue
+        c = g["score"].corr(g["label"])
+        if pd.notna(c):
+            ics.append(float(c))
+    if len(ics) < 10:
+        return float("-inf")
+    s = pd.Series(ics)
+    std = float(s.std(ddof=0)) or 1e-12
+    return float(s.mean() / std)
 
 
 def run_hyperparam(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -77,15 +110,20 @@ def run_hyperparam(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     n_trials = int(caps.get("n_trials") or 20)
     dataset_kind = caps.get("dataset") or (cfg.get("capabilities") or {}).get("dataset") or "Alpha158"
     timeout = caps.get("timeout_sec")
+    objective_name = str(caps.get("objective") or "icir").strip().lower()
+    maximize = objective_name in {"icir", "rank_icir", "maximize_icir"}
+    direction = "maximize" if maximize else "minimize"
 
     built = build_handler_dataset(cfg, dataset_kind=dataset_kind)
     dataset = built["dataset"]
-    study_name = caps.get("study_name") or f"studio_lgb_{dataset_kind}"
+    study_name = caps.get("study_name") or f"studio_lgb_{dataset_kind}_{objective_name}"
     storage = caps.get("storage")  # e.g. sqlite:////... optional
     if storage:
-        study = optuna.create_study(study_name=study_name, storage=storage, load_if_exists=True, direction="minimize")
+        study = optuna.create_study(
+            study_name=study_name, storage=storage, load_if_exists=True, direction=direction
+        )
     else:
-        study = optuna.create_study(study_name=study_name, direction="minimize")
+        study = optuna.create_study(study_name=study_name, direction=direction)
 
     def objective(trial: "optuna.Trial") -> float:
         kwargs = {
@@ -102,7 +140,12 @@ def run_hyperparam(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         evals_result: dict = {}
         model = LGBModel(**kwargs)
         model.fit(dataset, evals_result=evals_result)
-        # LightGBM record_evaluation → {"valid": {"l2": [..]}}
+        if maximize:
+            icir = _valid_icir(model, dataset)
+            trial.set_user_attr("valid_icir", icir)
+            return icir
+
+        # Legacy MSE path (min valid l2).
         valid = evals_result.get("valid") or evals_result.get("valid_l") or {}
         series = None
         if isinstance(valid, dict):
@@ -136,18 +179,19 @@ def run_hyperparam(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     best = {
         "study_name": study_name,
         "dataset": dataset_kind,
+        "objective": objective_name,
+        "direction": direction,
         "n_trials": len(study.trials),
         "n_trials_requested": n_trials,
         "trial_status": dict(status_counts),
         "n_complete": int(status_counts.get("COMPLETE", 0)),
-        "best_value": study.best_value,
-        "best_params": study.best_params,
+        "best_value": study.best_value if study.best_trial else None,
+        "best_params": study.best_params if study.best_trial else {},
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     out_dir = report_subdir(cfg, "hyperparam")
     dump_json(out_dir / "best.json", best)
     dump_json(state_path(cfg, "last_hyperparam.json"), best)
-    # also write suggested overlay for ensemble lightgbm kwargs
     dump_json(out_dir / "suggested_lgb_kwargs.json", {"kwargs": best["best_params"]})
     best["applied"] = apply_best_hyperparams(cfg)
     dump_json(state_path(cfg, "last_hyperparam.json"), best)
