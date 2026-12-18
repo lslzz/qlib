@@ -76,3 +76,19 @@ factors:
   expression: 0-($amount-Mean($amount, 20))/(Std($amount, 20)+1e-12)
   description: 负向20日成交额zscore（流动性变体）
   source: studio_icir_lift
+- name: neg_pv_corr_10
+  expression: 0 - Corr($close / (Ref($close, 1) + 1e-12) - 1, $volume / (Mean($volume, 10) + 1e-12), 10)
+  description: 10日量价相关性取反（量价背离反转，RankICIR +0.199，与冠军低相关）
+  source: studio_phase2_microstructure
+- name: neg_gap_noise_5
+  expression: 0 - Mean(Abs($open / (Ref($close, 1) + 1e-12) - 1), 5)
+  description: 5日低隔夜跳空噪声因子（RankICIR +0.156）
+  source: studio_phase2_microstructure
+- name: neg_intraday_range_10
+  expression: 0 - Mean(($high - $low) / ($close + 1e-12), 10)
+  description: 10日低振幅稳态因子（RankICIR +0.162）
+  source: studio_phase2_microstructure
+- name: lower_shadow_5
+  expression: Mean((Less($open, $close) - $low) / ($high - $low + 1e-12), 5)
+  description: 5日平均下影线承接强度
+  source: studio_phase2_microstructure

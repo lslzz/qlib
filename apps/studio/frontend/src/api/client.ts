@@ -29,6 +29,9 @@ import type {
   LeaderBoardResponse,
   FocusBoardResponse,
   ProductionStatus,
+  PortfolioConfig,
+  PortfolioDashboardResponse,
+  UniverseRankingsResponse,
   StockSearchResponse,
   WatchlistItem,
   RDagentStatusResponse,
@@ -322,6 +325,99 @@ export async function fetchFocusBoard(
 
 export async function fetchProductionStatus(): Promise<ProductionStatus> {
   return request<ProductionStatus>(`${BASE}/production/status`);
+}
+
+// Live/Shadow Quant Portfolio & Weekly TopkDropout Rebalance API
+
+export async function fetchPortfolioDashboard(
+  liveCheck = false,
+): Promise<PortfolioDashboardResponse> {
+  const qs = liveCheck ? "?live_check=true" : "";
+  return request<PortfolioDashboardResponse>(`${BASE}/portfolio/dashboard${qs}`);
+}
+
+export async function updatePortfolioConfig(
+  updates: Partial<Omit<PortfolioConfig, "account_key" | "updated_at">>,
+): Promise<{ ok: boolean; config: PortfolioConfig }> {
+  return request<{ ok: boolean; config: PortfolioConfig }>(`${BASE}/portfolio/config`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(updates),
+  });
+}
+
+export async function upsertPortfolioPosition(payload: {
+  instrument: string;
+  shares: number;
+  avg_cost: number;
+  name?: string;
+  entry_date?: string;
+  notes?: string;
+}): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`${BASE}/portfolio/positions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deletePortfolioPosition(
+  instrument: string,
+): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(
+    `${BASE}/portfolio/positions/${encodeURIComponent(instrument)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function executePortfolioRebalance(payload: {
+  orders: {
+    instrument: string;
+    name?: string;
+    side: "BUY" | "SELL";
+    shares: number;
+    price: number;
+    reason?: string;
+  }[];
+  trade_date?: string;
+  signal_asof?: string | null;
+}): Promise<{
+  ok: boolean;
+  executed_count: number;
+  cash_balance: number;
+  total_equity: number;
+  position_count: number;
+}> {
+  return request(`${BASE}/portfolio/execute`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function refreshIndustryMap(): Promise<{
+  ok: boolean;
+  count: number;
+  updated_at: string;
+}> {
+  return request(`${BASE}/portfolio/industry/refresh`, { method: "POST" });
+}
+
+export async function fetchPortfolioRankings(
+  limit = 30,
+): Promise<UniverseRankingsResponse> {
+  return request<UniverseRankingsResponse>(
+    `${BASE}/portfolio/rankings?limit=${limit}`,
+  );
+}
+
+export async function recordPortfolioSnapshot(): Promise<{
+  ok: boolean;
+  snap_date: string;
+  total_equity: number;
+  position_count: number;
+}> {
+  return request(`${BASE}/portfolio/snapshot`, { method: "POST" });
 }
 
 // Phase 5: RD-Agent API

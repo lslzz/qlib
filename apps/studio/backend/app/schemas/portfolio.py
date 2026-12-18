@@ -1,0 +1,43 @@
+"""Pydantic schemas for live/shadow portfolio execution & rebalance APIs."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+
+class PortfolioConfigUpdate(BaseModel):
+    preset: Optional[str] = Field(default=None, description="top5 | top10 | top15")
+    topk: Optional[int] = Field(default=None, ge=1, le=50)
+    n_drop: Optional[int] = Field(default=None, ge=1, le=50)
+    max_per_l2: Optional[int] = Field(default=None, ge=1, le=10)
+    total_capital: Optional[float] = Field(default=None, ge=10000.0)
+    cash_balance: Optional[float] = Field(default=None, ge=0.0)
+    use_market_regime: Optional[bool] = None
+    use_inverse_vol: Optional[bool] = None
+    rebalance_weekday: Optional[int] = Field(default=None, ge=0, le=6)
+
+
+class PositionUpsertRequest(BaseModel):
+    instrument: str = Field(..., min_length=6, max_length=16)
+    shares: int = Field(..., ge=0)
+    avg_cost: float = Field(..., gt=0.0)
+    name: str = ""
+    entry_date: str = ""
+    notes: str = ""
+
+
+class ExecuteOrderItem(BaseModel):
+    instrument: str = Field(..., min_length=6, max_length=16)
+    name: str = ""
+    side: str = Field(..., pattern="^(BUY|SELL|buy|sell)$")
+    shares: int = Field(..., gt=0)
+    price: float = Field(..., gt=0.0)
+    reason: str = ""
+
+
+class ExecuteRebalanceRequest(BaseModel):
+    orders: list[ExecuteOrderItem] = Field(..., min_length=1)
+    trade_date: Optional[str] = None
+    signal_asof: Optional[str] = None

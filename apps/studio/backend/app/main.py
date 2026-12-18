@@ -12,6 +12,7 @@ from app.api import (
     health,
     jobs,
     leader,
+    portfolio,
     production,
     qlib_status,
     rdagent,
@@ -69,6 +70,7 @@ app.include_router(experiments.router, prefix="/api")
 app.include_router(backtest.router, prefix="/api")
 app.include_router(decision.router, prefix="/api")
 app.include_router(leader.router, prefix="/api")
+app.include_router(portfolio.router, prefix="/api")
 app.include_router(watchlist.router, prefix="/api")
 app.include_router(production.router, prefix="/api")
 app.include_router(rdagent.router, prefix="/api")

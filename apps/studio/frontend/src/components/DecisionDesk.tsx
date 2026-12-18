@@ -1,369 +1,1418 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  addWatchlist,
-  fetchFocusBoard,
+  CartesianGrid,
+  Legend,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import {
+  deletePortfolioPosition,
+  executePortfolioRebalance,
+  fetchPortfolioDashboard,
   fetchProductionStatus,
-  removeWatchlist,
+  recordPortfolioSnapshot,
+  refreshIndustryMap,
+  updatePortfolioConfig,
 } from "../api/client";
 import type {
-  FocusBoardResponse,
-  FocusItem,
+  FundamentalRiskInfo,
+  PortfolioDashboardResponse,
   ProductionStatus,
-  StockSearchItem,
+  RebalanceHoldItem,
 } from "../types/api";
-import ConstraintBanner from "./ConstraintBanner";
-import FocusCard, { stanceLabel } from "./FocusCard";
-import StockSearchInput from "./StockSearchInput";
+import PositionModal from "./PositionModal";
 
-function pulseItems(prod: ProductionStatus | null) {
-  const caps = prod?.capabilities || {};
-  const hyper = caps.hyperparam;
-  const soft = caps.soft_topk || caps.portfolio?.soft_topk;
-  const rolling = caps.rolling_online;
-  const nested = (caps as Record<string, unknown>).nested_hf as
-    | { ok?: boolean }
-    | undefined;
-  const evalIc = prod?.latest_eval?.ic_main_board?.ic_mean;
-  return [
-    {
-      k: "信号",
-      ok: !!prod?.signal_exists,
-      detail: prod?.signal_exists ? "已发布" : "缺失",
-    },
-    {
-      k: "IC",
-      ok: typeof evalIc === "number",
-      detail: typeof evalIc === "number" ? evalIc.toFixed(3) : "—",
-    },
-    {
-      k: "超参",
-      ok: !!hyper?.applied?.ok || !!hyper?.ok,
-      detail: hyper?.applied?.kwargs?.learning_rate
-        ? `lr ${Number(hyper.applied.kwargs.learning_rate).toFixed(3)}`
-        : hyper?.n_trials
-          ? `${hyper.n_trials} trials`
-          : "—",
-    },
-    {
-      k: "组合",
-      ok: !!soft?.ok,
-      detail: soft?.end ? `SoftTopk ${soft.end}` : rolling ? "Online" : "—",
-    },
-    {
-      k: "进化",
-      ok: !!nested?.ok || !!(caps as { rdagent?: { ok?: boolean } }).rdagent?.ok,
-      detail: nested?.ok ? "Nested" : "RD/因子",
-    },
-  ];
+function fmtMoney(v: number | null | undefined): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  return `¥${v.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}`;
 }
 
-function StanceRail({
-  title,
-  tone,
-  items,
-}: {
-  title: string;
-  tone: "buy" | "hold" | "sell";
-  items: FocusItem[];
-}) {
-  const border =
-    tone === "buy"
-      ? "border-gain/70"
-      : tone === "sell"
-        ? "border-loss/70"
-        : "border-outline-variant";
-  const titleCls =
-    tone === "buy" ? "text-gain" : tone === "sell" ? "text-loss" : "text-on-surface-variant";
+function fmtPct(v: number | null | undefined, digits = 1, signed = true): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  const sign = signed && v > 0 ? "+" : "";
+  return `${sign}${(v * 100).toFixed(digits)}%`;
+}
+
+function tone(v: number | null | undefined): string {
+  if (v === null || v === undefined || Number.isNaN(v) || v === 0) return "text-on-surface";
+  return v > 0 ? "text-gain" : "text-loss";
+}
+
+function code6(inst: string): string {
+  return inst.replace(/^SH|^SZ|^BJ/, "");
+}
+
+function regimeTone(regime?: string): { pill: string; border: string; text: string } {
+  if (regime === "bull" || regime === "full") {
+    return { pill: "bg-gain/15 text-gain border-gain/30", border: "border-gain/50", text: "text-gain" };
+  }
+  if (regime === "bear") {
+    return { pill: "bg-loss/15 text-loss border-loss/30", border: "border-loss/50", text: "text-loss" };
+  }
+  if (regime === "defensive") {
+    return { pill: "bg-tertiary/15 text-tertiary border-tertiary/30", border: "border-tertiary/50", text: "text-tertiary" };
+  }
+  return { pill: "bg-primary/15 text-primary border-primary/30", border: "border-primary/50", text: "text-primary" };
+}
+
+function FundamentalBadge({ info }: { info?: FundamentalRiskInfo }) {
+  if (!info || info.level === "UNKNOWN") {
+    return <span className="text-[10px] text-on-surface-variant">待校验</span>;
+  }
+  const cls =
+    info.level === "RED"
+      ? "bg-loss/20 text-loss border-loss/40"
+      : info.level === "YELLOW"
+        ? "bg-tertiary/20 text-tertiary border-tertiary/40"
+        : "bg-gain/15 text-gain border-gain/30";
   return (
-    <div className={`terminal-panel p-3 border-l-2 ${border} min-h-[88px]`}>
-      <div className={`text-xs mb-2 flex justify-between ${titleCls}`}>
-        <span>{title}</span>
-        <span className="font-label-mono opacity-80">{items.length}</span>
+    <div title={info.summary} className="space-y-0.5">
+      <span className={`inline-block px-1.5 py-0.5 rounded border text-[10px] font-medium ${cls}`}>
+        {info.label}
+      </span>
+      <div className="text-[10px] font-label-mono text-on-surface-variant truncate max-w-[175px]">
+        {info.roe != null ? `ROE ${info.roe.toFixed(1)}%` : info.report_name || "—"}
+        {info.profit_yoy != null
+          ? ` · 净利${info.profit_yoy >= 0 ? "+" : ""}${info.profit_yoy.toFixed(0)}%`
+          : ""}
       </div>
-      {items.length === 0 ? (
-        <div className="text-xs text-on-surface-variant">无</div>
-      ) : (
-        <div className="space-y-1">
-          {items.map((x) => (
-            <div key={`${tone}-${x.instrument}`} className="text-sm font-medium truncate">
-              {x.name}
-              {x.gate_detail ? (
-                <span className="ml-1 text-[11px] font-normal text-on-surface-variant">
-                  {x.gate_detail}
-                </span>
-              ) : null}
-            </div>
-          ))}
-        </div>
-      )}
     </div>
   );
 }
 
+interface EditableOrder {
+  key: string;
+  side: "SELL" | "BUY";
+  action: string;
+  instrument: string;
+  name: string;
+  l2: string;
+  l2Slot?: string;
+  rank: number | null;
+  percentile: number | null;
+  shares: number;
+  price: number;
+  change: number | null;
+  targetWeight?: number;
+  limitStatus: string;
+  reason: string;
+  riskNote?: string;
+  fundamental?: FundamentalRiskInfo;
+  heldDays?: number;
+  pnlPct?: number | null;
+  selected: boolean;
+}
+
 export default function DecisionDesk() {
-  const [data, setData] = useState<FocusBoardResponse | null>(null);
+  const [dash, setDash] = useState<PortfolioDashboardResponse | null>(null);
   const [prod, setProd] = useState<ProductionStatus | null>(null);
   const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const [checkingLive, setCheckingLive] = useState(false);
+  const [savingCfg, setSavingCfg] = useState(false);
+  const [executing, setExecuting] = useState(false);
+  const [refreshingInd, setRefreshingInd] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [adding, setAdding] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const load = useCallback(async (refresh = false) => {
-    if (data) setRefreshing(true);
-    else setLoading(true);
-    setError(null);
-    // Production pulse is cheap — paint it first while focus warms.
-    void fetchProductionStatus()
-      .then((p) => setProd(p))
-      .catch(() => setProd(null));
-    try {
-      setData(await fetchFocusBoard(undefined, refresh));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "加载失败");
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
+  // Capital / cash inline editor
+  const [editingCapital, setEditingCapital] = useState(false);
+  const [capInput, setCapInput] = useState("300000");
+  const [cashInput, setCashInput] = useState("300000");
+
+  // Position modal
+  const [posModalOpen, setPosModalOpen] = useState(false);
+  const [editingPos, setEditingPos] = useState<RebalanceHoldItem | null>(null);
+
+  // Order edits & tab state
+  const [orders, setOrders] = useState<EditableOrder[]>([]);
+  const [activeTab, setActiveTab] = useState<"orders" | "holds" | "trades">("orders");
+  const [showSkipped, setShowSkipped] = useState(false);
+
+  const hydrateOrders = useCallback((d: PortfolioDashboardResponse) => {
+    const list: EditableOrder[] = [];
+    for (const s of d.plan.sells) {
+      list.push({
+        key: `SELL-${s.instrument}`,
+        side: "SELL",
+        action: s.action,
+        instrument: s.instrument,
+        name: s.name,
+        l2: s.l2,
+        rank: s.rank,
+        percentile: s.percentile,
+        shares: s.order_shares,
+        price: s.price,
+        change: s.change,
+        limitStatus: s.limit_status,
+        reason: s.reason,
+        heldDays: s.held_days,
+        pnlPct: s.pnl_pct,
+        selected: true,
+      });
     }
-  }, [data]);
+    for (const b of d.plan.buys) {
+      list.push({
+        key: `BUY-${b.instrument}`,
+        side: "BUY",
+        action: b.action,
+        instrument: b.instrument,
+        name: b.name,
+        l2: b.l2,
+        l2Slot: b.l2_slot,
+        rank: b.rank,
+        percentile: b.percentile,
+        shares: b.order_shares,
+        price: b.price,
+        change: b.change,
+        targetWeight: b.target_weight,
+        limitStatus: b.limit_status,
+        reason: b.reason,
+        riskNote: b.risk_note,
+        fundamental: b.fundamental,
+        selected: true,
+      });
+    }
+    setOrders(list);
+  }, []);
+
+  const load = useCallback(
+    async (liveCheck = false) => {
+      if (liveCheck) setCheckingLive(true);
+      else if (!dash) setLoading(true);
+      setError(null);
+      void fetchProductionStatus()
+        .then(setProd)
+        .catch(() => setProd(null));
+      try {
+        const res = await fetchPortfolioDashboard(liveCheck);
+        setDash(res);
+        setCapInput(String(Math.round(res.config.total_capital)));
+        setCashInput(String(Math.round(res.config.cash_balance)));
+        hydrateOrders(res);
+        if (liveCheck) {
+          setToast("已完成 14:45 实时涨跌停与停牌校验，调仓清单已按最新报价更新");
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "加载实战组合台失败");
+      } finally {
+        setLoading(false);
+        setCheckingLive(false);
+      }
+    },
+    [dash, hydrateOrders],
+  );
 
   useEffect(() => {
     void load(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const leaders = data?.leaders || [];
-  const watchItems = data?.watchlist_items || data?.items || [];
-  const all = useMemo(() => [...leaders, ...watchItems], [leaders, watchItems]);
-  const buys = all.filter((x) => x.stance === "BUY");
-  const holds = all.filter((x) => x.stance === "HOLD");
-  const sells = all.filter((x) => x.stance === "SELL");
-  const pulses = pulseItems(prod);
-  const mkt = data?.market_state;
-  const soft = prod?.capabilities?.soft_topk || prod?.capabilities?.portfolio?.soft_topk;
-  const holdings = (soft?.holdings?.holdings || []).slice(0, 8);
-  const softRisk = soft?.analysis?.excess_return_with_cost?.risk;
-  const eiRisk = prod?.capabilities?.portfolio?.enhanced_indexing?.analysis?.excess_return_with_cost?.risk;
+  const handleConfigChange = async (
+    patch: Parameters<typeof updatePortfolioConfig>[0],
+    msg?: string,
+  ) => {
+    setSavingCfg(true);
+    setToast(null);
+    setError(null);
+    try {
+      await updatePortfolioConfig(patch);
+      await load(false);
+      if (msg) setToast(msg);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "策略参数更新失败");
+    } finally {
+      setSavingCfg(false);
+    }
+  };
 
-  const onPick = async (item: StockSearchItem) => {
-    setAdding(true);
+  const handleSaveCapital = async () => {
+    const cap = Number(capInput);
+    const cash = Number(cashInput);
+    if (!Number.isFinite(cap) || cap < 10000) {
+      setError("总资金须不少于 ¥10,000");
+      return;
+    }
+    if (!Number.isFinite(cash) || cash < 0) {
+      setError("可用现金不能为负");
+      return;
+    }
+    setEditingCapital(false);
+    await handleConfigChange(
+      { total_capital: cap, cash_balance: cash },
+      "资金与现金余额已更新，已重新测算 100 股整手清单",
+    );
+  };
+
+  const handleRefreshIndustry = async () => {
+    setRefreshingInd(true);
     setToast(null);
     try {
-      await addWatchlist(item.code || item.instrument, item.name, "特别关注");
-      setToast(`已加入 ${item.name || item.code}`);
-      await load(true);
+      const res = await refreshIndustryMap();
+      setToast(`已更新全 A 股行业库（共 ${res.count} 只）`);
+      await load(false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "添加失败");
+      setError(e instanceof Error ? e.message : "行业库刷新失败");
     } finally {
-      setAdding(false);
+      setRefreshingInd(false);
     }
   };
 
-  const onRemove = async (inst: string) => {
+  const updateOrderField = (
+    key: string,
+    patch: Partial<Pick<EditableOrder, "selected" | "shares" | "price">>,
+  ) => {
+    setOrders((prev) => prev.map((o) => (o.key === key ? { ...o, ...patch } : o)));
+  };
+
+  const selectedOrders = useMemo(
+    () => orders.filter((o) => o.selected && o.shares > 0 && o.price > 0),
+    [orders],
+  );
+
+  const selectedStats = useMemo(() => {
+    let sellAmt = 0;
+    let buyAmt = 0;
+    let fees = 0;
+    for (const o of selectedOrders) {
+      const amt = o.shares * o.price;
+      if (o.side === "SELL") {
+        sellAmt += amt;
+        fees += Math.max(5, amt * 0.0013);
+      } else {
+        buyAmt += amt;
+        fees += Math.max(5, amt * 0.0003);
+      }
+    }
+    const baseCash = dash?.config.cash_balance ?? 0;
+    return {
+      sellAmt,
+      buyAmt,
+      fees,
+      postCash: baseCash + sellAmt - buyAmt - fees,
+    };
+  }, [selectedOrders, dash]);
+
+  const handleExecuteAll = async () => {
+    if (selectedOrders.length === 0) return;
+    setExecuting(true);
+    setError(null);
+    setToast(null);
     try {
-      await removeWatchlist(inst);
-      await load(true);
+      const res = await executePortfolioRebalance({
+        signal_asof: dash?.plan.signal_asof || undefined,
+        orders: selectedOrders.map((o) => ({
+          instrument: o.instrument,
+          name: o.name,
+          side: o.side,
+          shares: o.shares,
+          price: o.price,
+          reason: o.reason,
+        })),
+      });
+      setToast(
+        `已同步 ${res.executed_count} 笔成交流水至持仓账本 · 当前持仓 ${res.position_count} 只 · 现金 ${fmtMoney(res.cash_balance)}`,
+      );
+      await load(false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "移除失败");
+      setError(e instanceof Error ? e.message : "执行写入账本失败");
+    } finally {
+      setExecuting(false);
     }
   };
+
+  const handleDeletePosition = async (inst: string, name: string) => {
+    try {
+      await deletePortfolioPosition(inst);
+      setToast(`已从持仓账本移除 ${name}`);
+      await load(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "删除持仓失败");
+    }
+  };
+
+  const handleRecordSnapshot = async () => {
+    setToast(null);
+    try {
+      const res = await recordPortfolioSnapshot();
+      setToast(
+        `已记录 ${res.snap_date} 账户净值快照 · 总资产 ${fmtMoney(res.total_equity)}（${res.position_count} 只持仓）`,
+      );
+      await load(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "记录净值快照失败");
+    }
+  };
+
+  const mergedCurves = useMemo(() => {
+    const shadowCurves = dash?.shadow.curves || [];
+    const navByDate = new Map<string, number>();
+    for (const pt of dash?.account_nav || []) {
+      navByDate.set(pt.date, pt.nav);
+    }
+    return shadowCurves.map((c) => ({
+      ...c,
+      account_nav: navByDate.get(c.date) ?? null,
+    }));
+  }, [dash]);
+
+  const sellOrders = orders.filter((o) => o.side === "SELL");
+  const buyOrders = orders.filter((o) => o.side === "BUY");
+  const currentPreset = dash?.presets.find((p) => p.id === dash.config.preset);
+  const presetRef = currentPreset
+    ? dash?.config.use_market_regime
+      ? currentPreset.backtest_ref.regime_on
+      : currentPreset.backtest_ref.full_invest
+    : null;
+  const rTone = regimeTone(dash?.regime.regime);
+  const evalIc = prod?.latest_eval?.ic_main_board?.icir;
 
   return (
     <div className="space-y-5 -mt-2">
-      {/* Pulse strip */}
+      {/* 1. Top Command Bar: Signal Health + Schedule + Primary Actions */}
       <section className="relative overflow-hidden rounded-xl border border-outline-variant bg-surface-container-lowest">
         <div
-          className="absolute inset-0 opacity-40 pointer-events-none bg-terminal-grid bg-grid"
+          className="absolute inset-0 opacity-35 pointer-events-none bg-terminal-grid bg-grid"
           aria-hidden
         />
-        <div className="relative p-4 md:p-5 flex flex-col lg:flex-row lg:items-end gap-4 justify-between">
-          <div>
-            <div className="font-label-mono text-[11px] tracking-[0.22em] text-primary">
-              QLIB · DECISION DESK
+        <div className="relative p-4 md:p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-label-mono text-[11px] tracking-[0.22em] text-primary">
+                QLIB · QUANT EXECUTION DESK
+              </span>
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] border border-gain/30 bg-gain/10 text-gain">
+                <span className="h-1.5 w-1.5 rounded-full bg-gain" />
+                Dream-5 v3
+                {typeof evalIc === "number" ? ` · ICIR ${evalIc.toFixed(3)}` : ""}
+              </span>
+              {dash?.plan.schedule && (
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] border ${
+                    dash.plan.schedule.is_rebalance_day
+                      ? "border-gain/40 bg-gain/15 text-gain font-medium"
+                      : "border-outline-variant bg-surface-container-low text-on-surface-variant"
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[13px]">
+                    {dash.plan.schedule.is_rebalance_day ? "schedule" : "hourglass_empty"}
+                  </span>
+                  {dash.plan.schedule.is_rebalance_day
+                    ? "今日周五 · 14:45 调仓窗口"
+                    : `${dash.plan.schedule.today_weekday} · 距周五调仓 ${dash.plan.schedule.days_until_rebalance} 天`}
+                </span>
+              )}
             </div>
-            <h3 className="mt-1 text-2xl md:text-[28px] font-semibold tracking-tight text-on-surface">
-              今日决策台
+            <h3 className="text-2xl font-semibold tracking-tight text-on-surface">
+              实战组合执行台
             </h3>
-            <p className="mt-1.5 text-sm text-on-surface-variant max-w-xl">
-              {loading && !data
-                ? "正在装载信号…"
-                : `信号日 ${data?.asof || "—"}`}
-              {data?.run_id ? ` · ${data.run_id.slice(0, 8)}` : ""}
-              {mkt ? ` · 市况 ${mkt.label}（${mkt.score}）` : ""}
-              {" · 数据以 Qlib 为准 · 管道自动进化"}
+            <p className="text-xs text-on-surface-variant">
+              信号日{" "}
+              <span className="font-label-mono text-on-surface">
+                {dash?.plan.signal_asof || "—"}
+              </span>
+              {" · "}
+              {dash?.plan.schedule.window_hint || "每周五 14:45 实时校验，14:50 按 100 股整手统一调仓"}
+              {dash?.industry_meta?.count
+                ? ` · 行业库 ${dash.industry_meta.count} 只`
+                : ""}
             </p>
           </div>
+
           <div className="flex flex-wrap items-center gap-2">
-            {pulses.map((p) => (
-              <div
-                key={p.k}
-                className={`px-2.5 py-1.5 rounded-md border text-xs ${
-                  p.ok
-                    ? "border-gain/30 bg-gain/10 text-on-surface"
-                    : "border-outline-variant bg-surface-container-low text-on-surface-variant"
-                }`}
-              >
-                <span className="text-on-surface-variant mr-1.5">{p.k}</span>
-                <span className="font-label-mono">{p.detail}</span>
-              </div>
-            ))}
             <button
-              onClick={() => load(true)}
-              disabled={refreshing || (loading && !data)}
-              className="ml-1 bg-primary text-on-primary px-3.5 py-1.5 rounded text-sm hover:opacity-90 disabled:opacity-50"
+              onClick={() => void load(true)}
+              disabled={checkingLive || loading}
+              className="bg-primary text-on-primary px-3.5 py-2 rounded-md text-xs font-medium hover:opacity-90 disabled:opacity-50 flex items-center gap-1.5 shadow-sm"
             >
-              {refreshing || (loading && !data) ? "刷新中…" : "刷新"}
+              <span className="material-symbols-outlined text-[16px]">verified</span>
+              {checkingLive ? "校验实时盘口…" : "14:45 实时涨跌停校验"}
+            </button>
+            <button
+              onClick={() => {
+                setEditingPos(null);
+                setPosModalOpen(true);
+              }}
+              className="border border-outline-variant bg-surface-container px-3 py-2 rounded-md text-xs text-on-surface hover:bg-surface-container-low flex items-center gap-1"
+            >
+              <span className="material-symbols-outlined text-[15px]">add_circle</span>
+              录入持仓
+            </button>
+            <button
+              onClick={handleRefreshIndustry}
+              disabled={refreshingInd}
+              className="border border-outline-variant bg-surface-container px-3 py-2 rounded-md text-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low flex items-center gap-1 disabled:opacity-50"
+            >
+              <span className="material-symbols-outlined text-[15px]">category</span>
+              {refreshingInd ? "刷新行业…" : "刷新行业库"}
             </button>
           </div>
         </div>
       </section>
 
-      {loading && !data ? (
-        <div className="terminal-panel p-10 text-center text-on-surface-variant text-sm">
-          首屏加载中（有缓存时通常 1 秒内）…
+      {toast && (
+        <div className="rounded-lg border border-gain/35 bg-gain/10 px-4 py-2.5 text-xs text-gain flex items-center justify-between">
+          <span>{toast}</span>
+          <button onClick={() => setToast(null)} className="opacity-70 hover:opacity-100">
+            ×
+          </button>
         </div>
-      ) : null}
-
-      {data ? (
-        <>
-      <ConstraintBanner
-        text={data?.constraint_banner}
-        level={mkt?.regime === "bear" ? "block" : "info"}
-      />
-
-      {/* Stance temperature */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-        <StanceRail title={`${stanceLabel("BUY")} · BUY`} tone="buy" items={buys} />
-        <StanceRail title={`${stanceLabel("HOLD")} · HOLD`} tone="hold" items={holds} />
-        <StanceRail title={`${stanceLabel("SELL")} · SELL`} tone="sell" items={sells} />
-      </div>
-
-      {(soft?.ok || holdings.length > 0) && (
-        <section className="terminal-panel p-4 space-y-3">
-          <div className="flex items-baseline justify-between gap-2">
-            <div>
-              <div className="text-sm font-medium">组合层 · SoftTopk / 增强指数</div>
-              <div className="text-xs text-on-surface-variant mt-0.5">
-                研究用目标持仓，不下单 · 仅主板
-                {soft?.holdings?.asof ? ` · 持仓日 ${soft.holdings.asof}` : ""}
-              </div>
-            </div>
-            <div className="text-[11px] font-label-mono text-on-surface-variant tabular-nums">
-              {softRisk?.annualized_return != null
-                ? `SoftTopk 含成本年化 ${(softRisk.annualized_return * 100).toFixed(1)}%`
-                : ""}
-              {eiRisk?.annualized_return != null
-                ? ` · EI ${(eiRisk.annualized_return * 100).toFixed(1)}%`
-                : ""}
-            </div>
-          </div>
-          {holdings.length === 0 ? (
-            <div className="text-xs text-on-surface-variant">暂无主板组合持仓</div>
-          ) : (
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-              {holdings.map((h) => (
-                <div key={h.instrument} className="rounded-md border border-outline-variant px-2.5 py-2">
-                  <div className="text-sm font-medium truncate">{h.name || h.instrument}</div>
-                  <div className="text-[11px] font-label-mono text-on-surface-variant">
-                    {h.instrument.replace(/^SH|^SZ/, "")}
-                    {h.weight != null ? ` · ${(h.weight * 100).toFixed(1)}%` : ""}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
       )}
-
-      {/* Leaders */}
-      <section>
-        <div className="mb-2.5 flex items-baseline justify-between gap-2">
-          <div>
-            <div className="text-sm font-medium">今日主板龙头</div>
-            <div className="text-xs text-on-surface-variant mt-0.5">
-              最多 2 只 · 仅当天展示 · 不自动写入自选
-            </div>
-          </div>
-        </div>
-        {leaders.length === 0 ? (
-          <div className="terminal-panel p-5 text-sm text-on-surface-variant">
-            今日无主板龙头候选
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
-            {leaders.map((it) => (
-              <FocusCard key={`leader-${it.instrument}`} item={it} />
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Watchlist */}
-      <section className="space-y-3">
-        <div className="terminal-panel p-4">
-          <div className="flex flex-col md:flex-row md:items-center gap-3">
-            <div className="shrink-0">
-              <div className="text-sm font-medium">我的自选</div>
-              <div className="text-xs text-on-surface-variant mt-0.5">
-                每日必诊 · 仅可买主板 · 支持中文名搜索
-              </div>
-            </div>
-            <StockSearchInput onPick={onPick} disabled={adding} />
-          </div>
-          {toast && <div className="mt-2 text-xs text-gain">{toast}</div>}
-          {data?.note ? (
-            <p className="text-xs text-on-surface-variant mt-2">{data.note}</p>
-          ) : null}
-        </div>
-
-        {error && (
-          <div className="terminal-panel p-3 text-error text-sm">
-            {error}
-            <button onClick={() => load(false)} className="ml-3 text-primary">
-              重试
-            </button>
-          </div>
-        )}
-
-        <div className="flex items-baseline gap-2 mb-1">
-          <div className="text-sm font-medium">自选诊断 {watchItems.length}</div>
-          <div className="text-xs text-on-surface-variant">
-            Qlib 分位 + 次日倾向 + 资金/相对强弱 · 白话建议
-          </div>
-        </div>
-        {watchItems.length === 0 ? (
-          <div className="terminal-panel p-8 text-center text-on-surface-variant text-sm">
-            自选为空。用上方搜索加入长期跟踪的主板票。
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
-            {watchItems.map((it) => (
-              <FocusCard key={`watch-${it.instrument}`} item={it} onRemove={onRemove} />
-            ))}
-          </div>
-        )}
-      </section>
-
-      {data?.warnings?.filter((w) => w && !["cached", "stale-cached"].includes(w)).length ? (
-        <div className="text-xs text-tertiary space-y-1">
-          {data.warnings
-            .filter((w) => w && !["cached", "stale-cached"].includes(w))
-            .map((w, i) => (
-              <div key={`${i}-${w}`}>⚠ {w}</div>
-            ))}
-        </div>
-      ) : null}
-        </>
-      ) : null}
-
-      {error && !data ? (
-        <div className="terminal-panel p-3 text-error text-sm">
-          {error}
-          <button onClick={() => load(false)} className="ml-3 text-primary">
+      {error && (
+        <div className="rounded-lg border border-loss/40 bg-loss/10 px-4 py-2.5 text-xs text-loss flex items-center justify-between">
+          <span>{error}</span>
+          <button onClick={() => void load(false)} className="underline ml-3">
             重试
           </button>
         </div>
+      )}
+
+      {loading && !dash ? (
+        <div className="terminal-panel p-12 text-center text-sm text-on-surface-variant">
+          正在加载组合信号、市况仓位与持仓账本…
+        </div>
       ) : null}
+
+      {dash && (
+        <>
+          {/* 2. Exposure Gate + Account KPI + Strategy Preset Selector */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+            {/* Market Regime & Exposure Gate */}
+            <div className={`terminal-panel p-4 lg:col-span-4 border-l-2 ${rTone.border} flex flex-col justify-between gap-3`}>
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-[11px] text-on-surface-variant">市况仓位总闸（因果）</div>
+                  <div className="mt-1 flex items-baseline gap-2">
+                    <span className={`text-3xl font-display tabular-nums ${rTone.text}`}>
+                      {(dash.regime.target_exposure * 100).toFixed(0)}%
+                    </span>
+                    <span className={`text-xs px-2 py-0.5 rounded border ${rTone.pill}`}>
+                      {dash.regime.regime_label}
+                    </span>
+                  </div>
+                </div>
+                <div className="text-right text-[11px] font-label-mono text-on-surface-variant">
+                  <div>
+                    MA20 偏离{" "}
+                    <span
+                      className={tone(
+                        dash.regime.hs300_close && dash.regime.hs300_ma20
+                          ? dash.regime.hs300_close / dash.regime.hs300_ma20 - 1
+                          : null,
+                      )}
+                    >
+                      {dash.regime.hs300_close && dash.regime.hs300_ma20
+                        ? fmtPct(dash.regime.hs300_close / dash.regime.hs300_ma20 - 1, 1)
+                        : "—"}
+                    </span>
+                  </div>
+                  <div>
+                    MA60 偏离{" "}
+                    <span
+                      className={tone(
+                        dash.regime.hs300_close && dash.regime.hs300_ma60
+                          ? dash.regime.hs300_close / dash.regime.hs300_ma60 - 1
+                          : null,
+                      )}
+                    >
+                      {dash.regime.hs300_close && dash.regime.hs300_ma60
+                        ? fmtPct(dash.regime.hs300_close / dash.regime.hs300_ma60 - 1, 1)
+                        : "—"}
+                    </span>
+                  </div>
+                  <div>
+                    站上MA20广度{" "}
+                    <span className="text-on-surface">
+                      {dash.regime.breadth_above_ma20 != null
+                        ? `${(dash.regime.breadth_above_ma20 * 100).toFixed(0)}%`
+                        : "—"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <p className="text-xs text-on-surface-variant leading-relaxed">
+                {dash.regime.reason}
+              </p>
+            </div>
+
+            {/* Account Equity & Cash Summary */}
+            <div className="terminal-panel p-4 lg:col-span-4 flex flex-col justify-between gap-3">
+              <div className="flex items-start justify-between">
+                <div>
+                  <div className="text-[11px] text-on-surface-variant">账户总资产 / 实际仓位</div>
+                  <div className="mt-1 flex items-baseline gap-2.5">
+                    <span className="text-2xl font-display tabular-nums text-on-surface">
+                      {fmtMoney(dash.plan.summary.total_equity)}
+                    </span>
+                    <span className="text-xs font-label-mono text-on-surface-variant">
+                      当前 {(dash.plan.summary.current_exposure * 100).toFixed(1)}% / 目标{" "}
+                      {(dash.plan.summary.target_exposure * 100).toFixed(0)}%
+                    </span>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setEditingCapital((v) => !v)}
+                  className="text-[11px] text-primary hover:underline"
+                >
+                  {editingCapital ? "收起" : "调整资金"}
+                </button>
+              </div>
+
+              {editingCapital ? (
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div>
+                    <label className="block text-[10px] text-on-surface-variant mb-0.5">
+                      总资金（元）
+                    </label>
+                    <input
+                      type="number"
+                      value={capInput}
+                      onChange={(e) => setCapInput(e.target.value)}
+                      className="w-full bg-surface-container-low border border-outline-variant rounded px-2 py-1 text-xs font-label-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-on-surface-variant mb-0.5">
+                      可用现金（元）
+                    </label>
+                    <div className="flex gap-1">
+                      <input
+                        type="number"
+                        value={cashInput}
+                        onChange={(e) => setCashInput(e.target.value)}
+                        className="w-full bg-surface-container-low border border-outline-variant rounded px-2 py-1 text-xs font-label-mono"
+                      />
+                      <button
+                        onClick={handleSaveCapital}
+                        disabled={savingCfg}
+                        className="px-2.5 py-1 rounded bg-primary text-on-primary text-xs shrink-0"
+                      >
+                        确定
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 gap-2 pt-1 border-t border-outline-variant/50 text-xs">
+                  <div>
+                    <div className="text-[10px] text-on-surface-variant">持仓市值</div>
+                    <div className="font-label-mono tabular-nums mt-0.5">
+                      {fmtMoney(dash.plan.summary.market_value)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-on-surface-variant">可用现金</div>
+                    <div className="font-label-mono tabular-nums mt-0.5">
+                      {fmtMoney(dash.plan.summary.cash_balance)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-on-surface-variant">目标投入预算</div>
+                    <div className="font-label-mono tabular-nums text-primary mt-0.5">
+                      {fmtMoney(dash.plan.summary.invest_budget)}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Strategy Preset & Risk Switches */}
+            <div className="terminal-panel p-4 lg:col-span-4 flex flex-col justify-between gap-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] text-on-surface-variant">
+                  策略档位（475 天实证参数）
+                </span>
+                {presetRef && (
+                  <span className="text-[11px] font-label-mono text-on-surface-variant">
+                    实证 年化{" "}
+                    <span className="text-gain">{(presetRef.ann * 100).toFixed(1)}%</span> · 回撤{" "}
+                    <span className="text-loss">{(presetRef.mdd * 100).toFixed(1)}%</span> · 卡玛{" "}
+                    {presetRef.calmar.toFixed(2)}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                {dash.presets.map((p) => {
+                  const active = dash.config.preset === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      disabled={savingCfg}
+                      onClick={() =>
+                        handleConfigChange(
+                          { preset: p.id },
+                          `已切换至「${p.label}」（Top${p.topk}/周换${p.n_drop}/二级行业≤${p.max_per_l2}）`,
+                        )
+                      }
+                      className={`rounded-md px-2 py-2 text-left border transition-colors ${
+                        active
+                          ? "border-primary bg-primary/15 text-on-surface"
+                          : "border-outline-variant bg-surface-container-low text-on-surface-variant hover:text-on-surface"
+                      }`}
+                    >
+                      <div className="text-xs font-medium">{p.label}</div>
+                      <div className="text-[10px] font-label-mono opacity-80 mt-0.5">
+                        Drop{p.n_drop} · L2≤{p.max_per_l2}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={dash.config.use_market_regime}
+                    disabled={savingCfg}
+                    onChange={(e) =>
+                      handleConfigChange(
+                        { use_market_regime: e.target.checked },
+                        e.target.checked
+                          ? "已开启市况动态总仓位（回撤腰斩模式）"
+                          : "已切换至 95% 满仓高弹性模式",
+                      )
+                    }
+                    className="accent-primary"
+                  />
+                  <span>市况动态仓位</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={dash.config.use_inverse_vol}
+                    disabled={savingCfg}
+                    onChange={(e) =>
+                      handleConfigChange(
+                        { use_inverse_vol: e.target.checked },
+                        e.target.checked ? "已开启 20 日逆波动率配权" : "已切换为等权配仓",
+                      )
+                    }
+                    className="accent-primary"
+                  />
+                  <span>逆波动率配权</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          {/* 3. Main Execution Panel: Rebalance Orders / Current Holdings / Trade Ledger */}
+          <section className="terminal-panel overflow-hidden">
+            <div className="px-4 py-3 border-b border-outline-variant flex flex-wrap items-center justify-between gap-3 bg-surface-container-low/50">
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => setActiveTab("orders")}
+                  className={`px-3 py-1.5 rounded text-xs font-medium transition-colors ${
+                    activeTab === "orders"
+                      ? "bg-primary text-on-primary"
+                      : "text-on-surface-variant hover:bg-surface-container"
+                  }`}
+                >
+                  本周调仓执行单 ({sellOrders.length} 卖 / {buyOrders.length} 买)
+                </button>
+                <button
+                  onClick={() => setActiveTab("holds")}
+                  className={`px-3 py-1.5 rounded text-xs font-medium transition-colors ${
+                    activeTab === "holds"
+                      ? "bg-primary text-on-primary"
+                      : "text-on-surface-variant hover:bg-surface-container"
+                  }`}
+                >
+                  当前持仓账本 ({dash.plan.holds.length})
+                </button>
+                <button
+                  onClick={() => setActiveTab("trades")}
+                  className={`px-3 py-1.5 rounded text-xs font-medium transition-colors ${
+                    activeTab === "trades"
+                      ? "bg-primary text-on-primary"
+                      : "text-on-surface-variant hover:bg-surface-container"
+                  }`}
+                >
+                  成交流水 ({dash.trades.length})
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 text-[11px] font-label-mono text-on-surface-variant">
+                {dash.plan.live_checked ? (
+                  <span className="text-gain flex items-center gap-1">
+                    <span className="h-1.5 w-1.5 rounded-full bg-gain" />
+                    已通过 14:45 实时涨跌停校验 ({dash.plan.checked_at.slice(11, 19)})
+                  </span>
+                ) : (
+                  <span>静态报价预览 · 下单前请点右上角「14:45 实时涨跌停校验」</span>
+                )}
+              </div>
+            </div>
+
+            {activeTab === "orders" && (
+              <div className="p-4 space-y-5">
+                {/* Sells */}
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <h4 className="text-xs font-semibold text-loss flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-loss" />
+                      ① 建议卖出指令（EXIT / TRIM）· {sellOrders.length} 笔
+                    </h4>
+                    <span className="text-[11px] text-on-surface-variant">
+                      跌停（≤-9.5%）或停牌会自动锁定至持有区，避免无效挂单
+                    </span>
+                  </div>
+                  {sellOrders.length === 0 ? (
+                    <div className="rounded border border-outline-variant/60 bg-surface-container-low/40 px-4 py-3 text-xs text-on-surface-variant">
+                      本周暂无需要卖出的持仓。
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto rounded border border-outline-variant">
+                      <table className="w-full text-xs text-left">
+                        <thead className="bg-surface-container-low text-on-surface-variant">
+                          <tr>
+                            <th className="px-2.5 py-2 w-8">选</th>
+                            <th className="px-2.5 py-2">标的</th>
+                            <th className="px-2.5 py-2">二级行业</th>
+                            <th className="px-2.5 py-2">动作</th>
+                            <th className="px-2.5 py-2 text-right">卖出股数</th>
+                            <th className="px-2.5 py-2 text-right">参考价</th>
+                            <th className="px-2.5 py-2 text-right">预计回笼</th>
+                            <th className="px-2.5 py-2 text-right">持仓盈亏 / 天数</th>
+                            <th className="px-2.5 py-2">轮出原因</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-outline-variant/60">
+                          {sellOrders.map((o) => (
+                            <tr key={o.key} className="hover:bg-surface-container-low/40">
+                              <td className="px-2.5 py-2">
+                                <input
+                                  type="checkbox"
+                                  checked={o.selected}
+                                  onChange={(e) =>
+                                    updateOrderField(o.key, { selected: e.target.checked })
+                                  }
+                                  className="accent-primary"
+                                />
+                              </td>
+                              <td className="px-2.5 py-2 font-medium">
+                                <div>{o.name}</div>
+                                <div className="font-label-mono text-[10px] text-on-surface-variant">
+                                  {code6(o.instrument)}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 text-on-surface-variant">{o.l2}</td>
+                              <td className="px-2.5 py-2">
+                                <span className="px-1.5 py-0.5 rounded bg-loss/15 text-loss font-label-mono text-[10px]">
+                                  {o.action}
+                                </span>
+                              </td>
+                              <td className="px-2.5 py-2 text-right">
+                                <input
+                                  type="number"
+                                  step={100}
+                                  min={100}
+                                  value={o.shares}
+                                  onChange={(e) =>
+                                    updateOrderField(o.key, {
+                                      shares: Math.max(0, Number(e.target.value)),
+                                    })
+                                  }
+                                  className="w-20 text-right bg-surface-container-low border border-outline-variant rounded px-1.5 py-0.5 font-label-mono"
+                                />
+                              </td>
+                              <td className="px-2.5 py-2 text-right">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  value={o.price}
+                                  onChange={(e) =>
+                                    updateOrderField(o.key, {
+                                      price: Math.max(0.01, Number(e.target.value)),
+                                    })
+                                  }
+                                  className="w-20 text-right bg-surface-container-low border border-outline-variant rounded px-1.5 py-0.5 font-label-mono"
+                                />
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-label-mono tabular-nums">
+                                {fmtMoney(o.shares * o.price)}
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-label-mono tabular-nums">
+                                <span className={tone(o.pnlPct)}>
+                                  {fmtPct(o.pnlPct, 1)}
+                                </span>
+                                <span className="text-on-surface-variant ml-1">
+                                  T+{o.heldDays ?? 0}
+                                </span>
+                              </td>
+                              <td className="px-2.5 py-2 text-on-surface-variant max-w-xs">
+                                {o.reason}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Buys */}
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <h4 className="text-xs font-semibold text-gain flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-gain" />
+                      ② 建议买入指令（ENTER / ADD · 100 股整手）· {buyOrders.length} 笔
+                    </h4>
+                    <span className="text-[11px] text-on-surface-variant">
+                      已按二级行业 ≤ {dash.config.max_per_l2} 只分散 + 20 日逆波动率配权
+                    </span>
+                  </div>
+                  {buyOrders.length === 0 ? (
+                    <div className="rounded border border-outline-variant/60 bg-surface-container-low/40 px-4 py-3 text-xs text-on-surface-variant">
+                      本周暂无需要新开或增仓的标的。
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto rounded border border-outline-variant">
+                      <table className="w-full text-xs text-left">
+                        <thead className="bg-surface-container-low text-on-surface-variant">
+                          <tr>
+                            <th className="px-2.5 py-2 w-8">选</th>
+                            <th className="px-2.5 py-2">标的</th>
+                            <th className="px-2.5 py-2">二级行业 (占位)</th>
+                            <th className="px-2.5 py-2 text-right">模型排名</th>
+                            <th className="px-2.5 py-2 text-right">目标权重</th>
+                            <th className="px-2.5 py-2 text-right">买入股数</th>
+                            <th className="px-2.5 py-2 text-right">参考价 / 涨跌</th>
+                            <th className="px-2.5 py-2 text-right">预计金额</th>
+                            <th className="px-2.5 py-2">财务排雷</th>
+                            <th className="px-2.5 py-2">盘口风控</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-outline-variant/60">
+                          {buyOrders.map((o) => (
+                            <tr key={o.key} className="hover:bg-surface-container-low/40">
+                              <td className="px-2.5 py-2">
+                                <input
+                                  type="checkbox"
+                                  checked={o.selected}
+                                  onChange={(e) =>
+                                    updateOrderField(o.key, { selected: e.target.checked })
+                                  }
+                                  className="accent-primary"
+                                />
+                              </td>
+                              <td className="px-2.5 py-2 font-medium">
+                                <div className="flex items-center gap-1.5">
+                                  <span>{o.name}</span>
+                                  <span className="px-1 py-0.2 rounded bg-gain/15 text-gain font-label-mono text-[10px]">
+                                    {o.action}
+                                  </span>
+                                </div>
+                                <div className="font-label-mono text-[10px] text-on-surface-variant">
+                                  {code6(o.instrument)}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <span className="text-on-surface">{o.l2}</span>
+                                {o.l2Slot && (
+                                  <span className="ml-1.5 font-label-mono text-[10px] px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant">
+                                    {o.l2Slot}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-label-mono tabular-nums">
+                                <div>#{o.rank ?? "—"}</div>
+                                <div className="text-[10px] text-on-surface-variant">
+                                  {o.percentile != null
+                                    ? `Top ${(100 - o.percentile).toFixed(1)}%`
+                                    : ""}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-label-mono tabular-nums text-primary">
+                                {o.targetWeight != null
+                                  ? `${(o.targetWeight * 100).toFixed(1)}%`
+                                  : "—"}
+                              </td>
+                              <td className="px-2.5 py-2 text-right">
+                                <input
+                                  type="number"
+                                  step={100}
+                                  min={100}
+                                  value={o.shares}
+                                  onChange={(e) =>
+                                    updateOrderField(o.key, {
+                                      shares: Math.max(0, Number(e.target.value)),
+                                    })
+                                  }
+                                  className="w-20 text-right bg-surface-container-low border border-outline-variant rounded px-1.5 py-0.5 font-label-mono"
+                                />
+                              </td>
+                              <td className="px-2.5 py-2 text-right">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  value={o.price}
+                                  onChange={(e) =>
+                                    updateOrderField(o.key, {
+                                      price: Math.max(0.01, Number(e.target.value)),
+                                    })
+                                  }
+                                  className="w-20 text-right bg-surface-container-low border border-outline-variant rounded px-1.5 py-0.5 font-label-mono"
+                                />
+                                <div className={`text-[10px] font-label-mono mt-0.5 ${tone(o.change)}`}>
+                                  {fmtPct(o.change, 2)}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-label-mono tabular-nums">
+                                {fmtMoney(o.shares * o.price)}
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <FundamentalBadge info={o.fundamental} />
+                              </td>
+                              <td className="px-2.5 py-2">
+                                {o.limitStatus === "HIGH_CHASE_WARN" ? (
+                                  <span className="inline-block px-1.5 py-0.5 rounded bg-tertiary/20 text-tertiary text-[10px]">
+                                    高位提醒
+                                  </span>
+                                ) : (
+                                  <span className="inline-block px-1.5 py-0.5 rounded bg-gain/15 text-gain text-[10px]">
+                                    可成交
+                                  </span>
+                                )}
+                                {o.riskNote && (
+                                  <div className="text-[10px] text-tertiary mt-0.5 max-w-[200px]">
+                                    {o.riskNote}
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Skipped Candidates Transparency Log */}
+                {dash.plan.skipped_candidates.length > 0 && (
+                  <div className="rounded-lg border border-outline-variant/70 bg-surface-container-low/40 px-3.5 py-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowSkipped((v) => !v)}
+                      className="w-full flex items-center justify-between text-xs text-on-surface-variant hover:text-on-surface"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <span className="material-symbols-outlined text-[15px] text-tertiary">
+                          filter_alt
+                        </span>
+                        风控过滤透明日志：已自动跳过并顺延 {dash.plan.skipped_candidates.length} 只高分候选（行业分散 / 涨停 / 排雷）
+                      </span>
+                      <span className="material-symbols-outlined text-[16px]">
+                        {showSkipped ? "expand_less" : "expand_more"}
+                      </span>
+                    </button>
+                    {showSkipped && (
+                      <div className="mt-2.5 grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-outline-variant/50">
+                        {dash.plan.skipped_candidates.map((s) => (
+                          <div
+                            key={`${s.instrument}-${s.tag}`}
+                            className="flex items-start justify-between gap-2 text-xs rounded bg-surface-container px-2.5 py-1.5"
+                          >
+                            <div>
+                              <span className="font-medium text-on-surface">{s.name}</span>{" "}
+                              <span className="font-label-mono text-[10px] text-on-surface-variant">
+                                #{s.rank} · {s.l2}
+                              </span>
+                              <div className="text-[11px] text-on-surface-variant mt-0.5">
+                                {s.reason}
+                              </div>
+                            </div>
+                            <span className="text-[10px] font-label-mono px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary shrink-0">
+                              {s.tag}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Execution Commit Bar */}
+                {orders.length > 0 && (
+                  <div className="rounded-lg border border-primary/35 bg-primary/5 p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
+                      <span>
+                        已勾选{" "}
+                        <strong className="font-label-mono text-on-surface">
+                          {selectedOrders.length}
+                        </strong>{" "}
+                        笔
+                      </span>
+                      <span>
+                        卖出回笼{" "}
+                        <strong className="font-label-mono text-loss">
+                          {fmtMoney(selectedStats.sellAmt)}
+                        </strong>
+                      </span>
+                      <span>
+                        买入支出{" "}
+                        <strong className="font-label-mono text-gain">
+                          {fmtMoney(selectedStats.buyAmt)}
+                        </strong>
+                      </span>
+                      <span>
+                        预估税费{" "}
+                        <strong className="font-label-mono text-on-surface-variant">
+                          {fmtMoney(selectedStats.fees)}
+                        </strong>
+                      </span>
+                      <span>
+                        成交后现金{" "}
+                        <strong
+                          className={`font-label-mono ${
+                            selectedStats.postCash < 0 ? "text-loss" : "text-primary"
+                          }`}
+                        >
+                          {fmtMoney(selectedStats.postCash)}
+                        </strong>
+                      </span>
+                    </div>
+                    <button
+                      onClick={handleExecuteAll}
+                      disabled={executing || selectedOrders.length === 0}
+                      className="px-4 py-2 rounded-md bg-gain text-black font-semibold text-xs hover:opacity-90 disabled:opacity-40 flex items-center justify-center gap-1.5 shrink-0"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">task_alt</span>
+                      {executing ? "正在同步账本…" : "一键确认执行（写入持仓账本）"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === "holds" && (
+              <div className="p-4">
+                {dash.plan.holds.length === 0 ? (
+                  <div className="py-10 text-center space-y-2">
+                    <p className="text-sm text-on-surface-variant">
+                      当前账本为空仓。你可以按上方「本周调仓执行单」一键建仓，或点右上角「录入持仓」同步你的现有实盘持仓。
+                    </p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto rounded border border-outline-variant">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-surface-container-low text-on-surface-variant">
+                        <tr>
+                          <th className="px-3 py-2">标的</th>
+                          <th className="px-3 py-2">二级行业</th>
+                          <th className="px-3 py-2 text-right">股数</th>
+                          <th className="px-3 py-2 text-right">成本 / 现价</th>
+                          <th className="px-3 py-2 text-right">市值</th>
+                          <th className="px-3 py-2 text-right">浮盈亏</th>
+                          <th className="px-3 py-2 text-right">模型排名 / 权重</th>
+                          <th className="px-3 py-2">财务排雷</th>
+                          <th className="px-3 py-2 text-right">持仓天数</th>
+                          <th className="px-3 py-2 text-right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-outline-variant/60">
+                        {dash.plan.holds.map((h) => (
+                          <tr key={h.instrument} className="hover:bg-surface-container-low/40">
+                            <td className="px-3 py-2 font-medium">
+                              <div className="flex items-center gap-1.5">
+                                <span>{h.name}</span>
+                                {h.limit_status === "LIMIT_DOWN_LOCKED" && (
+                                  <span className="px-1.5 py-0.5 rounded bg-loss/20 text-loss text-[10px]">
+                                    跌停锁定
+                                  </span>
+                                )}
+                              </div>
+                              <div className="font-label-mono text-[10px] text-on-surface-variant">
+                                {code6(h.instrument)}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 text-on-surface-variant">{h.l2}</td>
+                            <td className="px-3 py-2 text-right font-label-mono tabular-nums">
+                              {h.shares}
+                            </td>
+                            <td className="px-3 py-2 text-right font-label-mono tabular-nums">
+                              <div>{h.price.toFixed(2)}</div>
+                              <div className="text-[10px] text-on-surface-variant">
+                                成本 {h.avg_cost.toFixed(2)}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 text-right font-label-mono tabular-nums">
+                              {fmtMoney(h.market_value)}
+                            </td>
+                            <td className={`px-3 py-2 text-right font-label-mono tabular-nums ${tone(h.pnl_pct)}`}>
+                              <div>{fmtPct(h.pnl_pct, 2)}</div>
+                              <div className="text-[10px]">{fmtMoney(h.pnl_amount)}</div>
+                            </td>
+                            <td className="px-3 py-2 text-right font-label-mono tabular-nums">
+                              <div>#{h.rank ?? "—"}</div>
+                              <div className="text-[10px] text-on-surface-variant">
+                                实 {(h.current_weight * 100).toFixed(1)}% / 目 {(h.target_weight * 100).toFixed(1)}%
+                              </div>
+                            </td>
+                            <td className="px-3 py-2">
+                              <FundamentalBadge info={h.fundamental} />
+                            </td>
+                            <td className="px-3 py-2 text-right font-label-mono text-on-surface-variant">
+                              T+{h.held_days}
+                            </td>
+                            <td className="px-3 py-2 text-right space-x-2">
+                              <button
+                                onClick={() => {
+                                  setEditingPos(h);
+                                  setPosModalOpen(true);
+                                }}
+                                className="text-primary hover:underline"
+                              >
+                                编辑
+                              </button>
+                              <button
+                                onClick={() => void handleDeletePosition(h.instrument, h.name)}
+                                className="text-on-surface-variant hover:text-loss"
+                              >
+                                移除
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === "trades" && (
+              <div className="p-4">
+                {dash.trades.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-on-surface-variant">
+                    暂无成交流水。确认执行调仓后会自动记录每一笔买卖成本与手续费。
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto rounded border border-outline-variant">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-surface-container-low text-on-surface-variant">
+                        <tr>
+                          <th className="px-3 py-2">日期</th>
+                          <th className="px-3 py-2">方向</th>
+                          <th className="px-3 py-2">标的</th>
+                          <th className="px-3 py-2 text-right">股数</th>
+                          <th className="px-3 py-2 text-right">成交价</th>
+                          <th className="px-3 py-2 text-right">成交额</th>
+                          <th className="px-3 py-2 text-right">税费</th>
+                          <th className="px-3 py-2">原因</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-outline-variant/60">
+                        {dash.trades.map((tr) => (
+                          <tr key={tr.id} className="hover:bg-surface-container-low/40">
+                            <td className="px-3 py-2 font-label-mono text-on-surface-variant">
+                              {tr.trade_date}
+                            </td>
+                            <td className="px-3 py-2">
+                              <span
+                                className={`px-1.5 py-0.5 rounded font-label-mono text-[10px] ${
+                                  tr.side === "BUY"
+                                    ? "bg-gain/15 text-gain"
+                                    : "bg-loss/15 text-loss"
+                                }`}
+                              >
+                                {tr.side}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 font-medium">
+                              {tr.name}{" "}
+                              <span className="font-label-mono text-[10px] text-on-surface-variant">
+                                {code6(tr.instrument)}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 text-right font-label-mono">{tr.shares}</td>
+                            <td className="px-3 py-2 text-right font-label-mono">
+                              {tr.price.toFixed(2)}
+                            </td>
+                            <td className="px-3 py-2 text-right font-label-mono">
+                              {fmtMoney(tr.amount)}
+                            </td>
+                            <td className="px-3 py-2 text-right font-label-mono text-on-surface-variant">
+                              ¥{tr.commission.toFixed(1)}
+                            </td>
+                            <td className="px-3 py-2 text-on-surface-variant">{tr.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* 4. Bottom Analytics: L2 Industry Concentration + Shadow Strategy vs CSI300 Curve */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <section className="terminal-panel p-4 lg:col-span-5 space-y-3">
+              <div className="flex items-baseline justify-between">
+                <div>
+                  <h4 className="text-sm font-medium text-on-surface">
+                    目标组合 · 二级行业分散监控
+                  </h4>
+                  <p className="text-xs text-on-surface-variant mt-0.5">
+                    单二级行业硬上限 {dash.config.max_per_l2} 只 · 允许主线占席但杜绝孤注一掷
+                  </p>
+                </div>
+                <span className="text-[11px] font-label-mono text-on-surface-variant">
+                  覆盖 {dash.plan.industry_breakdown.length} 个行业
+                </span>
+              </div>
+
+              {dash.plan.industry_breakdown.length === 0 ? (
+                <div className="py-8 text-center text-xs text-on-surface-variant">
+                  暂无行业分布数据
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {dash.plan.industry_breakdown.map((ind) => {
+                    const ratio = Math.min(100, (ind.count / Math.max(ind.max_allowed, 1)) * 100);
+                    const atCap = ind.count >= ind.max_allowed;
+                    return (
+                      <div key={ind.l2} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <div className="truncate pr-2">
+                            <span className="font-medium text-on-surface">{ind.l2}</span>
+                            <span className="ml-1.5 text-[11px] text-on-surface-variant">
+                              {ind.stocks.join("、")}
+                            </span>
+                          </div>
+                          <div className="font-label-mono tabular-nums shrink-0 text-[11px]">
+                            <span className={atCap ? "text-tertiary" : "text-on-surface"}>
+                              {ind.count}/{ind.max_allowed}只
+                            </span>
+                            <span className="text-on-surface-variant ml-1.5">
+                              {(ind.weight * 100).toFixed(1)}%
+                            </span>
+                          </div>
+                        </div>
+                        <div className="h-1.5 rounded bg-surface-container-low overflow-hidden">
+                          <div
+                            className={`h-full rounded ${atCap ? "bg-tertiary/80" : "bg-primary/80"}`}
+                            style={{ width: `${Math.max(12, ratio)}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            <section className="terminal-panel p-4 lg:col-span-7 space-y-3">
+              <div className="flex items-baseline justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-medium text-on-surface">
+                    生产影子组合净值 vs 沪深 300（近 1 年含成本）
+                  </h4>
+                  <p className="text-xs text-on-surface-variant mt-0.5">
+                    Dream-5 v3 主板信号持续追踪 · 你的实盘账本快照 {dash.account_nav.length} 期（收盘日更自动落盘）
+                  </p>
+                </div>
+                <button
+                  onClick={handleRecordSnapshot}
+                  className="text-[11px] px-2.5 py-1 rounded border border-outline-variant text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low shrink-0"
+                >
+                  记录今日净值
+                </button>
+              </div>
+              {dash.shadow.available && mergedCurves.length > 0 ? (
+                <div className="h-60 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={mergedCurves} margin={{ top: 6, right: 12, left: -12, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
+                      <XAxis
+                        dataKey="date"
+                        tick={{ fontSize: 10, fill: "#9aa4b2" }}
+                        minTickGap={32}
+                      />
+                      <YAxis
+                        domain={["auto", "auto"]}
+                        tick={{ fontSize: 10, fill: "#9aa4b2" }}
+                        tickFormatter={(v: number) => v.toFixed(2)}
+                      />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: "#141923",
+                          border: "1px solid rgba(255,255,255,0.12)",
+                          fontSize: "12px",
+                        }}
+                      />
+                      <Legend wrapperStyle={{ fontSize: "11px" }} />
+                      <Line
+                        type="monotone"
+                        dataKey="strategy_nav"
+                        name="Dream-5 策略净值"
+                        stroke="#4f8fdb"
+                        strokeWidth={2}
+                        dot={false}
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey="benchmark_nav"
+                        name="沪深 300"
+                        stroke="#8a94a6"
+                        strokeWidth={1.5}
+                        dot={false}
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey="excess_nav"
+                        name="相对超额"
+                        stroke="#22c55e"
+                        strokeWidth={1.5}
+                        strokeDasharray="4 3"
+                        dot={false}
+                      />
+                      {dash.account_nav.length >= 2 && (
+                        <Line
+                          type="monotone"
+                          dataKey="account_nav"
+                          name="我的实盘账本"
+                          stroke="#f59e0b"
+                          strokeWidth={2}
+                          connectNulls
+                          dot={{ r: 2.5 }}
+                        />
+                      )}
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              ) : (
+                <div className="py-12 text-center text-xs text-on-surface-variant">
+                  影子组合净值曲线暂未生成（下次每日更新后自动出现）
+                </div>
+              )}
+            </section>
+          </div>
+        </>
+      )}
+
+      <PositionModal
+        key={editingPos?.instrument || (posModalOpen ? "new-open" : "closed")}
+        open={posModalOpen}
+        initial={
+          editingPos
+            ? {
+                instrument: editingPos.instrument,
+                name: editingPos.name,
+                shares: editingPos.shares,
+                avg_cost: editingPos.avg_cost,
+                entry_date: editingPos.entry_date,
+              }
+            : null
+        }
+        onClose={() => setPosModalOpen(false)}
+        onSaved={() => load(false)}
+      />
     </div>
   );
 }

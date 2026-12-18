@@ -9,18 +9,17 @@ interface Props {
 }
 
 const primary: { id: string; icon: string; labelKey: TranslationKey }[] = [
-  { id: "desk", icon: "dashboard", labelKey: "nav.desk" },
+  { id: "desk", icon: "account_balance_wallet", labelKey: "nav.desk" },
+  { id: "radar", icon: "radar", labelKey: "nav.radar" },
 ];
 
 const lab: { id: string; icon: string; labelKey: TranslationKey }[] = [
-  { id: "leaders", icon: "local_fire_department", labelKey: "nav.leaders" },
-  { id: "focus", icon: "star", labelKey: "nav.focus" },
   { id: "decision", icon: "candlestick_chart", labelKey: "nav.decision" },
-  { id: "dashboard", icon: "terminal", labelKey: "nav.workbench" },
-  { id: "workflows", icon: "play_circle", labelKey: "nav.workflows" },
-  { id: "experiments", icon: "science", labelKey: "nav.experiments" },
   { id: "backtest", icon: "assessment", labelKey: "nav.backtestAnalyzer" },
+  { id: "experiments", icon: "science", labelKey: "nav.experiments" },
+  { id: "workflows", icon: "play_circle", labelKey: "nav.workflows" },
   { id: "rdagent", icon: "memory", labelKey: "nav.rdAgentCenter" },
+  { id: "dashboard", icon: "terminal", labelKey: "nav.workbench" },
 ];
 
 export default function Sidebar({ appVersion, currentPage, onNavigate }: Props) {
@@ -32,10 +31,10 @@ export default function Sidebar({ appVersion, currentPage, onNavigate }: Props) 
     <nav className="bg-surface-container-lowest text-on-surface font-body-sm fixed left-0 top-0 h-screen w-64 border-r border-outline-variant pt-10 z-40 hidden md:flex flex-col">
       <div className="px-5 mb-8">
         <div className="font-label-mono text-[10px] tracking-[0.2em] text-primary mb-1">
-          QLIB · DESK
+          QLIB · QUANT
         </div>
         <h1 className="text-base font-semibold tracking-tight text-on-surface">
-          决策台
+          实战量化平台
         </h1>
         <span className="text-on-surface-variant font-label-mono text-label-mono mt-1 block">
           {appVersion ? `v${appVersion}` : "dev"}

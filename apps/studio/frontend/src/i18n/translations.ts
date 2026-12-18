@@ -1,7 +1,8 @@
 export const en = {
   // Navigation
-  'nav.desk': 'Decision Desk',
-  'nav.lab': 'Lab',
+  'nav.desk': 'Execution Desk',
+  'nav.radar': 'Radar & Watchlist',
+  'nav.lab': 'Quant Lab',
   'nav.decision': 'Decision Terminal',
   'nav.leaders': 'Leader Board',
   'nav.focus': 'Watch Focus',
@@ -14,8 +15,10 @@ export const en = {
   'nav.models': 'Models',
   'nav.systemSettings': 'System Settings',
 
-  'desk.title': 'Decision Desk',
-  'desk.subtitle': 'Leaders · watch diagnosis · Qlib signal pulse',
+  'desk.title': 'Portfolio Execution Desk',
+  'desk.subtitle': 'Weekly TopkDropout · Regime Exposure · 14:45 Limit Check',
+  'radar.title': 'Universe Radar & Watchlist',
+  'radar.subtitle': 'Main-board Top30 rankings · Industry tags · Watchlist diagnosis',
   'decision.title': 'Multi-Factor Decision Terminal',
   'decision.subtitle': 'Latest run · excess return · TopK candidates',
   'leaders.title': 'Hot Leader Trend Board',
@@ -286,12 +289,13 @@ export type Language = 'en' | 'zh-CN';
 
 export const zhCN: Record<TranslationKey, string> = {
   // Navigation
-  'nav.desk': '决策台',
-  'nav.lab': '实验室',
+  'nav.desk': '实战执行台',
+  'nav.radar': '选股雷达 & 自选',
+  'nav.lab': '量化实验室',
   'nav.decision': '研究决策',
   'nav.leaders': '龙头看板',
   'nav.focus': '特别关注',
-  'nav.workbench': '工作台',
+  'nav.workbench': '系统工作台',
   'nav.workflows': '工作流',
   'nav.experiments': '实验',
   'nav.backtestAnalyzer': '回测分析',
@@ -300,8 +304,10 @@ export const zhCN: Record<TranslationKey, string> = {
   'nav.models': '模型',
   'nav.systemSettings': '系统设置',
 
-  'desk.title': '今日决策台',
-  'desk.subtitle': '龙头 · 自选诊断 · Qlib 信号脉搏',
+  'desk.title': '实战组合执行台',
+  'desk.subtitle': '周频 TopkDropout · 市况动态仓位 · 14:45 涨跌停校验',
+  'radar.title': '选股雷达 & 我的自选',
+  'radar.subtitle': '全市场主板 Top30 截面排名 · 二级行业分散视图 · 自选股量化诊断',
   'decision.title': '多因子策略研究终端',
   'decision.subtitle': '最新一次运行 · 超额收益 · TopK 候选',
   'leaders.title': '热点龙头趋势看板',

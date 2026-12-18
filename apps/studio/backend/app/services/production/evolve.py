@@ -815,6 +815,19 @@ def run_evolve_daily(
         except Exception as e:
             steps["portfolio_error"] = str(e)
 
+    # Record daily account NAV snapshot for live vs shadow tracking
+    try:
+        from app.db.database import SessionLocal
+        from app.services.rebalance_service import record_daily_nav_snapshot
+
+        _db = SessionLocal()
+        try:
+            steps["account_nav_snapshot"] = record_daily_nav_snapshot(_db)
+        finally:
+            _db.close()
+    except Exception as e:
+        steps["account_nav_snapshot_error"] = str(e)
+
     if cfg.get("loop", {}).get("clear_board_cache", True):
         cache_clear()
         steps["board_cache"] = "cleared"

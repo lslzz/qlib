@@ -668,3 +668,249 @@ export interface ProductionStatus {
   capabilities?: ProductionCapabilities;
   config_path?: string;
 }
+
+// Live/Shadow Quant Portfolio & Weekly TopkDropout Rebalance Types
+
+export interface PortfolioConfig {
+  account_key: string;
+  preset: string;
+  topk: number;
+  n_drop: number;
+  max_per_l2: number;
+  total_capital: number;
+  cash_balance: number;
+  use_market_regime: boolean;
+  use_inverse_vol: boolean;
+  rebalance_weekday: number;
+  updated_at?: string | null;
+}
+
+export interface StrategyPresetRef {
+  ann: number;
+  mdd: number;
+  calmar: number;
+  sharpe: number;
+}
+
+export interface StrategyPreset {
+  id: string;
+  label: string;
+  tagline: string;
+  topk: number;
+  n_drop: number;
+  max_per_l2: number;
+  rebalance_weekday: number;
+  backtest_ref: {
+    regime_on: StrategyPresetRef;
+    full_invest: StrategyPresetRef;
+  };
+}
+
+export interface PortfolioRegime {
+  regime: string;
+  regime_label: string;
+  target_exposure: number;
+  hs300_close: number | null;
+  hs300_ma20: number | null;
+  hs300_ma60: number | null;
+  breadth_above_ma20: number | null;
+  reason: string;
+}
+
+export interface RebalanceSellOrder {
+  action: "EXIT" | "TRIM";
+  instrument: string;
+  name: string;
+  l1: string;
+  l2: string;
+  current_shares: number;
+  order_shares: number;
+  target_shares: number;
+  price: number;
+  change: number | null;
+  est_amount: number;
+  avg_cost: number;
+  pnl_pct: number | null;
+  held_days: number;
+  rank: number | null;
+  percentile: number | null;
+  limit_status: string;
+  reason: string;
+}
+
+export interface FundamentalRiskInfo {
+  level: "GREEN" | "YELLOW" | "RED" | "UNKNOWN";
+  label: string;
+  report_name: string;
+  notice_date: string;
+  roe: number | null;
+  net_profit_yi: number | null;
+  profit_yoy: number | null;
+  deduct_yoy: number | null;
+  debt_ratio: number | null;
+  pledge_ratio: number | null;
+  flags: string[];
+  summary: string;
+}
+
+export interface RebalanceBuyOrder {
+  action: "ENTER" | "ADD";
+  instrument: string;
+  name: string;
+  l1: string;
+  l2: string;
+  l2_slot: string;
+  current_shares: number;
+  order_shares: number;
+  target_shares: number;
+  price: number;
+  change: number | null;
+  target_weight: number;
+  est_amount: number;
+  rank: number | null;
+  percentile: number | null;
+  vol_20d: number | null;
+  limit_status: string;
+  risk_note: string;
+  reason: string;
+  fundamental?: FundamentalRiskInfo;
+}
+
+export interface RebalanceHoldItem {
+  instrument: string;
+  name: string;
+  l1: string;
+  l2: string;
+  shares: number;
+  avg_cost: number;
+  price: number;
+  change: number | null;
+  market_value: number;
+  pnl_amount: number;
+  pnl_pct: number | null;
+  entry_date: string;
+  held_days: number;
+  rank: number | null;
+  percentile: number | null;
+  current_weight: number;
+  target_weight: number;
+  limit_status: string;
+  note: string;
+  fundamental?: FundamentalRiskInfo;
+}
+
+export interface SkippedCandidate {
+  instrument: string;
+  name: string;
+  rank: number;
+  l2: string;
+  reason: string;
+  tag: string;
+}
+
+export interface IndustryBreakdownItem {
+  l1: string;
+  l2: string;
+  count: number;
+  max_allowed: number;
+  weight: number;
+  stocks: string[];
+}
+
+export interface PortfolioTradeRecord {
+  id: number;
+  trade_date: string;
+  instrument: string;
+  name: string;
+  side: "BUY" | "SELL";
+  shares: number;
+  price: number;
+  amount: number;
+  commission: number;
+  reason: string;
+  signal_asof: string;
+}
+
+export interface AccountNavPoint {
+  date: string;
+  total_equity: number;
+  nav: number;
+  position_count: number;
+}
+
+export interface ShadowCurvePoint {
+  date: string;
+  strategy_nav: number;
+  benchmark_nav: number;
+  excess_nav: number;
+}
+
+export interface PortfolioDashboardResponse {
+  config: PortfolioConfig;
+  presets: StrategyPreset[];
+  industry_meta: { source?: string; updated_at?: string | null; count?: number };
+  regime: PortfolioRegime;
+  plan: {
+    signal_asof: string | null;
+    live_checked: boolean;
+    checked_at: string;
+    schedule: {
+      today: string;
+      today_weekday: string;
+      rebalance_weekday: number;
+      rebalance_weekday_label: string;
+      is_rebalance_day: boolean;
+      days_until_rebalance: number;
+      window_hint: string;
+    };
+    summary: {
+      total_equity: number;
+      cash_balance: number;
+      market_value: number;
+      current_exposure: number;
+      target_exposure: number;
+      invest_budget: number;
+      est_sell_proceeds: number;
+      est_buy_cost: number;
+      est_fees: number;
+      post_cash_balance: number;
+      position_count: number;
+      target_count: number;
+    };
+    sells: RebalanceSellOrder[];
+    buys: RebalanceBuyOrder[];
+    holds: RebalanceHoldItem[];
+    skipped_candidates: SkippedCandidate[];
+    industry_breakdown: IndustryBreakdownItem[];
+  };
+  trades: PortfolioTradeRecord[];
+  account_nav: AccountNavPoint[];
+  shadow: {
+    available: boolean;
+    curves: ShadowCurvePoint[];
+    summary: Record<string, unknown>;
+  };
+}
+
+export interface UniverseRankingItem {
+  rank: number;
+  instrument: string;
+  name: string;
+  board: string;
+  l1: string;
+  l2: string;
+  score: number;
+  percentile: number;
+  price: number | null;
+  change: number | null;
+  vol_20d: number | null;
+  is_held: boolean;
+  is_st: boolean;
+}
+
+export interface UniverseRankingsResponse {
+  asof: string | null;
+  total_universe: number;
+  industry_meta: { source?: string; updated_at?: string | null; count?: number };
+  items: UniverseRankingItem[];
+}

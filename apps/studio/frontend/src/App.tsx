@@ -15,6 +15,7 @@ import Warnings from "./components/Warnings";
 import { useTranslation } from "./i18n";
 
 const DecisionDesk = lazy(() => import("./components/DecisionDesk"));
+const RadarBoard = lazy(() => import("./components/RadarBoard"));
 const LeaderBoard = lazy(() => import("./components/LeaderBoard"));
 const WatchFocus = lazy(() => import("./components/WatchFocus"));
 const DecisionTerminal = lazy(() => import("./components/DecisionTerminal"));
@@ -67,51 +68,54 @@ export default function App() {
   const pageTitle =
     currentPage === "desk"
       ? t("desk.title")
-      : currentPage === "leaders"
-        ? t("leaders.title")
-        : currentPage === "focus"
-          ? t("focus.title")
-          : currentPage === "decision"
-            ? t("decision.title")
-            : currentPage === "dashboard"
-              ? t("dashboard.title")
-              : currentPage === "workflows"
-                ? t("workflow.title")
-                : currentPage === "experiments"
-                  ? t("experiment.title")
-                  : currentPage === "backtest"
-                    ? t("backtest.title")
-                    : t("rdagent.title");
+      : currentPage === "radar"
+        ? t("radar.title")
+        : currentPage === "leaders"
+          ? t("leaders.title")
+          : currentPage === "focus"
+            ? t("focus.title")
+            : currentPage === "decision"
+              ? t("decision.title")
+              : currentPage === "dashboard"
+                ? t("dashboard.title")
+                : currentPage === "workflows"
+                  ? t("workflow.title")
+                  : currentPage === "experiments"
+                    ? t("experiment.title")
+                    : currentPage === "backtest"
+                      ? t("backtest.title")
+                      : t("rdagent.title");
 
   const pageSubtitle =
     currentPage === "desk"
       ? t("desk.subtitle")
-      : currentPage === "leaders"
-        ? t("leaders.subtitle")
-        : currentPage === "focus"
-          ? t("focus.subtitle")
-          : currentPage === "decision"
-            ? t("decision.subtitle")
-            : currentPage === "dashboard"
-              ? t("dashboard.subtitle")
-              : currentPage === "workflows"
-                ? t("workflow.subtitle")
-                : currentPage === "experiments"
-                  ? t("experiment.subtitle")
-                  : currentPage === "backtest"
-                    ? t("backtest.subtitle")
-                    : t("rdagent.subtitle");
+      : currentPage === "radar"
+        ? t("radar.subtitle")
+        : currentPage === "leaders"
+          ? t("leaders.subtitle")
+          : currentPage === "focus"
+            ? t("focus.subtitle")
+            : currentPage === "decision"
+              ? t("decision.subtitle")
+              : currentPage === "dashboard"
+                ? t("dashboard.subtitle")
+                : currentPage === "workflows"
+                  ? t("workflow.subtitle")
+                  : currentPage === "experiments"
+                    ? t("experiment.subtitle")
+                    : currentPage === "backtest"
+                      ? t("backtest.subtitle")
+                      : t("rdagent.subtitle");
 
   const mobilePages: { id: string; label: string }[] = [
     { id: "desk", label: t("nav.desk") },
-    { id: "leaders", label: t("nav.leaders") },
-    { id: "focus", label: t("nav.focus") },
+    { id: "radar", label: t("nav.radar") },
     { id: "decision", label: t("nav.decision") },
-    { id: "dashboard", label: t("nav.workbench") },
-    { id: "workflows", label: t("nav.workflows") },
-    { id: "experiments", label: t("nav.experiments") },
     { id: "backtest", label: t("nav.backtestAnalyzer") },
+    { id: "experiments", label: t("nav.experiments") },
+    { id: "workflows", label: t("nav.workflows") },
     { id: "rdagent", label: t("nav.rdAgentCenter") },
+    { id: "dashboard", label: t("nav.workbench") },
   ];
 
   const hideChromeHeader = currentPage === "desk";
@@ -226,6 +230,8 @@ export default function App() {
             >
               {currentPage === "desk" ? (
                 <DecisionDesk />
+              ) : currentPage === "radar" ? (
+                <RadarBoard />
               ) : currentPage === "leaders" ? (
                 <LeaderBoard />
               ) : currentPage === "focus" ? (
