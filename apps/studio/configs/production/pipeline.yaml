@@ -236,8 +236,9 @@ online:
   mode: auto
   retrain_weekday: 6
   max_signal_age_days: 2
-  # Capability #1 preference: rolling OnlineManager when enabled
-  prefer_rolling_online: true
+  # Dream-5 champion beats single-LGB rolling_online; update champion directly on daily runs
+  # (~2m vs ~15m). Weekly capabilities/CLI `rolling-online` remains available.
+  prefer_rolling_online: false
 
 # Champion/challenger evolution (inspired by Online Serving + gated promote)
 evolution:
@@ -250,7 +251,7 @@ evolution:
   promote_long_icir_lift: 0.02
   promote_long_max_ic_drop: 0.003
   force_challenger_on_ic_drop: 0.008
-  auto_factor_promote: false  # temp: prevent re-adding parked factors mid-challenger
+  auto_factor_promote: true
   auto_factor_promote_max: 8
   adapt_ensemble_weights: true
   adapt_temperature: 0.03

@@ -210,6 +210,22 @@ def _monitor_job(job_id: int, process: subprocess.Popen, log_file):
         db.close()
 
 
+def _resolve_rdagent_bin() -> str:
+    """Resolve rdagent executable: honor explicit PATH first, else fall back to Studio venv."""
+    import shutil
+
+    from_path = shutil.which("rdagent")
+    if from_path:
+        return from_path
+    # Do not resolve() sys.executable: uv venv python may point at a shared CPython
+    # directory that does not contain console scripts like `rdagent`.
+    candidates = [
+        Path(sys.prefix) / "bin" / "rdagent",
+        Path(sys.executable).parent / "rdagent",
+    ]
+    return next((str(p) for p in candidates if p.is_file()), "rdagent")
+
+
 def start_rdagent_job(
     db: Session,
     scenario: str,
@@ -238,14 +254,7 @@ def start_rdagent_job(
             safe_args.extend(["--step-n", "1"])
     safe_env = _validate_env_vars(env_vars or {})
 
-    # Prefer the Studio venv entrypoint so jobs work even when PATH is thin.
-    # Do not resolve() sys.executable: uv venv python may point at a shared CPython
-    # directory that does not contain console scripts like `rdagent`.
-    candidates = [
-        Path(sys.prefix) / "bin" / "rdagent",
-        Path(sys.executable).parent / "rdagent",
-    ]
-    rdagent_bin = next((str(p) for p in candidates if p.is_file()), "rdagent")
+    rdagent_bin = _resolve_rdagent_bin()
     cmd: list[str] = [rdagent_bin, scenario]
     cmd.extend(safe_args)
 

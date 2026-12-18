@@ -140,6 +140,11 @@ def promote_accepted_factors(
         return {"ok": False, "error": "pass names=[...] or all_accepted=True"}
 
     existing = load_promoted(cfg)
+    parked = {
+        str(x).strip()
+        for x in (existing.get("parked") or [])
+        if isinstance(x, str) and str(x).strip()
+    }
     by_expr = {
         str(f.get("expression")): f
         for f in existing.get("factors") or []
@@ -150,6 +155,9 @@ def promote_accepted_factors(
     for row in selected:
         name = str(row.get("name") or "").strip()
         expr = str(row.get("expression") or "").strip()
+        if name in parked:
+            skipped.append({"name": name, "reason": "parked"})
+            continue
         bad = _reject_lookahead(expr)
         if bad:
             skipped.append({"name": name, "reason": bad})

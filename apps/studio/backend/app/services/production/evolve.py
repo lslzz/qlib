@@ -788,8 +788,14 @@ def run_evolve_daily(
         steps["backfill"] = backfill_prediction_outcomes()
         steps["learning"] = learning_stats()
     try:
+        from app.services.production.evaluate import run_accuracy_report
+
         steps["eval"] = evaluate_production_signal(cfg)
         append_ic_history(cfg, steps["eval"])
+        try:
+            steps["accuracy_report"] = run_accuracy_report(cfg)
+        except Exception as e:
+            steps["accuracy_report_error"] = str(e)
         try:
             steps["recent_eval"] = evaluate_recent_window(cfg)
         except Exception as e:

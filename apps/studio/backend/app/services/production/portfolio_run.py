@@ -476,16 +476,49 @@ def run_portfolio(cfg: dict[str, Any] | None = None, *, mode: str = "all") -> di
 def refresh_portfolio_if_stale(cfg: dict[str, Any] | None = None, *, max_age_days: int = 2) -> dict[str, Any]:
     cfg = cfg or load_pipeline_config()
     path = state_path(cfg, "last_portfolio.json")
+    signal_asof = None
+    try:
+        import json
+        from app.services.production.config import signal_meta_path
+
+        mp = signal_meta_path(cfg)
+        if mp.exists():
+            signal_asof = (json.loads(mp.read_text(encoding="utf-8")) or {}).get("asof")
+    except Exception:
+        signal_asof = None
+
     if path.exists():
         try:
             import json
 
             last = json.loads(path.read_text(encoding="utf-8"))
             finished = str(last.get("finished_at") or "")[:10]
+            last_topk = last.get("topk_dropout") or {}
+            last_end = str(last_topk.get("end") or "")[:10]
             if finished:
                 age = (pd.Timestamp(datetime.now().date()) - pd.Timestamp(finished)).days
                 if age <= max_age_days:
-                    return {"ok": True, "skipped": True, "reason": f"fresh:{age}<={max_age_days}", "finished_at": last.get("finished_at")}
+                    # If live champion signal advanced past last TopkDropout end date,
+                    # do a fast TopkDropout-only refresh (~8s) to keep holdings & curves current.
+                    if signal_asof and (not last_end or str(signal_asof) > last_end):
+                        topk_res = run_topk_dropout(cfg)
+                        last["topk_dropout"] = topk_res
+                        last["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        dump_json(path, last)
+                        return {
+                            "ok": True,
+                            "mode": "topk_dropout_incremental",
+                            "prev_end": last_end or None,
+                            "end": topk_res.get("end"),
+                            "finished_at": last["finished_at"],
+                        }
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": f"fresh:{age}<={max_age_days}",
+                        "end": last_end or None,
+                        "finished_at": last.get("finished_at"),
+                    }
         except Exception:
             pass
     return run_portfolio(cfg, mode="all")

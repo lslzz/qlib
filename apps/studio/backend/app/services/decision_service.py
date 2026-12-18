@@ -253,60 +253,175 @@ def load_latest_day_scores(tracking_uri: str) -> dict[str, Any]:
     return _scores_from_pred(pred, run_id, warnings)
 
 
+def _load_production_portfolio_fallback() -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+    """Load summary + NAV curves from production TopkDropout report if available."""
+    import json
+    from pathlib import Path
+
+    from app.services.production.config import load_pipeline_config
+
+    cfg = load_pipeline_config()
+    rdir = Path(cfg["paths"]["report_dir"]) / "portfolio_topk_dropout"
+    summary: dict[str, Any] = {}
+    curves: list[dict[str, Any]] = []
+    sources: list[str] = []
+
+    sp = rdir / "summary.json"
+    if sp.exists():
+        try:
+            raw = json.loads(sp.read_text(encoding="utf-8")) or {}
+            an = raw.get("analysis") or {}
+            wo = (an.get("excess_return_without_cost") or {}).get("risk") or {}
+            wi = (an.get("excess_return_with_cost") or {}).get("risk") or {}
+            summary = {
+                "annualized_return": wi.get("annualized_return") or wo.get("annualized_return"),
+                "information_ratio": wi.get("information_ratio") or wo.get("information_ratio"),
+                "max_drawdown": wi.get("max_drawdown") or wo.get("max_drawdown"),
+                "excess_return_without_cost_annualized_return": wo.get("annualized_return"),
+                "excess_return_without_cost_information_ratio": wo.get("information_ratio"),
+                "excess_return_without_cost_max_drawdown": wo.get("max_drawdown"),
+                "excess_return_with_cost_annualized_return": wi.get("annualized_return"),
+                "excess_return_with_cost_information_ratio": wi.get("information_ratio"),
+                "excess_return_with_cost_max_drawdown": wi.get("max_drawdown"),
+            }
+            sources.append("production:portfolio_topk_dropout/summary.json")
+        except Exception:
+            pass
+
+    rp = rdir / "report_normal.pkl"
+    if rp.exists():
+        try:
+            df = pd.read_pickle(rp)
+            if isinstance(df, pd.DataFrame) and not df.empty and "return" in df.columns:
+                df = df.sort_index()
+                ret = pd.to_numeric(df["return"], errors="coerce").fillna(0.0)
+                cost = pd.to_numeric(df["cost"], errors="coerce").fillna(0.0) if "cost" in df.columns else 0.0
+                bench = pd.to_numeric(df["bench"], errors="coerce").fillna(0.0) if "bench" in df.columns else 0.0
+                net = ret - cost
+                strat_nav = (1.0 + net).cumprod()
+                bench_nav = (1.0 + bench).cumprod()
+                excess_nav = (1.0 + (net - bench)).cumprod()
+                dd = strat_nav / strat_nav.cummax() - 1.0
+                for i, dt in enumerate(df.index):
+                    dt_str = str(dt.date()) if hasattr(dt, "date") else str(dt)[:10]
+                    curves.append(
+                        {
+                            "date": dt_str,
+                            "strategy_nav": round(float(strat_nav.iloc[i]), 6),
+                            "benchmark_nav": round(float(bench_nav.iloc[i]), 6),
+                            "excess_nav": round(float(excess_nav.iloc[i]), 6),
+                            "drawdown": round(float(dd.iloc[i]), 6),
+                            "daily_return": round(float(net.iloc[i]), 6),
+                            "benchmark_return": round(float(bench.iloc[i]), 6),
+                            "cost": round(float(cost.iloc[i]) if hasattr(cost, "iloc") else float(cost), 6),
+                        }
+                    )
+                sources.append("production:portfolio_topk_dropout/report_normal.pkl")
+        except Exception:
+            pass
+
+    return summary, curves, sources
+
+
 def get_decision_overview(tracking_uri: str, topk: int = 20) -> dict[str, Any]:
     warnings: list[str] = []
     sources: list[str] = []
 
-    latest = _latest_finished_run(tracking_uri)
-    if not latest or not latest.get("run_id"):
-        return {
-            "run_id": None,
-            "summary": {},
-            "curves": [],
-            "topk": [],
-            "warnings": ["No MLflow runs found. Run a workflow first."],
-            "sources": [],
-        }
+    latest = _latest_finished_run(tracking_uri) or {}
+    run_id = latest.get("run_id")
 
-    run_id = latest["run_id"]
-    summary_resp = get_backtest_summary(run_id, tracking_uri)
-    curve_resp = get_return_curves(run_id, tracking_uri)
-    warnings.extend(summary_resp.get("warnings") or [])
-    warnings.extend(curve_resp.get("warnings") or [])
-    sources.extend(summary_resp.get("sources") or [])
-
+    summary: dict[str, Any] = {}
+    curves: list[dict[str, Any]] = []
     topk_items: list[dict[str, Any]] = []
     topk_asof = None
-    art = find_artifact(run_id, _PRED_CANDIDATES, "pred.pkl", tracking_uri)
-    resolved_path = art.get("resolved_as")
-    if not resolved_path and art.get("path"):
-        # Exact candidate hit — pick the candidate that exists on disk.
-        for cand in _PRED_CANDIDATES:
-            loaded_try = load_pickle_artifact(run_id, cand, tracking_uri)
-            if loaded_try.get("data") is not None:
-                resolved_path = cand
-                topk_items, topk_asof, pred_warnings = _extract_topk(loaded_try["data"], topk=topk)
-                warnings.extend(pred_warnings)
-                warnings.extend(loaded_try.get("warnings") or [])
-                sources.append(cand)
-                break
-    elif resolved_path:
-        loaded = load_pickle_artifact(run_id, resolved_path, tracking_uri)
-        if loaded.get("data") is not None:
-            topk_items, topk_asof, pred_warnings = _extract_topk(loaded["data"], topk=topk)
-            warnings.extend(pred_warnings)
-            warnings.extend(loaded.get("warnings") or [])
-            sources.append(resolved_path)
-        else:
-            warnings.extend(loaded.get("warnings") or ["Failed to load pred.pkl"])
-    else:
-        warnings.append("pred.pkl not found for latest run")
-        warnings.extend(art.get("warnings") or [])
 
+    # 1) Prefer live production champion signal for TopK (tradeable main-board first,
+    #    matching account permissions across leaders/focus; fallback to pred_latest.pkl)
+    try:
+        import json
+        import pickle
+        from app.services.production.config import signal_meta_path, signal_pred_path
+
+        sp_latest = signal_pred_path()
+        sp_trade = sp_latest.parent / "pred_tradeable.pkl"
+        sp = sp_trade if sp_trade.exists() else sp_latest
+        if sp.exists():
+            with sp.open("rb") as f:
+                prod_pred = pickle.load(f)
+            topk_items, topk_asof, pred_warnings = _extract_topk(prod_pred, topk=topk)
+            warnings.extend(pred_warnings)
+            if topk_items:
+                sources.append(f"production:{sp.name}")
+                mp = signal_meta_path()
+                if mp.exists():
+                    meta = json.loads(mp.read_text(encoding="utf-8")) or {}
+                    if meta.get("asof") and not topk_asof:
+                        topk_asof = meta["asof"]
+                    if not run_id and meta.get("run_id"):
+                        run_id = meta["run_id"]
+    except Exception as e:
+        warnings.append(f"production signal fallback failed: {e}")
+
+    # 2) Try MLflow latest run summary/curves (and TopK if production signal missing)
+    mlflow_warnings: list[str] = []
+    if run_id:
+        summary_resp = get_backtest_summary(run_id, tracking_uri)
+        curve_resp = get_return_curves(run_id, tracking_uri)
+        summary = summary_resp.get("summary") or {}
+        curves = curve_resp.get("curves") or []
+        mlflow_warnings.extend(summary_resp.get("warnings") or [])
+        mlflow_warnings.extend(curve_resp.get("warnings") or [])
+        sources.extend(summary_resp.get("sources") or [])
+
+        if not topk_items:
+            art = find_artifact(run_id, _PRED_CANDIDATES, "pred.pkl", tracking_uri)
+            resolved_path = art.get("resolved_as")
+            if not resolved_path and art.get("path"):
+                for cand in _PRED_CANDIDATES:
+                    loaded_try = load_pickle_artifact(run_id, cand, tracking_uri)
+                    if loaded_try.get("data") is not None:
+                        resolved_path = cand
+                        topk_items, topk_asof, pred_warnings = _extract_topk(loaded_try["data"], topk=topk)
+                        warnings.extend(pred_warnings)
+                        warnings.extend(loaded_try.get("warnings") or [])
+                        sources.append(cand)
+                        break
+            elif resolved_path:
+                loaded = load_pickle_artifact(run_id, resolved_path, tracking_uri)
+                if loaded.get("data") is not None:
+                    topk_items, topk_asof, pred_warnings = _extract_topk(loaded["data"], topk=topk)
+                    warnings.extend(pred_warnings)
+                    warnings.extend(loaded.get("warnings") or [])
+                    sources.append(resolved_path)
+                else:
+                    mlflow_warnings.extend(loaded.get("warnings") or ["Failed to load pred.pkl"])
+            else:
+                mlflow_warnings.append("pred.pkl not found for latest run")
+                mlflow_warnings.extend(art.get("warnings") or [])
+
+    # 3) Fallback to production TopkDropout backtest summary/curves when MLflow run lacks them
+    has_summary = isinstance(summary, dict) and any(v is not None for v in summary.values())
+    if not has_summary or not curves:
+        try:
+            p_summary, p_curves, p_sources = _load_production_portfolio_fallback()
+            if not has_summary and p_summary:
+                summary = p_summary
+                has_summary = True
+            if not curves and p_curves:
+                curves = p_curves
+            sources.extend(p_sources)
+        except Exception as e:
+            warnings.append(f"production portfolio fallback failed: {e}")
+
+    # Only surface noisy MLflow missing-artifact warnings if fallback also failed
+    if not topk_items or (not has_summary and not curves):
+        warnings.extend(mlflow_warnings)
+
+    base = dict(latest) if latest else {"run_id": run_id or "production", "status": "FINISHED"}
     return {
-        **latest,
-        "summary": summary_resp.get("summary") or {},
-        "curves": curve_resp.get("curves") or [],
+        **base,
+        "summary": summary,
+        "curves": curves,
         "topk": topk_items,
         "topk_asof": topk_asof,
         "sources": sources,
