@@ -261,11 +261,14 @@ evolution:
   weekly_rdagent_import: true
   daily_signal_challengers: true
   daily_portfolio_refresh: true
-  # Keep heavy research-only jobs out of weekly auto-cron (30GB RAM CPU host OOM guard);
-  # still runnable manually via `production_pipeline.py train-alpha360|dynamic-bench|label-ab`.
-  weekly_label_ab: false
-  weekly_alpha360_challenger: false
-  weekly_dynamic_bench: false
+  weekly_label_ab: true
+  weekly_alpha360_challenger: true
+  weekly_dynamic_bench: true
+  # Run heavy weekly stages sequentially in isolated child processes capped at 85% RAM
+  # so each stage returns 100% of its memory to the OS on exit and cannot freeze the host.
+  capabilities_subprocess_isolation: true
+  capabilities_memory_high_pct: 80
+  capabilities_memory_max_pct: 85
 
 loop:
   backfill_on_daily: true

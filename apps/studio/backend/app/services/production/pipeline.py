@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import gc
 import json
+import os
+import shutil
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -204,8 +208,114 @@ def run_weekly_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     return report
 
 
+def _build_isolated_stage_cmd(
+    cli_args: list[str],
+    *,
+    mem_high_pct: int = 80,
+    mem_max_pct: int = 85,
+    use_systemd_run: bool | None = None,
+) -> list[str]:
+    """Build a subprocess command for a heavy pipeline stage with optional cgroup RAM guard."""
+    script_path = Path(__file__).resolve().parents[4] / "scripts" / "production_pipeline.py"
+    base_cmd = [sys.executable, str(script_path), *cli_args]
+    if use_systemd_run is None:
+        use_systemd_run = shutil.which("systemd-run") is not None
+    if not use_systemd_run:
+        return base_cmd
+    hi = max(50, min(95, int(mem_high_pct)))
+    mx = max(hi, min(95, int(mem_max_pct)))
+    return [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        f"-p",
+        f"MemoryHigh={hi}%",
+        f"-p",
+        f"MemoryMax={mx}%",
+        "-p",
+        "MemorySwapMax=4G",
+        "--",
+        *base_cmd,
+    ]
+
+
+def _run_isolated_stage(
+    cli_args: list[str],
+    cfg: dict[str, Any],
+    *,
+    state_file: str | None = None,
+    timeout_sec: int = 7200,
+) -> dict[str, Any]:
+    """Run a heavy weekly stage in a dedicated child process so OS reclaims 100% RAM on exit."""
+    evo = cfg.get("evolution") or {}
+    mem_high = int(evo.get("capabilities_memory_high_pct", 80))
+    mem_max = int(evo.get("capabilities_memory_max_pct", 85))
+
+    studio_root = Path(__file__).resolve().parents[4]
+    env = dict(os.environ)
+    # Ensure systemd-run --user works inside headless cron where XDG_RUNTIME_DIR is unset
+    uid = os.getuid()
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    if Path(runtime_dir).exists():
+        env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
+        bus = Path(runtime_dir) / "bus"
+        if bus.exists():
+            env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus}")
+    backend_dir = str(studio_root / "backend")
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{backend_dir}:{prev_pp}" if prev_pp else backend_dir
+    if cfg.get("paths", {}).get("mlflow_uri"):
+        env.setdefault("MLFLOW_TRACKING_URI", str(cfg["paths"]["mlflow_uri"]))
+
+    cmd = _build_isolated_stage_cmd(
+        cli_args,
+        mem_high_pct=mem_high,
+        mem_max_pct=mem_max,
+    )
+    proc = subprocess.run(
+        cmd,
+        cwd=str(studio_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+    )
+    # Fallback without systemd-run if user dbus/systemd session isn't available (e.g., headless cron)
+    if proc.returncode != 0 and cmd[0] == "systemd-run" and (
+        "Failed to connect to bus" in (proc.stderr or "")
+        or "No medium found" in (proc.stderr or "")
+        or "systemd-run" in (proc.stderr or "")
+    ):
+        cmd_plain = _build_isolated_stage_cmd(cli_args, use_systemd_run=False)
+        proc = subprocess.run(
+            cmd_plain,
+            cwd=str(studio_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        if proc.returncode in (-9, 137):
+            raise RuntimeError(
+                f"stage {' '.join(cli_args)} hit {mem_max}% RAM cgroup guard (exit {proc.returncode}); host protected"
+            )
+        raise RuntimeError(f"stage {' '.join(cli_args)} failed (exit {proc.returncode}): {err_tail}")
+
+    if state_file:
+        loaded = _read_json(Path(cfg["paths"]["state_dir"]) / state_file)
+        if loaded is not None:
+            return loaded
+    return {"ok": True, "stage": cli_args, "isolated": True}
+
+
 def run_capabilities_bundle(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Run capabilities 3/5/7 (+ nested) that depend on an existing signal — weekly refresh."""
+    """Run capabilities 3/5/7 (+ nested) and isolated sequential heavy benchmarks — weekly refresh."""
     cfg = cfg or load_pipeline_config()
     out: dict[str, Any] = {"started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     from app.services.production.challengers import run_signal_challengers
@@ -219,6 +329,7 @@ def run_capabilities_bundle(cfg: dict[str, Any] | None = None) -> dict[str, Any]
     from app.services.production.train_ensemble import train_alpha360
 
     evo = cfg.get("evolution") or {}
+    isolate = bool(evo.get("capabilities_subprocess_isolation", True))
     last_hp = _read_json(Path(cfg["paths"]["state_dir"]) / "last_hyperparam.json") or {}
     stale_hp = True
     try:
@@ -258,24 +369,59 @@ def run_capabilities_bundle(cfg: dict[str, Any] | None = None) -> dict[str, Any]
     except Exception as e:
         out["nested_error"] = str(e)
     gc.collect()
-    if evo.get("weekly_alpha360_challenger", False):
+
+    # Heavy benchmarks run strictly sequentially in isolated child processes (85% RAM cgroup cap)
+    # so each process exits cleanly and returns 100% of its memory to the OS before the next starts.
+    if evo.get("weekly_alpha360_challenger", True):
         try:
-            out["alpha360"] = train_alpha360(cfg, publish=False)
+            out["alpha360"] = (
+                _run_isolated_stage(["train-alpha360", "--no-publish"], cfg, state_file="last_train_a360.json")
+                if isolate
+                else train_alpha360(cfg, publish=False)
+            )
         except Exception as e:
             out["alpha360_error"] = str(e)
         gc.collect()
-    if evo.get("weekly_dynamic_bench", False):
-        try:
-            out["dynamic_bench"] = run_dynamic_bench(cfg, mode="all")
-        except Exception as e:
-            out["dynamic_bench_error"] = str(e)
+
+    if evo.get("weekly_dynamic_bench", True):
+        if isolate:
+            db_out: dict[str, Any] = {"started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+            try:
+                db_out["rolling_baseline"] = _run_isolated_stage(
+                    ["dynamic-bench", "rolling"], cfg, state_file="last_rolling_baseline.json"
+                )
+            except Exception as e:
+                db_out["rolling_baseline_error"] = str(e)
+            try:
+                db_out["ddgda"] = _run_isolated_stage(
+                    ["dynamic-bench", "ddgda"], cfg, state_file="last_ddgda.json"
+                )
+            except Exception as e:
+                db_out["ddgda_error"] = str(e)
+            db_out["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            Path(cfg["paths"]["state_dir"]).joinpath("last_dynamic_bench.json").write_text(
+                json.dumps(db_out, ensure_ascii=False, indent=2, default=str),
+                encoding="utf-8",
+            )
+            out["dynamic_bench"] = db_out
+        else:
+            try:
+                out["dynamic_bench"] = run_dynamic_bench(cfg, mode="all")
+            except Exception as e:
+                out["dynamic_bench_error"] = str(e)
         gc.collect()
-    if evo.get("weekly_label_ab", False):
+
+    if evo.get("weekly_label_ab", True):
         try:
-            out["label_ab"] = run_label_ab(cfg)
+            out["label_ab"] = (
+                _run_isolated_stage(["label-ab"], cfg, state_file="last_label_ab.json")
+                if isolate
+                else run_label_ab(cfg)
+            )
         except Exception as e:
             out["label_ab_error"] = str(e)
         gc.collect()
+
     try:
         out["signal_challengers"] = run_signal_challengers(cfg)
     except Exception as e:

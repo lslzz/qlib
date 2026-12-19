@@ -4,6 +4,7 @@ with Alpha158 or Alpha360 handlers and AverageEnsemble publish.
 
 from __future__ import annotations
 
+import gc
 import importlib
 import json
 import pickle
@@ -355,6 +356,9 @@ def train_and_publish(
             with (model_dir / f"{spec['name']}.pkl").open("wb") as mf:
                 pickle.dump(model, mf)
             R.save_objects(**{f"pred_{spec['name']}.pkl": pred})
+            # Release fitted tree/model buffers before fitting the next model to cut peak RAM
+            del model
+            gc.collect()
 
         norm, ema_span, weight_mode, w_temp, min_w, max_w = _ensemble_blend_params(cfg)
         ens_weights: dict[str, float] | None = None

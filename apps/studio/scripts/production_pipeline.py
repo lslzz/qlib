@@ -98,7 +98,8 @@ def main(argv: list[str] | None = None) -> int:
             dataset = argv[1]
         _print(train_and_publish(cfg, dataset_kind=dataset))
     elif cmd in {"train-alpha360", "alpha360"}:
-        _print(train_alpha360(cfg))
+        publish = not any(a in {"--no-publish", "--no_publish"} for a in argv[1:])
+        _print(train_alpha360(cfg, publish=publish))
     elif cmd == "online":
         _print(run_online_step(cfg))
     elif cmd in {"rolling-online", "rolling"}:
