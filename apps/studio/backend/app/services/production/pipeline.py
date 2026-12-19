@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 from datetime import datetime
 from pathlib import Path
@@ -241,37 +242,45 @@ def run_capabilities_bundle(cfg: dict[str, Any] | None = None) -> dict[str, Any]
         out["portfolio"] = run_portfolio(cfg, mode="all")
     except Exception as e:
         out["portfolio_error"] = str(e)
+    gc.collect()
     try:
         out["interpret"] = run_interpret(cfg)
     except Exception as e:
         out["interpret_error"] = str(e)
+    gc.collect()
     try:
         out["official_report"] = run_official_report(cfg)
     except Exception as e:
         out["official_report_error"] = str(e)
+    gc.collect()
     try:
         out["nested"] = run_nested(cfg, mode="day")
     except Exception as e:
         out["nested_error"] = str(e)
-    if evo.get("weekly_alpha360_challenger", True):
+    gc.collect()
+    if evo.get("weekly_alpha360_challenger", False):
         try:
             out["alpha360"] = train_alpha360(cfg, publish=False)
         except Exception as e:
             out["alpha360_error"] = str(e)
-    if evo.get("weekly_dynamic_bench", True):
+        gc.collect()
+    if evo.get("weekly_dynamic_bench", False):
         try:
             out["dynamic_bench"] = run_dynamic_bench(cfg, mode="all")
         except Exception as e:
             out["dynamic_bench_error"] = str(e)
-    if evo.get("weekly_label_ab", True):
+        gc.collect()
+    if evo.get("weekly_label_ab", False):
         try:
             out["label_ab"] = run_label_ab(cfg)
         except Exception as e:
             out["label_ab_error"] = str(e)
+        gc.collect()
     try:
         out["signal_challengers"] = run_signal_challengers(cfg)
     except Exception as e:
         out["signal_challengers_error"] = str(e)
+    gc.collect()
     out["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     Path(cfg["paths"]["state_dir"]).joinpath("last_capabilities_bundle.json").write_text(
         json.dumps(out, ensure_ascii=False, indent=2, default=str),
