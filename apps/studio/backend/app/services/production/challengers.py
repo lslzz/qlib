@@ -32,7 +32,6 @@ def _candidate_paths(cfg: dict[str, Any]) -> dict[str, Path]:
         "alpha360": signal_dir / "pred_a360.pkl",
         "rolling_lgb": signal_dir / "pred_rolling_lgb.pkl",
         "ddgda": signal_dir / "pred_ddgda.pkl",
-        "lgb_applied": signal_dir / "pred_lgb_applied.pkl",
     }
 
 
