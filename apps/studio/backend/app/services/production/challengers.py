@@ -49,6 +49,12 @@ def _load_pred(path: Path) -> pd.DataFrame:
     raise TypeError(type(pred))
 
 
+def _pred_asof(pred: pd.DataFrame) -> str | None:
+    if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
+        return str(pd.Timestamp(pred.index.get_level_values("datetime").max()).date())
+    return None
+
+
 def _publish_pred(cfg: dict[str, Any], pred: pd.DataFrame, *, source: str) -> dict[str, Any]:
     tradeable = filter_pred_tradeable(pred, cfg)
     out = signal_pred_path(cfg)
@@ -56,9 +62,7 @@ def _publish_pred(cfg: dict[str, Any], pred: pd.DataFrame, *, source: str) -> di
         pickle.dump(pred, f)
     with (out.parent / "pred_tradeable.pkl").open("wb") as f:
         pickle.dump(tradeable, f)
-    asof = None
-    if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
-        asof = str(pd.Timestamp(pred.index.get_level_values("datetime").max()).date())
+    asof = _pred_asof(pred)
     meta = {
         "published_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "asof": asof,
@@ -107,6 +111,8 @@ def run_signal_challengers(
     try:
         champ = _load_pred(signal_pred_path(cfg))
         champ_ev = evaluate_recent_window(cfg, champ)
+        champ_asof = _pred_asof(champ)
+        out["champion_asof"] = champ_asof
     except Exception as e:
         out.update({"ok": False, "error": f"champion_eval_failed:{e}"})
         dump_json(state_path(cfg, "last_signal_challengers.json"), out)
@@ -124,6 +130,15 @@ def run_signal_challengers(
             continue
         try:
             pred = _load_pred(path)
+            asof = _pred_asof(pred)
+            row["asof"] = asof
+            # Recent-window eval anchors on each pred's own last date; a lagging pred
+            # would be scored on a different window than the champion.
+            if champ_asof and (not asof or asof < champ_asof):
+                row.update({"skipped": True, "stale": True, "promote": False,
+                            "gate_reason": f"stale:{asof}<{champ_asof}"})
+                out["candidates"][name] = row
+                continue
             ev = evaluate_recent_window(cfg, pred)
             promote_ok, reason = gate_promote(champ_ev, ev, evo)
             ic = _ic_mean(ev)

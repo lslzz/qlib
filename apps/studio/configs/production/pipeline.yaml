@@ -92,7 +92,7 @@ capabilities:
     ddgda_segments:
       train: ["2008-01-01", "2016-12-31"]
       valid: ["2017-01-01", "2018-12-31"]
-      test: ["2019-01-01", "2024-12-31"]
+      test: ["2019-01-01"]   # end auto-fills to calendar end so DDG-DA is comparable with the champion
   nested:           # #9
     enabled: true
     # Prefer recent CSI300 1min pack (Yahoo dump); keep 2021 full pack as fallback via nested_day.py candidates.
