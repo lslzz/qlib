@@ -188,6 +188,8 @@ def routine(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             except Exception as e2:
                 prepare_error = f"{prepare_error}; {e2}"
                 signals = None
+    manager.signals = _dedupe_signals(manager.signals)
+    signals = _dedupe_signals(signals)
     manager.to_pickle(str(path))
     published = _publish_signals(cfg, signals, source="rolling_online.routine")
     out = {
@@ -200,6 +202,14 @@ def routine(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     }
     dump_json(state_path(cfg, "last_rolling_online.json"), out)
     return out
+
+
+def _dedupe_signals(signals: Any) -> Any:
+    """qlib OnlineManager.prepare_signals appends `signals.loc[old_max:]`, re-adding the
+    previous last day on every routine; keep the newer copy."""
+    if isinstance(signals, (pd.Series, pd.DataFrame)) and signals.index.has_duplicates:
+        return signals[~signals.index.duplicated(keep="last")]
+    return signals
 
 
 def _publish_signals(cfg: dict[str, Any], signals: Any, *, source: str) -> dict[str, Any]:
@@ -239,7 +249,7 @@ def _publish_signals(cfg: dict[str, Any], signals: Any, *, source: str) -> dict[
     else:
         return {"ok": False, "reason": f"unsupported_type:{type(signals)}"}
 
-    pred = pred.sort_index()
+    pred = _dedupe_signals(pred).sort_index()
     out = signal_pred_path(cfg)
     out.parent.mkdir(parents=True, exist_ok=True)
     rolling_path = out.parent / "pred_rolling.pkl"

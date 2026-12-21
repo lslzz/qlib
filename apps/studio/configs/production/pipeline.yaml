@@ -77,7 +77,6 @@ capabilities:
     enabled: true
     instruments: csi300   # official DDG-DA universe; CSI800 peaks ~21GB and trips systemd-oomd
     rolling_step: 40
-    horizon: 5
     rolling_model: lgb
     ddgda_model: lgb
     ddgda_step: 40

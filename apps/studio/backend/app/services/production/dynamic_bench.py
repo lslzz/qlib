@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,19 @@ def harvest_rolling_pred(cfg: dict[str, Any], exp_name: str, *, dest_name: str) 
     with dest.open("wb") as f:
         pickle.dump(pred, f)
     return {"ok": True, "exp_name": exp_name, "path": str(dest), "n_rows": int(len(pred))}
+
+
+_ROLLING_LABEL_RE = re.compile(r"Ref\(\$close,\s*-(\d+)\)\s*/\s*Ref\(\$close,\s*-1\)\s*-\s*1")
+
+
+def rolling_horizon(cfg: dict[str, Any]) -> int:
+    """qlib Rolling rewrites the handler label to Ref($close, -(h+1)) / Ref($close, -1) - 1,
+    so h must be derived from the production label or Rolling trains on a different target."""
+    expr = str(cfg["label"]["expression"]).strip()
+    m = _ROLLING_LABEL_RE.fullmatch(expr)
+    if not m:
+        raise ValueError(f"label not expressible via qlib Rolling horizon override: {expr}")
+    return int(m.group(1)) - 1
 
 
 def bench_market(cfg: dict[str, Any]) -> str:
@@ -178,7 +192,7 @@ def run_rolling_baseline(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     model = (caps.get("rolling_model") or "linear").lower()
     conf_path = _write_rolling_conf(cfg, end, model=model)
     step = int(caps.get("rolling_step") or 40)
-    horizon = int(caps.get("horizon") or cfg["label"].get("horizon_days") or 5)
+    horizon = rolling_horizon(cfg)
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
     exp_name = caps.get("rolling_exp_name") or f"studio_rolling_baseline_{stamp}"
     # unique task-exp name avoids ExpAlreadyExistError from mlflow .trash
@@ -221,7 +235,7 @@ def ddgda_working_dir(cfg: dict[str, Any], step: int) -> Path:
     """
     caps = cfg.get("capabilities", {}).get("dynamic_bench") or {}
     state_root = Path(cfg["paths"]["state_dir"])
-    prefix = f"ddgda_{bench_market(cfg)}_s{step}_"
+    prefix = f"ddgda_{bench_market(cfg)}_h{rolling_horizon(cfg)}_s{step}_"
     fresh = state_root / f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S')}"
     if caps.get("ddgda_working_dir"):
         working_dir = Path(caps["ddgda_working_dir"])
@@ -283,7 +297,7 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     conf_path = ddgda_conf
 
     step = int(caps.get("ddgda_step") or caps.get("rolling_step") or 40)
-    horizon = int(caps.get("horizon") or cfg["label"].get("horizon_days") or 5)
+    horizon = rolling_horizon(cfg)
     working_dir = ddgda_working_dir(cfg, step)
 
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
