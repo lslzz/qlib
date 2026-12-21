@@ -82,17 +82,19 @@ capabilities:
     ddgda_model: lgb
     ddgda_step: 40
     sim_task_model: linear
-    meta_1st_train_end: "2016-12-31"
-    train_start: "2008-01-01"
-    # Prefer a dedicated working dir for step=40 (can't reuse s20 internal_data)
+    # Meta tasks slide a fixed 5y window from 2021 (~36 tasks); expanding 2008+ windows needed >35GB.
+    # Meta model trains on tasks before ddgda_segments.test start, keeping DDG-DA preds out-of-sample.
+    ddgda_meta_window: sliding
+    ddgda_train_start: "2016-01-01"
+    ddgda_meta_1st_train_end: "2020-12-31"
     segments:
       train: ["2018-01-01", "2022-12-31"]
       valid: ["2023-01-01", "2023-12-31"]
       test: ["2024-01-01"]
     ddgda_segments:
-      train: ["2008-01-01", "2016-12-31"]
-      valid: ["2017-01-01", "2018-12-31"]
-      test: ["2019-01-01"]   # end auto-fills to calendar end so DDG-DA is comparable with the champion
+      train: ["2016-01-01", "2022-12-31"]
+      valid: ["2023-01-01", "2023-12-31"]
+      test: ["2024-01-01"]   # end auto-fills to calendar end so DDG-DA is comparable with the champion
   nested:           # #9
     enabled: true
     # Prefer recent CSI300 1min pack (Yahoo dump); keep 2021 full pack as fallback via nested_day.py candidates.

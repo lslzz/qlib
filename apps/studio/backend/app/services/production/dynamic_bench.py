@@ -236,6 +236,20 @@ def ddgda_working_dir(cfg: dict[str, Any], step: int) -> Path:
     return working_dir
 
 
+def ddgda_meta_settings(caps: dict[str, Any], *, test_start: str) -> dict[str, Any]:
+    """Meta-learning window. Sliding mode trains the meta model only on tasks before
+    the final test start, so DDG-DA predictions stay out-of-sample for the meta model."""
+    sliding = str(caps.get("ddgda_meta_window") or "expanding").lower() == "sliding"
+    return {
+        "train_start": str(caps.get("ddgda_train_start") or caps.get("train_start") or "2008-01-01"),
+        "meta_1st_train_end": str(
+            caps.get("ddgda_meta_1st_train_end") or caps.get("meta_1st_train_end") or "2016-12-31"
+        ),
+        "sliding": sliding,
+        "segments": str(test_start) if sliding else 0.62,
+    }
+
+
 def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """DDG-DA rolling meta-model (qlib.contrib.rolling.ddgda.DDGDA)."""
     cfg = cfg or load_pipeline_config()
@@ -304,6 +318,65 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
                 return
             return super()._dump_data_for_proxy_model()
 
+        def _train_meta_model(self, fill_method="max"):
+            if not meta["sliding"]:
+                return super()._train_meta_model(fill_method=fill_method)
+            # Upstream meta tasks use expanding windows, so every task holds all history since
+            # train_start (61 tasks on CSI300 need >35GB). Sliding keeps each task at a fixed size.
+            from qlib.contrib.meta.data_selection.dataset import MetaDatasetDS
+            from qlib.contrib.meta.data_selection.model import MetaModelDS
+            from qlib.utils.data import deepcopy_basic_type
+            from qlib.workflow import R
+            from qlib.workflow.task.gen import RollingGen
+
+            train_end = self.meta_1st_train_end
+            tpl = {
+                "dataset": {
+                    "class": "qlib.data.dataset.DatasetH",
+                    "kwargs": {
+                        "handler": f"file://{self.proxy_hd.absolute()}",
+                        "segments": {
+                            "train": (self.train_start, train_end),
+                            "test": (
+                                (pd.Timestamp(train_end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+                                self.basic_task()["dataset"]["kwargs"]["segments"]["test"][1],
+                            ),
+                        },
+                    },
+                },
+            }
+            rg = RollingGen(
+                step=self.step,
+                rtype=RollingGen.ROLL_SD,
+                trunc_days=1 + self.horizon,
+                task_copy_func=deepcopy_basic_type,
+            )
+            task_l = rg(tpl)
+            params = dict(
+                step=self.step,
+                segments=self.segments,
+                trunc_days=1 + self.horizon,
+                hist_step_n=self.hist_step_n,
+                fill_method=fill_method,
+            )
+            internal_data = self._load_cache(self._internal_data_path)
+            md = MetaDatasetDS(exp_name=internal_data, task_tpl=task_l, rolling_ext_days=0, **params)
+            with R.start(experiment_name=self.meta_exp_name):
+                R.log_params(**params, meta_window="sliding", n_meta_tasks=len(task_l))
+                mm = MetaModelDS(
+                    step=self.step,
+                    hist_step_n=self.hist_step_n,
+                    lr=0.001,
+                    max_epoch=30,
+                    seed=43,
+                    alpha=self.alpha,
+                    loss_skip_thresh=self.loss_skip_thresh,
+                )
+                mm.fit(md)
+                R.save_objects(model=mm)
+
+    test_seg = ddgda_cfg["capabilities"]["dynamic_bench"]["segments"]["test"]
+    meta = ddgda_meta_settings(caps, test_start=test_seg[0] if isinstance(test_seg, (list, tuple)) else test_seg)
     runner = StudioDDGDA(
         conf_path=conf_path,
         horizon=horizon,
@@ -313,8 +386,9 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         rolling_exp=f"studio_ddgda_tasks_{stamp}",
         trusted=True,
         sim_task_model=caps.get("sim_task_model") or "linear",
-        meta_1st_train_end=caps.get("meta_1st_train_end") or "2016-12-31",
-        train_start=caps.get("train_start") or "2008-01-01",
+        meta_1st_train_end=meta["meta_1st_train_end"],
+        train_start=meta["train_start"],
+        segments=meta["segments"],
     )
     runner.run()
     ddgda_exp = caps.get("ddgda_exp_name") or f"studio_ddgda_{stamp}"
@@ -325,6 +399,7 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "mode": "ddgda",
         "model": ddgda_model,
         "market": bench_market(cfg),
+        "meta": meta,
         "conf_path": str(conf_path),
         "working_dir": str(working_dir),
         "exp_name": ddgda_exp,
