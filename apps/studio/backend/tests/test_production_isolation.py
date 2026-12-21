@@ -33,6 +33,26 @@ def test_build_isolated_stage_cmd_with_and_without_systemd():
     assert plain[-1] == "label-ab"
 
 
+def test_alpha360_uses_configured_universe(monkeypatch):
+    from app.services.production import train_ensemble as te
+
+    captured = {}
+
+    def _fake_train(cfg, **kw):
+        captured.update(kw)
+        return {"ok": True}
+
+    monkeypatch.setattr(te, "train_and_publish", _fake_train)
+    te.train_alpha360({"capabilities": {"alpha360": {"instruments": "csi300"}}}, publish=False)
+    assert captured["dataset_kind"] == "Alpha360"
+    assert captured["instruments"] == "csi300"
+    assert captured["publish"] is False
+
+    captured.clear()
+    te.train_alpha360({"capabilities": {}}, publish=False)
+    assert captured["instruments"] is None
+
+
 def test_run_isolated_stage_reads_state_and_handles_oom_exit(tmp_path: Path, monkeypatch):
     state_dir = tmp_path / "state"
     state_dir.mkdir()

@@ -28,6 +28,8 @@ label:
 # Item #12 RD-Agent: dig factors → factor_candidates → factor_gate (no auto handler mutate)
 capabilities:
   dataset: Alpha158
+  alpha360:         # #2 weekly challenger; CSI800 x 360 dims OOMs at 21~25GB on this host
+    instruments: csi300
   rdagent:
     enabled: true
     output_dir: /data/ai/qlib/apps/studio/storage/rdagent_outputs

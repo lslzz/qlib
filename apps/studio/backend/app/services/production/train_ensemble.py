@@ -437,6 +437,19 @@ def train_and_publish(
     return meta
 
 
+def alpha360_instruments(cfg: dict[str, Any]) -> str | None:
+    """Alpha360 universe override; 360-dim CSI800 matrices exceed RAM on a 30GB CPU host."""
+    a360 = (cfg.get("capabilities") or {}).get("alpha360") or {}
+    inst = a360.get("instruments")
+    return str(inst) if inst else None
+
+
 def train_alpha360(cfg: dict[str, Any] | None = None, *, publish: bool = True) -> dict[str, Any]:
     """Explicit Alpha360 training entry (capability #2)."""
-    return train_and_publish(cfg, dataset_kind="Alpha360", publish=publish)
+    cfg = cfg or load_pipeline_config()
+    return train_and_publish(
+        cfg,
+        dataset_kind="Alpha360",
+        publish=publish,
+        instruments=alpha360_instruments(cfg),
+    )
