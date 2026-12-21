@@ -35,6 +35,13 @@ def harvest_rolling_pred(cfg: dict[str, Any], exp_name: str, *, dest_name: str) 
     return {"ok": True, "exp_name": exp_name, "path": str(dest), "n_rows": int(len(pred))}
 
 
+def bench_market(cfg: dict[str, Any]) -> str:
+    """Universe shared by Rolling and DDG-DA so their comparison stays like-for-like."""
+    caps = cfg.get("capabilities", {}).get("dynamic_bench") or {}
+    market = cfg.get("market") or {}
+    return str(caps.get("instruments") or market.get("train_instruments") or market["instruments"])
+
+
 def _write_rolling_conf(cfg: dict[str, Any], end: str, *, model: str = "linear") -> Path:
     """Materialize a rolling workflow yaml under production state."""
     caps = cfg.get("capabilities", {}).get("dynamic_bench") or {}
@@ -43,7 +50,7 @@ def _write_rolling_conf(cfg: dict[str, Any], end: str, *, model: str = "linear")
         "valid": ["2023-01-01", "2023-12-31"],
         "test": ["2024-01-01", end],
     }
-    market = (cfg.get("market") or {}).get("train_instruments") or cfg["market"]["instruments"]
+    market = bench_market(cfg)
     benchmark = cfg["market"]["benchmark"]
     label_expr = cfg["label"]["expression"]
     label_name = cfg["label"].get("name") or "LABEL0"
@@ -191,6 +198,7 @@ def run_rolling_baseline(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     result = {
         "ok": True,
         "mode": "rolling_baseline",
+        "market": bench_market(cfg),
         "conf_path": str(conf_path),
         "exp_name": exp_name,
         "harvested": harvested,
@@ -204,6 +212,28 @@ def run_rolling_baseline(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     dump_json(out_dir / "rolling_baseline.json", result)
     dump_json(state_path(cfg, "last_rolling_baseline.json"), result)
     return result
+
+
+def ddgda_working_dir(cfg: dict[str, Any], step: int) -> Path:
+    """Resume preference: 1) matching-step internal_data  2) proxy handler  3) fresh dir.
+
+    Dirs are keyed by universe; a cached CSI800 proxy must never feed a CSI300 run.
+    """
+    caps = cfg.get("capabilities", {}).get("dynamic_bench") or {}
+    state_root = Path(cfg["paths"]["state_dir"])
+    prefix = f"ddgda_{bench_market(cfg)}_s{step}_"
+    fresh = state_root / f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S')}"
+    if caps.get("ddgda_working_dir"):
+        working_dir = Path(caps["ddgda_working_dir"])
+    elif caps.get("ddgda_force_fresh") is True:
+        working_dir = fresh
+    else:
+        dirs = sorted(state_root.glob(f"{prefix}*"), key=lambda p: p.stat().st_mtime, reverse=True)
+        by_internal = [p for p in dirs if (p / f"internal_data_s{step}.pkl").exists()]
+        by_proxy = [p for p in dirs if (p / "handler_proxy.pkl").exists()]
+        working_dir = (by_internal or by_proxy or [fresh])[0]
+    working_dir.mkdir(parents=True, exist_ok=True)
+    return working_dir
 
 
 def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -240,33 +270,7 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 
     step = int(caps.get("ddgda_step") or caps.get("rolling_step") or 40)
     horizon = int(caps.get("horizon") or cfg["label"].get("horizon_days") or 5)
-    # Resume preference: 1) matching-step internal_data  2) any dir with proxy handler
-    # 3) fresh dir. Caps may force a working_dir.
-    state_root = Path(cfg["paths"]["state_dir"])
-    if caps.get("ddgda_working_dir"):
-        working_dir = Path(caps["ddgda_working_dir"])
-        working_dir.mkdir(parents=True, exist_ok=True)
-    elif caps.get("ddgda_force_fresh") is True:
-        working_dir = state_root / f"ddgda_s{step}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        working_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        by_internal = sorted(
-            [p for p in state_root.glob("ddgda_*") if (p / f"internal_data_s{step}.pkl").exists()],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        by_proxy = sorted(
-            [p for p in state_root.glob("ddgda_*") if (p / "handler_proxy.pkl").exists()],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if by_internal:
-            working_dir = by_internal[0]
-        elif by_proxy:
-            working_dir = by_proxy[0]
-        else:
-            working_dir = state_root / f"ddgda_s{step}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
-            working_dir.mkdir(parents=True, exist_ok=True)
+    working_dir = ddgda_working_dir(cfg, step)
 
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
 
@@ -320,6 +324,7 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "ok": True,
         "mode": "ddgda",
         "model": ddgda_model,
+        "market": bench_market(cfg),
         "conf_path": str(conf_path),
         "working_dir": str(working_dir),
         "exp_name": ddgda_exp,
