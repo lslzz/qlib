@@ -218,4 +218,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import signal
+
+    from app.services.production.scratch import pipeline_scratch
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    with pipeline_scratch():
+        code = main()
+    raise SystemExit(code)

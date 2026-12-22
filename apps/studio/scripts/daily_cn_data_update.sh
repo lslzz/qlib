@@ -59,6 +59,12 @@ fi
 export PATH="$VENV/bin:$PATH"
 export MLFLOW_TRACKING_URI="file:${QLIB_ROOT}/examples/mlruns"
 
+# /tmp and /dev/shm are tmpfs (RAM); keep temp files of qrun/inline python on disk.
+SCRATCH_DIR="$QLIB_ROOT/.qlib/scratch/daily_$$"
+mkdir -p "$SCRATCH_DIR"
+trap 'rm -rf "$SCRATCH_DIR"' EXIT
+export TMPDIR="$SCRATCH_DIR" JOBLIB_TEMP_FOLDER="$SCRATCH_DIR"
+
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   log "Another update is running (lock: $LOCK_FILE); exit"
