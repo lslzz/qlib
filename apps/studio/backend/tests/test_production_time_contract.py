@@ -301,3 +301,17 @@ def test_rolling_online_manager_contract_survives_pickle(tmp_path):
     path = tmp_path / "m.pkl"
     _legacy_manager_pickle(path, ro._manager_contract_id(cfg))
     assert OnlineManager.load(str(path)).studio_time_contract == ro._manager_contract_id(cfg)
+
+
+def test_replace_dir_copy_swaps_whole_dir(tmp_path):
+    from app.services.production.evolve import _replace_dir_copy
+
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "a.pkl").write_bytes(b"new")
+    (src / "manifest.json").write_text("{}")
+    (dst / "old.pkl").write_bytes(b"old")
+    _replace_dir_copy(src, dst)
+    assert sorted(p.name for p in dst.iterdir()) == ["a.pkl", "manifest.json"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dst", "src"]

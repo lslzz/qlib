@@ -35,7 +35,8 @@ def _write_provider(root: Path) -> Path:
         d = root / "features" / code.lower()
         d.mkdir(parents=True)
         close = 10 * np.exp(np.cumsum(rng.normal(0, 0.02, len(CAL))))
-        series = {"close": close, "volume": rng.uniform(1e5, 1e6, len(CAL)), "factor": np.ones(len(CAL))}
+        series = {"close": close, "open": close * 0.99, "high": close * 1.01, "low": close * 0.98,
+                  "vwap": close, "volume": rng.uniform(1e5, 1e6, len(CAL)), "factor": np.ones(len(CAL))}
         for field, vals in series.items():
             np.concatenate([[0.0], vals]).astype("<f4").tofile(d / f"{field}.day.bin")
     return root
@@ -72,28 +73,32 @@ def _dataset(end: str, *, stateful: bool = True):
     return DatasetH(handler=handler, segments={**SEGMENTS, "test": (SEGMENTS["test"][0], end)})
 
 
-def _train_dir(model_dir: Path, *, stateful: bool = True):
+def _train_dir(model_dir: Path, *, stateful: bool = True, names=("linear",)):
     from qlib.contrib.model.linear import LinearModel
 
     from app.services.production.datasets import predict_to_frame
 
     dataset = _dataset(CAL[TRAIN_END_IDX], stateful=stateful)
-    model = LinearModel(estimator="ols")
-    model.fit(dataset)
-    pred = predict_to_frame(model, dataset)
     model_dir.mkdir(parents=True)
-    with (model_dir / "linear.pkl").open("wb") as f:
-        pickle.dump(model, f)
     schema = fs.feature_schema(dataset.handler)
-    n = fs.check_member_schema("linear", model, schema)
+    widths = {}
+    for i, name in enumerate(names):
+        model = LinearModel(estimator="ridge", alpha=0.1 * (i + 1)) if i else LinearModel(estimator="ols")
+        model.fit(dataset)
+        with (model_dir / f"{name}.pkl").open("wb") as f:
+            pickle.dump(model, f)
+        widths[name] = fs.check_member_schema(name, model, schema)
+        if i == 0:
+            first, pred = model, predict_to_frame(model, dataset)
     built = {"handler_class": "DataHandlerLP", "instruments": "all",
              "segments": {k: list(v) for k, v in dataset.segments.items()}}
     manifest = fs.write_manifest(
-        model_dir, dataset=dataset, member_features={"linear": n}, kind="Synthetic", built=built,
-        label={"expression": LABEL}, ensemble={"norm": "zscore", "ema_span": 1, "weights": {"linear": 1.0}},
+        model_dir, dataset=dataset, member_features=widths, kind="Synthetic", built=built,
+        label={"expression": LABEL},
+        ensemble={"norm": "zscore", "ema_span": 1, "weights": {n: 1.0 / len(names) for n in names}},
         run_id="r1",
     )
-    return dataset, model, pred, manifest
+    return dataset, first, pred, manifest
 
 
 def test_restored_state_matches_training_and_new_sessions_do_not_refit(provider, tmp_path, monkeypatch):
@@ -257,3 +262,103 @@ def test_ema_does_not_carry_scores_for_instruments_missing_today():
     day2 = out.xs(pd.Timestamp("2026-01-06"), level="datetime")
     assert sorted(day2.index) == ["A", "B"]
     assert day2["score"].notna().all()
+
+
+def test_live_blend_prefers_meta_weights_only_for_the_same_fit():
+    pinned = {"norm": "zscore", "ema_span": 1, "weights": {"a": 0.5, "b": 0.5}}
+    fitted = {"mode": "pinned", "fingerprint": "F1", "members_digest": "M1"}
+    adapted = {"fitted_state": {"fingerprint": "F1", "members_digest": "M1"},
+               "ensemble_weights": {"a": 0.9, "b": 0.1}}
+    cfg = {"ensemble": {}}
+    assert online.live_blend(cfg, adapted, fitted, pinned, ["a", "b"])[2] == {"a": 0.9, "b": 0.1}
+    for stale in ({"fingerprint": "OLD", "members_digest": "M1"}, {"fingerprint": "F1", "members_digest": "M0"},
+                  {"fingerprint": "F1"}):
+        other = {**adapted, "fitted_state": stale}
+        assert online.live_blend(cfg, other, fitted, pinned, ["a", "b"])[2] == pinned["weights"]
+    no_weights = {"fitted_state": {"fingerprint": "F1", "members_digest": "M1"}}
+    assert online.live_blend(cfg, no_weights, fitted, pinned, ["a", "b"])[2] == pinned["weights"]
+    legacy = {"ensemble_weights": {"a": 0.7, "b": 0.3}}
+    assert online.live_blend(cfg, legacy, {"mode": "legacy_unpinned"}, None, ["a", "b"])[2] == {"a": 0.7, "b": 0.3}
+    with pytest.raises(fs.FittedStateError, match="refuse to re-weight"):
+        online.live_blend(cfg, adapted, fitted, pinned, ["a", "b", "c"])
+
+
+def _adapt_env(tmp_path, provider, monkeypatch, *, fail_eval_for: int | None = None):
+    from app.services.production import evolve
+
+    cfg = {**_online_cfg(tmp_path, provider), "evolve": {"enabled": True}}
+    signals = Path(cfg["paths"]["signal_dir"])
+    Path(cfg["paths"]["state_dir"]).mkdir(parents=True)
+    _train_dir(signals / "models", names=("linear", "ridge"))
+    monkeypatch.setattr(online, "filter_pred_tradeable", lambda pred, cfg: pred)
+    monkeypatch.setattr(evolve, "filter_pred_tradeable", lambda pred, cfg: pred)
+    monkeypatch.setattr(evolve, "ensure_qlib", lambda cfg: None)
+    monkeypatch.setattr(evolve, "gate_promote", lambda *a, **k: (True, "test"))
+    calls = {"n": 0}
+
+    def _eval(cfg, pred, lookback_days=40):
+        calls["n"] += 1
+        if fail_eval_for is not None and calls["n"] == fail_eval_for:
+            raise RuntimeError("eval boom")
+        return {"ic_main_board": {"ic_mean": 0.05, "icir": 1.0 if calls["n"] == 1 else 0.2}}
+
+    monkeypatch.setattr(evolve, "evaluate_recent_window", _eval)
+    online.update_online_pred(cfg)
+    return evolve, cfg, signals
+
+
+def test_adapted_weights_cover_all_members_and_survive_next_online_update(provider, tmp_path, monkeypatch):
+    evolve, cfg, signals = _adapt_env(tmp_path, provider, monkeypatch)
+    out = evolve.adapt_ensemble_weights(cfg)
+    assert out["decision"] == "published_weighted"
+    adapted = out["weights"]
+    assert set(adapted) == {"linear", "ridge"} and adapted["linear"] > adapted["ridge"]
+    meta = json.loads((signals / "pred_latest.meta.json").read_text())
+    assert meta["fitted_state"]["mode"] == "pinned" and meta["ensemble_weights"] == adapted
+
+    again = online.update_online_pred(cfg)
+    assert again["ensemble_weights"] == adapted
+
+
+def test_adapt_skips_when_a_member_cannot_be_evaluated(provider, tmp_path, monkeypatch):
+    evolve, cfg, signals = _adapt_env(tmp_path, provider, monkeypatch, fail_eval_for=2)
+    before = _live_files(signals)
+    out = evolve.adapt_ensemble_weights(cfg)
+    assert out["skipped"] and out["reason"] == "incomplete_model_ics"
+    assert _live_files(signals) == before
+
+
+def test_pinned_live_meta_refuses_legacy_fallback_when_manifest_missing(provider, tmp_path, monkeypatch):
+    cfg, signals = _legacy(tmp_path, provider, monkeypatch, stateful=False)
+    (signals / "pred_latest.meta.json").write_text(
+        json.dumps({"asof": "old", "fitted_state": {"mode": "pinned"}}), encoding="utf-8"
+    )
+    before = _live_files(signals)
+    with pytest.raises(fs.FittedStateError, match="no manifest"):
+        online.update_online_pred(cfg)
+    assert _live_files(signals) == before
+
+
+def test_alpha158_promoted_round_trip_keeps_extra_features(provider, tmp_path):
+    from qlib.data.dataset import DatasetH
+
+    from app.services.production.handlers import Alpha158Promoted
+
+    extra = [{"name": "X1", "expression": "$volume / Mean($volume, 5)"}]
+    h = Alpha158Promoted(instruments="all", start_time=CAL[0], end_time=CAL[120], fit_start_time=CAL[0],
+                         fit_end_time=CAL[60], label=([LABEL], ["LABEL0"]), extra_features=extra)
+    ds = DatasetH(handler=h, segments={"train": (CAL[0], CAL[60]), "test": (CAL[80], CAL[120])})
+    restored = pickle.loads(fs.dump_fitted_dataset(ds))
+    assert restored.handler.get_feature_config()[1][-1] == "X1"
+    assert fs.feature_schema(restored.handler) == fs.feature_schema(h)
+    assert fs.fitted_fingerprint(restored) == fs.fitted_fingerprint(ds)
+
+
+def test_ddgda_meta_train_cutoff_keeps_labels_before_test_start():
+    from app.services.production.dynamic_bench import meta_train_cutoff
+
+    cut = meta_train_cutoff(CAL, CAL[100], max_future=5)
+    assert cut == CAL[95]
+    # MetaDatasetDS keeps a task in meta-train iff test_end < cut; the latest such end + L < test start.
+    assert CAL.index(cut) - 1 + 5 < 100
+    assert meta_train_cutoff(CAL, 0.62, max_future=5) == 0.62

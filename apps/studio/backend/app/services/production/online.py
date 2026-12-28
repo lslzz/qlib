@@ -102,19 +102,7 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             prev = {}
     pred_map, fitted, pinned_ensemble, built = _predict_live_members(cfg, model_dir, end)
     used = sorted(pred_map)
-    blend = pinned_ensemble or {
-        "norm": prev.get("ensemble_norm"),
-        "ema_span": prev.get("ensemble_ema_span"),
-        "weights": prev.get("ensemble_weights"),
-    }
-    cfg_norm, cfg_ema, _, _, _, _ = _ensemble_blend_params(cfg)
-    norm = str(blend.get("norm") or cfg_norm)
-    ema_span = int(blend.get("ema_span") or cfg_ema)
-    weights = blend.get("weights") if isinstance(blend.get("weights"), dict) else None
-    if weights is not None and set(weights) != set(pred_map):
-        raise FittedStateError(
-            f"ensemble weights {sorted(weights)} do not match loaded members {used}; refuse to re-weight"
-        )
+    norm, ema_span, weights = live_blend(cfg, prev, fitted, pinned_ensemble, used)
     ens = combine_ensemble(pred_map, weights=weights, norm=norm, ema_span=ema_span)
     ens_t = filter_pred_tradeable(ens, cfg)
     out = signal_pred_path(cfg)
@@ -151,6 +139,53 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     return meta
 
 
+def live_blend(
+    cfg: dict[str, Any],
+    prev: dict[str, Any],
+    fitted: dict[str, Any],
+    pinned_ensemble: dict[str, Any] | None,
+    members: list[str],
+) -> tuple[str, int, dict[str, float] | None]:
+    """(norm, ema_span, weights) for the live members.
+
+    Signal-meta blend params (e.g. adapted weights) apply only when they were
+    produced on this same fitted state; otherwise the manifest's are used.
+    Weights must cover exactly ``members``: a partial set is refused, never
+    silently re-normalized over whoever loaded.
+    """
+    prev_fit = prev.get("fitted_state") or {}
+    same_fit = pinned_ensemble is None or all(
+        prev_fit.get(k) is not None and prev_fit.get(k) == fitted.get(k) for k in ("fingerprint", "members_digest")
+    )
+    src = (
+        {"norm": prev.get("ensemble_norm"), "ema_span": prev.get("ensemble_ema_span"),
+         "weights": prev.get("ensemble_weights")}
+        if same_fit
+        else dict(pinned_ensemble or {})
+    )
+    cfg_norm, cfg_ema, _, _, _, _ = _ensemble_blend_params(cfg)
+    norm = str(src.get("norm") or (pinned_ensemble or {}).get("norm") or cfg_norm)
+    ema_span = int(src.get("ema_span") or (pinned_ensemble or {}).get("ema_span") or cfg_ema)
+    weights = next(
+        (w for w in (src.get("weights"), (pinned_ensemble or {}).get("weights")) if isinstance(w, dict)), None
+    )
+    if weights is not None and set(weights) != set(members):
+        raise FittedStateError(
+            f"ensemble weights {sorted(weights)} do not match loaded members {sorted(members)}; refuse to re-weight"
+        )
+    return norm, ema_span, weights
+
+
+def _live_meta_fitted_mode(cfg: dict[str, Any]) -> str | None:
+    import json
+
+    try:
+        meta = json.loads(signal_meta_path(cfg).read_text(encoding="utf-8")) or {}
+    except Exception:
+        return None
+    return (meta.get("fitted_state") or {}).get("mode")
+
+
 def _predict_live_members(
     cfg: dict[str, Any], model_dir: Path, end: str
 ) -> tuple[dict[str, pd.DataFrame], dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
@@ -168,6 +203,7 @@ def _predict_live_members(
         fitted = {
             "mode": "pinned",
             "fingerprint": manifest["fitted_fingerprint"],
+            "members_digest": fs.members_digest(manifest["members"]),
             "feature_schema_sha256": manifest["feature_schema"]["sha256"],
             "members": sorted(members),
         }
@@ -178,6 +214,8 @@ def _predict_live_members(
             "instruments": manifest.get("instruments"),
         }
     else:
+        if _live_meta_fitted_mode(cfg) == "pinned":
+            raise fs.FittedStateError("live signal was pinned but the model dir has no manifest (partial copy?)")
         # Pre-manifest dir: only safe when inference has no fitted processor state.
         # Pin feature set to live signal meta so dim matches saved models.
         built = build_handler_dataset(cfg, end, align_signal_meta=True)

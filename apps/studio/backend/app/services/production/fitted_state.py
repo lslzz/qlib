@@ -110,6 +110,12 @@ def fitted_fingerprint(dataset: Any) -> str:
     return _sha256_bytes(pickle.dumps(body))
 
 
+def members_digest(members: dict[str, dict[str, Any]]) -> str:
+    """Identity of the exact member files (name -> sha256) of a model dir."""
+    body = json.dumps({k: v.get("sha256") for k, v in sorted(members.items())})
+    return _sha256_bytes(body.encode("utf-8"))
+
+
 def dump_fitted_dataset(dataset: Any) -> bytes:
     """Serialize processors/config only (no data), as qlib's trainer does."""
     dataset.config(dump_all=False, recursive=True)
@@ -126,20 +132,20 @@ def write_manifest(
     label: dict[str, Any],
     ensemble: dict[str, Any],
     run_id: str | None,
-    carried: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Write fitted dataset + manifest into ``model_dir`` (members already saved there).
 
-    ``member_features`` maps each newly trained member to its checked input width
-    (see ``check_member_schema``). ``carried`` are manifest entries of members kept
-    from a previous publish; the caller must have checked they share this fitted
-    fingerprint.
+    ``member_features`` maps each trained member to its checked input width
+    (see ``check_member_schema``).
     """
     from app.services.production.train_ensemble import _atomic_text, _atomic_write_bytes
 
+    weights = (ensemble or {}).get("weights")
+    if weights is not None and set(weights) != set(member_features):
+        raise FittedStateError(f"ensemble weights {sorted(weights)} != members {sorted(member_features)}")
     handler = dataset.handler
     schema = feature_schema(handler)
-    entries: dict[str, dict[str, Any]] = dict(carried or {})
+    entries: dict[str, dict[str, Any]] = {}
     for name, n_features in member_features.items():
         path = model_dir / f"{name}.pkl"
         entries[name] = {
@@ -165,6 +171,7 @@ def write_manifest(
         "fitted_fingerprint": fitted_fingerprint(dataset),
         "fitted_dataset": {"file": FITTED_DATASET, "sha256": _sha256_bytes(blob)},
         "members": dict(sorted(entries.items())),
+        "members_digest": members_digest(entries),
         "ensemble": ensemble,
     }
     _atomic_text(model_dir / MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2))

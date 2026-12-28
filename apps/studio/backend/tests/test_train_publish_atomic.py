@@ -178,38 +178,62 @@ def test_full_publish_writes_pinned_manifest(env):
     assert set(fs.load_members(signals / "models", manifest)) == {"a", "b"}
 
 
-def test_subset_publish_into_unpinned_live_dir_is_refused(env):
+def test_subset_publish_is_refused_before_training(env):
     signals, _, make_cfg = env
     before = _live(signals)
-    with pytest.raises(RuntimeError, match="refuse partial publish"):
+    with pytest.raises(ValueError, match="refuse partial publish"):
         te.train_and_publish(make_cfg("Good", "Good"), model_names=["a"])
     assert _live(signals) == before
+    assert not (signals / ".staging").exists() or not any((signals / ".staging").iterdir())
 
 
-def test_subset_retrain_merges_into_compatible_pinned_dir(env):
+def test_subset_challenger_replaces_whole_dir_with_one_consistent_manifest(env):
     from app.services.production import fitted_state as fs
 
     signals, _, make_cfg = env
-    te.train_and_publish(make_cfg("Good", "Good"))
-    first = fs.read_manifest(signals / "models")
-    (signals / "models" / "b.pkl").write_bytes(pickle.dumps(_Good(tag="kept")))
-    first["members"]["b"]["sha256"] = fs.sha256_file(signals / "models" / "b.pkl")
-    (signals / "models" / fs.MANIFEST).write_text(json.dumps(first), encoding="utf-8")
-
-    te.train_and_publish(make_cfg("Good", "Good"), model_names=["a"])
-    manifest = fs.read_manifest(signals / "models")
-    assert manifest["members"]["b"] == first["members"]["b"]
-    assert manifest["ensemble"] == first["ensemble"]
-    assert set(fs.load_members(signals / "models", manifest)) == {"a", "b"}
-
-
-def test_subset_challenger_with_other_label_replaces_whole_dir(env):
-    signals, _, make_cfg = env
     te.train_and_publish(make_cfg("Good", "Good"), publish=False)
-    cfg = make_cfg("Good", "Good")
-    te.train_and_publish(cfg, publish=False, model_names=["a"], label={"expression": "y"})
+    te.train_and_publish(make_cfg("Good", "Good"), publish=False, model_names=["a"], label={"expression": "y"})
     ch = signals / "models_challenger" / "alpha158"
     assert sorted(p.name for p in ch.glob("*.pkl")) == ["a.pkl"]
+    manifest = fs.read_manifest(ch)
+    assert sorted(manifest["members"]) == ["a"] and manifest["label"]["expression"] == "y"
+    assert set(fs.load_members(ch, manifest)) == {"a"}
+
+
+class _NoValid(_Good):
+    pass
+
+
+def test_missing_valid_prediction_refuses_publish_and_challenger_falls_back(env, monkeypatch):
+    signals, state, make_cfg = env
+    base_pred = te.predict_to_frame
+
+    def _pred(model, dataset, segment="test"):
+        if segment == "valid" and isinstance(model, _NoValid):
+            raise RuntimeError("no valid")
+        return base_pred(model, dataset, segment)
+
+    monkeypatch.setattr(te, "predict_to_frame", _pred)
+    sys.modules["fake_models_for_publish_test"].NoValid = _NoValid
+    cfg = make_cfg("Good", "NoValid")
+    cfg["ensemble"]["weight_mode"] = "valid_icir"
+    before = _live(signals)
+    with pytest.raises(RuntimeError, match="no valid predictions for \\['b'\\]"):
+        te.train_and_publish(cfg)
+    assert _live(signals) == before
+
+    meta = te.train_and_publish(cfg, publish=False)
+    assert meta["ensemble_weights"] is None
+    assert meta["ensemble_weight_fallback"].startswith("equal_weights:no_valid_pred")
+
+
+def test_manifest_rejects_weights_that_do_not_cover_members(tmp_path):
+    from app.services.production import fitted_state as fs
+
+    (tmp_path / "a.pkl").write_bytes(b"x")
+    with pytest.raises(fs.FittedStateError, match="ensemble weights"):
+        fs.write_manifest(tmp_path, dataset=_FakeDataset(), member_features={"a": None, "b": None}, kind="k",
+                          built={}, label={}, ensemble={"weights": {"a": 1.0}}, run_id=None)
 
 
 def test_stale_staging_from_dead_process_is_swept(env, monkeypatch):

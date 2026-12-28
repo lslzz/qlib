@@ -102,6 +102,25 @@ def _read_ic_history(cfg: dict[str, Any], n: int = 60) -> list[dict[str, Any]]:
     return rows[-n:]
 
 
+def _replace_dir_copy(src: Path, dst: Path) -> None:
+    """Copy ``src`` beside ``dst`` first, then swap it in by rename.
+
+    Readers never see a half-copied model dir (e.g. ``*.pkl`` without its manifest).
+    """
+    import os
+
+    tmp = dst.with_name(f".{dst.name}.tmp-{os.getpid()}")
+    old = dst.with_name(f".{dst.name}.old-{os.getpid()}")
+    for p in (tmp, old):
+        if p.exists():
+            shutil.rmtree(p)
+    shutil.copytree(src, tmp)
+    if dst.exists():
+        os.replace(dst, old)
+    os.replace(tmp, dst)
+    shutil.rmtree(old, ignore_errors=True)
+
+
 def _champion_dir(cfg: dict[str, Any]) -> Path:
     evo = _evo_cfg(cfg)
     p = Path(cfg["paths"]["state_dir"]) / str(evo.get("snapshot_dir") or "champion_snapshot")
@@ -115,10 +134,10 @@ def snapshot_champion(cfg: dict[str, Any]) -> dict[str, Any]:
     snap = _champion_dir(cfg)
     models_src = signal_dir / "models"
     models_dst = snap / "models"
-    if models_dst.exists():
-        shutil.rmtree(models_dst)
     if models_src.exists():
-        shutil.copytree(models_src, models_dst)
+        _replace_dir_copy(models_src, models_dst)
+    elif models_dst.exists():
+        shutil.rmtree(models_dst)
     copied: list[str] = []
     for name in ("pred_latest.pkl", "pred_tradeable.pkl", "pred_latest.meta.json"):
         src = signal_dir / name
@@ -205,10 +224,10 @@ def restore_champion(cfg: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "no champion snapshot"}
     models_src = snap / "models"
     models_dst = signal_dir / "models"
-    if models_dst.exists():
-        shutil.rmtree(models_dst)
     if models_src.exists():
-        shutil.copytree(models_src, models_dst)
+        _replace_dir_copy(models_src, models_dst)
+    elif models_dst.exists():
+        shutil.rmtree(models_dst)
     restored: list[str] = []
     for name in ("pred_latest.pkl", "pred_tradeable.pkl", "pred_latest.meta.json"):
         src = snap / name
@@ -232,9 +251,7 @@ def _promote_challenger_artifacts(
     src_models = signal_dir / "models_challenger" / kind.lower()
     dst_models = signal_dir / "models"
     if src_models.exists():
-        if dst_models.exists():
-            shutil.rmtree(dst_models)
-        shutil.copytree(src_models, dst_models)
+        _replace_dir_copy(src_models, dst_models)
     pred = _load_pred_any(pred_path)
     shutil.copy2(pred_path, signal_pred_path(cfg))
     tradeable = filter_pred_tradeable(pred, cfg)
@@ -486,8 +503,8 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         return out
 
     ensure_qlib(cfg)
-    from app.services.production.datasets import build_handler_dataset, predict_to_frame
     from app.services.production.common import calendar_end
+    from app.services.production.online import _predict_live_members, live_blend
 
     model_dir = Path(cfg["paths"]["signal_dir"]) / "models"
     models = sorted(model_dir.glob("*.pkl"))
@@ -498,26 +515,16 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         return out
 
     end = calendar_end(cfg["paths"]["provider_uri"])
-    # Align extras to live signal meta — avoids 159-vs-160 after factor promote.
-    built = build_handler_dataset(cfg, end, align_signal_meta=True)
-    dataset = built["dataset"]
+    # Same members/dataset as the live online update; any member failure raises.
+    pred_map, fitted, pinned_ensemble, built = _predict_live_members(cfg, model_dir, end)
     out["extra_features"] = built.get("extra_features") or []
-    pred_map: dict[str, pd.DataFrame] = {}
+    out["fitted_state"] = fitted
     model_ics: dict[str, float] = {}
     model_icirs: dict[str, float] = {}
     lb = int(evo.get("lookback_days") or 40)
     long_lb = int(evo.get("long_lookback_days") or 252)
 
-    for path in models:
-        with path.open("rb") as f:
-            model = pickle.load(f)
-        name = path.stem
-        try:
-            pred = predict_to_frame(model, dataset)
-        except Exception as e:
-            out.setdefault("predict_errors", {})[name] = str(e)
-            continue
-        pred_map[name] = pred
+    for name, pred in pred_map.items():
         try:
             ev = evaluate_recent_window(cfg, pred, lookback_days=lb)
             ic = _ic_mean(ev)
@@ -529,15 +536,16 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         except Exception as e:
             out.setdefault("eval_errors", {})[name] = str(e)
 
-    if len(pred_map) < 2 or len(model_ics) < 2:
+    if set(model_ics) != set(pred_map):
+        # Weights must cover every live member; a partial map would be refused online.
         out["ok"] = True
         out["skipped"] = True
-        out["reason"] = "insufficient_model_ics"
+        out["reason"] = "incomplete_model_ics"
         out["model_ics"] = model_ics
         return out
 
     # Use live ensemble contract (norm / ema_span / prior weights) as baseline
-    from app.services.production.train_ensemble import _ensemble_blend_params, combine_ensemble
+    from app.services.production.train_ensemble import _atomic_pickle, _atomic_text, combine_ensemble
 
     prev: dict[str, Any] = {}
     if signal_meta_path(cfg).exists():
@@ -545,10 +553,7 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             prev = json.loads(signal_meta_path(cfg).read_text(encoding="utf-8")) or {}
         except Exception:
             prev = {}
-    cfg_norm, cfg_ema, _, _, _, _ = _ensemble_blend_params(cfg)
-    norm = str(prev.get("ensemble_norm") or cfg_norm)
-    ema_span = int(prev.get("ensemble_ema_span") or cfg_ema)
-    base_weights = prev.get("ensemble_weights") if isinstance(prev.get("ensemble_weights"), dict) else None
+    norm, ema_span, base_weights = live_blend(cfg, prev, fitted, pinned_ensemble, sorted(pred_map))
 
     equal = combine_ensemble(pred_map, weights=base_weights, norm=norm, ema_span=ema_span)
     equal_ev = evaluate_recent_window(cfg, equal, lookback_days=lb)
@@ -602,10 +607,8 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     if promote:
         ens_t = filter_pred_tradeable(weighted, cfg)
         out_path = signal_pred_path(cfg)
-        with out_path.open("wb") as f:
-            pickle.dump(weighted, f)
-        with (out_path.parent / "pred_tradeable.pkl").open("wb") as f:
-            pickle.dump(ens_t, f)
+        _atomic_pickle(out_path, weighted)
+        _atomic_pickle(out_path.parent / "pred_tradeable.pkl", ens_t)
         asof = None
         if isinstance(weighted.index, pd.MultiIndex):
             asof = str(pd.Timestamp(weighted.index.get_level_values("datetime").max()).date())
@@ -626,6 +629,8 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             else prev.get("extra_features"),
             "feature_dim_hint": 158 + len(built.get("extra_features") or prev.get("extra_features") or []),
             "signal_path": str(out_path),
+            "models": sorted(pred_map),
+            "fitted_state": fitted,
         }
         for k in (
             "dataset",
@@ -640,7 +645,7 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         ):
             if k in prev and k not in meta:
                 meta[k] = prev[k]
-        signal_meta_path(cfg).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_text(signal_meta_path(cfg), json.dumps(meta, ensure_ascii=False, indent=2))
         dump_json(state_path(cfg, "last_weight_adapt.json"), meta)
         out["decision"] = "published_weighted"
         out["meta"] = meta

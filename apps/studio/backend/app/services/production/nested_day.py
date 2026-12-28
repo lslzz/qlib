@@ -124,25 +124,29 @@ def _signal_for_hf_window(cfg: dict[str, Any], start: str, end: str) -> pd.DataF
     # Keep chronological order
     if train_start >= valid_start:
         train_start = valid_start - pd.Timedelta(days=365)
+    from app.services.production.time_contract import label_future_offsets, provider_calendar, strict_segments
+
     label_expr = cfg["label"]["expression"]
     label_name = cfg["label"].get("name") or "LABEL0"
     market = cfg["market"]["instruments"]
-    handler = Alpha158(
-        instruments=market,
-        start_time=str(train_start.date()),
-        end_time=str(end_ts.date()),
-        fit_start_time=str(train_start.date()),
-        fit_end_time=str(train_end.date()),
-        label=([label_expr], [label_name]),
-    )
-    dataset = DatasetH(
-        handler=handler,
-        segments={
+    segs = strict_segments(
+        provider_calendar(cfg["paths"]["provider_uri"]),
+        {
             "train": (str(train_start.date()), str((valid_start - pd.Timedelta(days=1)).date())),
             "valid": (str(valid_start.date()), str(valid_end.date())),
             "test": (str(start_ts.date()), str(end_ts.date())),
         },
+        max_future=label_future_offsets(label_expr)[1],
+    )["effective"]
+    handler = Alpha158(
+        instruments=market,
+        start_time=segs["train"][0],
+        end_time=str(end_ts.date()),
+        fit_start_time=segs["train"][0],
+        fit_end_time=segs["train"][1],
+        label=([label_expr], [label_name]),
     )
+    dataset = DatasetH(handler=handler, segments={k: tuple(v) for k, v in segs.items()})
     model = LGBModel(
         loss="mse",
         learning_rate=0.05,

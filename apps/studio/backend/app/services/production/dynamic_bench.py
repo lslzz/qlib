@@ -13,6 +13,7 @@ import yaml
 from app.services.production.common import calendar_end, dump_json, ensure_qlib, report_subdir, state_path
 from app.services.production.config import load_pipeline_config
 from app.services.production.time_contract import (
+    TimeContractError,
     assert_tasks_strict,
     enforce_tasks_strict,
     label_future_offsets,
@@ -25,6 +26,22 @@ def _qlib_calendar() -> list[str]:
     from qlib.data import D
 
     return [str(pd.Timestamp(x).date()) for x in D.calendar(freq="day")]
+
+
+def meta_train_cutoff(calendar: list[str], segments: Any, *, max_future: int) -> Any:
+    """MetaDatasetDS puts a task in meta-train when its test end < ``segments``.
+
+    For a date cutoff, move it ``max_future`` sessions earlier so those tasks' labels
+    (test_end + L) stay before the final test start; ratio cutoffs pass through.
+    """
+    if not isinstance(segments, str):
+        return segments
+    import bisect
+
+    idx = bisect.bisect_left(calendar, str(pd.Timestamp(segments).date()))
+    if idx - max_future < 1:
+        raise TimeContractError(f"meta-train cutoff {segments} leaves no session before it")
+    return calendar[idx - max_future]
 
 
 def strict_rolling_mixin(rolling_cls):
@@ -383,7 +400,10 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 
         def _train_meta_model(self, fill_method="max"):
             if not meta["sliding"]:
-                return super()._train_meta_model(fill_method=fill_method)
+                raise TimeContractError(
+                    "ddgda_meta_window=expanding uses upstream trunc_days=1+horizon, one session short of "
+                    "strict i + L < s; set ddgda_meta_window: sliding"
+                )
             # Upstream meta tasks use expanding windows, so every task holds all history since
             # train_start (61 tasks on CSI300 need >35GB). Sliding keeps each task at a fixed size.
             from qlib.contrib.meta.data_selection.dataset import MetaDatasetDS
@@ -417,10 +437,11 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
                 task_copy_func=deepcopy_basic_type,
             )
             task_l = rg(tpl)
-            assert_tasks_strict(_qlib_calendar(), task_l, max_future=int(self.horizon) + 1)
+            cal = _qlib_calendar()
+            assert_tasks_strict(cal, task_l, max_future=int(self.horizon) + 1)
             params = dict(
                 step=self.step,
-                segments=self.segments,
+                segments=meta_train_cutoff(cal, self.segments, max_future=int(self.horizon) + 1),
                 trunc_days=strict_days,
                 hist_step_n=self.hist_step_n,
                 fill_method=fill_method,

@@ -14,6 +14,9 @@ from qlib.contrib.data.loader import Alpha158DL
 class Alpha158Promoted(Alpha158):
     """Alpha158 features + approved extra expressions from factor promotion."""
 
+    # Serializable drops "_" attributes; keep extras so a restored handler can rebuild its config.
+    include_attr = ["_extra_features"]
+
     def __init__(self, *args: Any, extra_features: list[dict[str, Any]] | None = None, **kwargs: Any):
         # Must set before super().__init__ — get_feature_config() runs there.
         object.__setattr__(self, "_extra_features", list(extra_features or []))

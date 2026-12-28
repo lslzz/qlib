@@ -287,23 +287,14 @@ def _model_staging_dir(signal_dir: Path, kind: str) -> Path:
     return p
 
 
-def _promote_model_dir(staging: Path, final: Path, *, replace_all: bool) -> Path | None:
-    """Move trained models from ``staging`` into ``final``; return the backup dir.
+def _promote_model_dir(staging: Path, final: Path) -> Path | None:
+    """Swap the whole ``staging`` dir in as ``final``; return the backup dir.
 
-    With ``replace_all`` the previous ``final`` is kept as one backup under
-    ``<signal_dir>/.model_backups`` so a bad publish can be rolled back by hand.
-    Otherwise only the retrained ``*.pkl`` files replace their namesakes.
+    The previous ``final`` is kept as one backup under ``<signal_dir>/.model_backups``
+    so a bad publish can be rolled back by hand. Members are never merged across
+    runs: a directory always holds one training run with one manifest.
     """
-    from app.services.production.fitted_state import MANIFEST
-
     final.parent.mkdir(parents=True, exist_ok=True)
-    if not replace_all:
-        final.mkdir(parents=True, exist_ok=True)
-        files = [p for p in staging.iterdir() if p.is_file()]
-        for p in sorted(files, key=lambda p: p.name == MANIFEST):
-            os.replace(p, final / p.name)
-        shutil.rmtree(staging, ignore_errors=True)
-        return None
     backup_root = staging.parent.parent / ".model_backups"
     backup_root.mkdir(parents=True, exist_ok=True)
     backup = backup_root / final.relative_to(staging.parent.parent).as_posix().replace("/", "__")
@@ -313,47 +304,6 @@ def _promote_model_dir(staging: Path, final: Path, *, replace_all: bool) -> Path
         os.replace(final, backup)
     os.replace(staging, final)
     return backup if backup.exists() else None
-
-
-def _merge_plan(
-    final: Path,
-    dataset: Any,
-    built: dict[str, Any],
-    label: dict[str, Any],
-    *,
-    partial: bool,
-    publish: bool,
-    ensemble: dict[str, Any],
-) -> tuple[bool, dict[str, dict[str, Any]] | None, dict[str, Any]]:
-    """Decide how a training run lands in ``final``: (replace_all, carried members, ensemble).
-
-    A partial run may only keep previous members that share label, segments and
-    fitted state; otherwise a challenger dir is replaced whole and a live publish
-    is refused, so one directory never mixes incompatible members.
-    """
-    from app.services.production import fitted_state as fs
-
-    if not partial or not final.exists() or not any(final.glob("*.pkl")):
-        return True, None, ensemble
-    try:
-        prev = fs.read_manifest(final)
-    except fs.FittedStateError:
-        prev = None
-    compatible = bool(
-        prev
-        and prev.get("fitted_fingerprint") == fs.fitted_fingerprint(dataset)
-        and (prev.get("label") or {}).get("expression") == label.get("expression")
-        and prev.get("segments") == built.get("segments")
-    )
-    if compatible:
-        assert prev is not None
-        return False, dict(prev.get("members") or {}), dict(prev.get("ensemble") or ensemble)
-    if publish:
-        raise RuntimeError(
-            "refuse partial publish: live models were trained under a different label, "
-            "segments or fitted state; run a full train instead"
-        )
-    return True, None, ensemble
 
 
 def train_and_publish(
@@ -372,6 +322,8 @@ def train_and_publish(
     kind = dataset_kind or caps.get("dataset") or "Alpha158"
     applied = load_applied_lgb_kwargs(cfg)
     want = {n.lower() for n in model_names} if model_names else None
+    if publish and want is not None:
+        raise ValueError("refuse partial publish: live models must come from one full training run")
 
     from qlib.workflow import R
 
@@ -512,7 +464,13 @@ def _train_into_staging(
         norm, ema_span, weight_mode, w_temp, min_w, max_w = _ensemble_blend_params(cfg)
         ens_weights: dict[str, float] | None = None
         valid_metrics: dict[str, dict[str, float]] = {}
-        if weight_mode == "valid_icir" and len(valid_pred_map) >= 2:
+        weight_fallback = None
+        missing_valid = sorted(set(trained) - set(valid_pred_map))
+        if weight_mode == "valid_icir" and len(trained) >= 2 and missing_valid:
+            if publish:
+                raise RuntimeError(f"refuse to publish: no valid predictions for {missing_valid}")
+            weight_fallback = f"equal_weights:no_valid_pred:{missing_valid}"
+        elif weight_mode == "valid_icir" and len(valid_pred_map) >= 2:
             ens_weights, valid_metrics = compute_valid_icir_weights(
                 cfg,
                 dataset,
@@ -531,10 +489,6 @@ def _train_into_staging(
         except Exception:
             run_id = None
 
-    ensemble = {"norm": norm, "ema_span": ema_span, "weight_mode": weight_mode, "weights": ens_weights}
-    replace_all, carried, ensemble = _merge_plan(
-        final_model_dir, dataset, built, cfg["label"], partial=want is not None, publish=publish, ensemble=ensemble
-    )
     manifest = fs.write_manifest(
         model_dir,
         dataset=dataset,
@@ -542,15 +496,14 @@ def _train_into_staging(
         kind=kind,
         built=built,
         label=cfg["label"],
-        ensemble=ensemble,
+        ensemble={"norm": norm, "ema_span": ema_span, "weight_mode": weight_mode, "weights": ens_weights},
         run_id=run_id,
-        carried=carried,
     )
 
     out = signal_pred_path(cfg)
     tag = kind.lower().replace("alpha", "a")
     _atomic_pickle(out.parent / f"pred_{tag}.pkl", ens)
-    backup = _promote_model_dir(model_dir, final_model_dir, replace_all=replace_all)
+    backup = _promote_model_dir(model_dir, final_model_dir)
     if publish:
         _atomic_pickle(out, ens)
         _atomic_pickle(out.parent / "pred_tradeable.pkl", ens_tradeable)
@@ -579,6 +532,7 @@ def _train_into_staging(
         "ensemble_ema_span": ema_span,
         "ensemble_weight_mode": weight_mode,
         "ensemble_weights": ens_weights,
+        "ensemble_weight_fallback": weight_fallback,
         "valid_model_metrics": valid_metrics or None,
         "experiment_name": exp_name,
         "run_id": run_id,
@@ -590,6 +544,7 @@ def _train_into_staging(
         "fitted_state": {
             "mode": "pinned",
             "fingerprint": manifest["fitted_fingerprint"],
+            "members_digest": manifest["members_digest"],
             "feature_schema_sha256": manifest["feature_schema"]["sha256"],
             "members": sorted(manifest["members"]),
         },
