@@ -8,6 +8,12 @@
 #   daily_cn_data_update.sh --data-only
 #   daily_cn_data_update.sh --skip-qrun
 #   daily_cn_data_update.sh --skip-challenger  # evolve without full retrain
+#   daily_cn_data_update.sh --retry-release    # off-peak retry: install a new release only
+#   daily_cn_data_update.sh --allow-sina-patch # opt-in interim patch (vwap estimated, amount NaN)
+#
+# Release download is resumable; the tarball is validated + audited out-of-place before
+# an atomic swap. Freshness status: $STATE_DIR/data_update_status.json.
+# Optional alert webhook (Feishu/WeCom text): QLIB_DATA_ALERT_WEBHOOK_URL.
 set -euo pipefail
 
 QLIB_ROOT="${QLIB_ROOT:-/data/ai/qlib}"
@@ -28,14 +34,18 @@ DATA_ONLY=0
 SKIP_QRUN=0
 SKIP_CHALLENGER=0
 SKIP_GITHUB=0
+RETRY_RELEASE=0
+ALLOW_SINA=0
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=1 ;;
     --data-only|--skip-qrun) DATA_ONLY=1; SKIP_QRUN=1 ;;
     --skip-challenger) SKIP_CHALLENGER=1 ;;
     --skip-github) SKIP_GITHUB=1 ;;
+    --retry-release) RETRY_RELEASE=1; SKIP_CHALLENGER=1 ;;
+    --allow-sina-patch) ALLOW_SINA=1 ;;
     -h|--help)
-      sed -n '2,14p' "$0"
+      sed -n '2,20p' "$0"
       exit 0
       ;;
     *)
@@ -104,26 +114,49 @@ fetch_json() {
   return 1
 }
 
+# Resumable: the .part file survives failures so the next run (or off-peak retry)
+# continues where it stopped instead of restarting a ~580MB transfer.
 download_file() {
   local url="$1" out="$2"
+  local part="${out}.part"
   local mirrors=(
     "$url"
     "https://ghfast.top/${url}"
     "https://mirror.ghproxy.com/${url}"
   )
-  local m
+  local m rc
   for m in "${mirrors[@]}"; do
-    log "download try: $m" >&2
-    if curl -fsSL --retry 1 --retry-delay 2 --connect-timeout 15 \
-      --speed-time 30 --speed-limit 204800 --max-time 600 -o "$out" "$m"; then
-      if [[ -s "$out" ]]; then
-        printf '%s\n' "$m"
-        return 0
-      fi
+    log "download try: $m (resume from $(stat -c %s "$part" 2>/dev/null || echo 0) bytes)" >&2
+    rc=0
+    curl -fsSL -C - --retry 5 --retry-delay 10 --retry-all-errors --connect-timeout 20 \
+      --speed-time 120 --speed-limit 10240 --max-time "${QLIB_DOWNLOAD_MAX_TIME:-3600}" \
+      -o "$part" "$m" || rc=$?
+    if [[ "$rc" -eq 0 && -s "$part" ]]; then
+      mv -f "$part" "$out"
+      printf '%s\n' "$m"
+      return 0
     fi
-    rm -f "$out"
+    log "download rc=$rc via $m" >&2
+    # 33: server refuses byte ranges -> the partial file is useless for this source.
+    [[ "$rc" -eq 33 ]] && rm -f "$part"
   done
   return 1
+}
+
+STATUS_FILE="$STATE_DIR/data_update_status.json"
+set_status() {
+  "$VENV/bin/python" "$QLIB_ROOT/apps/studio/scripts/cn_data_release_install.py" status \
+    --file "$STATUS_FILE" "$@" >/dev/null || log "WARN: cannot write $STATUS_FILE"
+}
+
+alert() {
+  local msg="[qlib cn_data] $*"
+  log "ALERT: $msg"
+  [[ -n "${QLIB_DATA_ALERT_WEBHOOK_URL:-}" ]] || return 0
+  local body
+  body="$("$VENV/bin/python" -c 'import json,sys; m=sys.argv[1]; print(json.dumps({"msg_type":"text","content":{"text":m},"msgtype":"text","text":{"content":m}}, ensure_ascii=False))' "$msg")"
+  curl -fsS -m 15 -H 'Content-Type: application/json' -d "$body" "$QLIB_DATA_ALERT_WEBHOOK_URL" >/dev/null \
+    || log "WARN: alert webhook failed"
 }
 
 patch_yaml_end() {
@@ -151,10 +184,13 @@ else:
 PY
 }
 
-log "==== daily cn_data update start ===="
+RUN_MODE="daily"
+[[ "$RETRY_RELEASE" -eq 1 ]] && RUN_MODE="retry"
+log "==== daily cn_data update start (mode=$RUN_MODE) ===="
 PREV=""
 [[ -f "$STATE_FILE" ]] && PREV="$(cat "$STATE_FILE")"
 DATA_UPDATED=0
+RELEASE_ERROR=""
 CAL_END=""
 [[ -f "$CN_DATA/calendars/day.txt" ]] && CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
 
@@ -164,7 +200,19 @@ else
   API_URL="https://api.github.com/repos/chenditc/investment_data/releases/latest"
   REL_JSON="$WORKDIR/latest_release.json"
   if ! SRC="$(fetch_json "$API_URL" "$REL_JSON")"; then
-    log "WARN: cannot fetch latest release metadata; fallback to Sina incremental patch"
+    # API is rate-limited for anonymous callers; the HTML redirect is not.
+    REDIRECT="$(curl -fsS -o /dev/null -w '%{redirect_url}' --max-time 30 \
+      "https://github.com/chenditc/investment_data/releases/latest" 2>/dev/null || true)"
+    if [[ "$REDIRECT" =~ /releases/tag/([0-9]{4}-[0-9]{2}-[0-9]{2})$ ]]; then
+      RTAG="${BASH_REMATCH[1]}"
+      printf '{"tag_name":"%s","assets":[{"name":"qlib_bin.tar.gz","browser_download_url":"https://github.com/chenditc/investment_data/releases/download/%s/qlib_bin.tar.gz"}]}\n' \
+        "$RTAG" "$RTAG" > "$REL_JSON"
+      SRC="$REDIRECT"
+    fi
+  fi
+  if [[ -z "${SRC:-}" ]]; then
+    log "WARN: cannot fetch latest release metadata"
+    RELEASE_ERROR="metadata_unavailable"
   else
     log "release metadata from: $SRC"
     TAG="$("$VENV/bin/python" - <<'PY' "$REL_JSON"
@@ -190,56 +238,48 @@ PY
     else
       TAR="$WORKDIR/qlib_bin_${TAG}.tar.gz"
       rm -f "$TAR"
+      # Drop partial downloads of superseded tags; keep this tag's .part for resume.
+      find "$WORKDIR" -maxdepth 1 -name 'qlib_bin_*.tar.gz.part' ! -name "qlib_bin_${TAG}.tar.gz.part" -delete 2>/dev/null || true
       if ! DL_SRC="$(download_file "$ASSET_URL" "$TAR")"; then
-        log "WARN: download failed for $ASSET_URL; fallback to Sina incremental patch"
-        rm -f "$TAR"
+        log "WARN: download failed for $ASSET_URL (partial kept for resume)"
+        RELEASE_ERROR="download_failed:$TAG"
       elif ! gzip -t "$TAR" 2>/dev/null; then
-        log "WARN: archive is not valid gzip; fallback to Sina incremental patch"
+        log "WARN: archive is not valid gzip; discarded"
         rm -f "$TAR"
+        RELEASE_ERROR="corrupt_archive:$TAG"
       else
         log "downloaded via $DL_SRC size=$(du -h "$TAR" | awk '{print $1}')"
-        TS="$(date '+%Y%m%d_%H%M%S')"
-        BAK=""
-        if [[ -d "$CN_DATA" ]]; then
-          BAK="$DATA_ROOT/cn_data.bak_$TS"
-          log "backup $CN_DATA -> $BAK"
-          mv "$CN_DATA" "$BAK"
+        MIN_END_ARGS=()
+        if [[ -f "$STATE_DIR/last_intraday_patch" && -f "$STATE_DIR/last_release_calendar_end" ]]; then
+          MIN_END_ARGS=(--min-calendar-end "$(tr -d '[:space:]' < "$STATE_DIR/last_release_calendar_end")")
         fi
-        mkdir -p "$CN_DATA"
-        log "extract into $CN_DATA"
-        tar -zxf "$TAR" -C "$CN_DATA" --strip-components=1
-
-        if [[ ! -f "$CN_DATA/calendars/day.txt" ]]; then
-          log "ERROR: extract missing calendars/day.txt; restoring backup"
-          rm -rf "$CN_DATA"
-          [[ -n "$BAK" ]] && mv "$BAK" "$CN_DATA"
-          exit 1
+        INSTALL_RC=0
+        INSTALL_OUT="$("$VENV/bin/python" "$QLIB_ROOT/apps/studio/scripts/cn_data_release_install.py" install \
+          --tar "$TAR" --cn-data "$CN_DATA" --keep "$KEEP_BACKUPS" \
+          --min-codes "${QLIB_RELEASE_MIN_CODES:-1000}" "${MIN_END_ARGS[@]}")" || INSTALL_RC=$?
+        log "install rc=$INSTALL_RC $INSTALL_OUT"
+        if [[ "$INSTALL_RC" -ne 0 ]]; then
+          RELEASE_ERROR="release_rejected:$TAG"
+        else
+          CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
+          log "calendar_end=$CAL_END"
+          DATA_UPDATED=1
+          patch_yaml_end "$QRUN_YAML" "$CAL_END"
+          patch_yaml_end "$STUDIO_YAML" "$CAL_END"
+          echo "$TAG" > "$STATE_FILE"
+          echo "$CAL_END" > "$STATE_DIR/last_release_calendar_end"
+          rm -f "$STATE_DIR/last_intraday_patch"
+          log "state updated: tag=$TAG"
+          find "$WORKDIR" -maxdepth 1 -name 'qlib_bin_*.tar.gz' ! -name "qlib_bin_${TAG}.tar.gz" -delete 2>/dev/null || true
         fi
-
-        CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
-        log "calendar_end=$CAL_END"
-        DATA_UPDATED=1
-
-        # prune old backups
-        mapfile -t OLD_BAKS < <(ls -1dt "$DATA_ROOT"/cn_data.bak_* 2>/dev/null || true)
-        if ((${#OLD_BAKS[@]} > KEEP_BACKUPS)); then
-          for ((i=KEEP_BACKUPS; i<${#OLD_BAKS[@]}; i++)); do
-            log "prune backup ${OLD_BAKS[$i]}"
-            rm -rf "${OLD_BAKS[$i]}"
-          done
-        fi
-
-        patch_yaml_end "$QRUN_YAML" "$CAL_END"
-        patch_yaml_end "$STUDIO_YAML" "$CAL_END"
-
-        echo "$TAG" > "$STATE_FILE"
-        log "state updated: tag=$TAG"
-
-        # keep last downloaded tar only for current tag
-        find "$WORKDIR" -maxdepth 1 -name 'qlib_bin_*.tar.gz' ! -name "qlib_bin_${TAG}.tar.gz" -delete 2>/dev/null || true
       fi
     fi
   fi
+fi
+
+if [[ "$RETRY_RELEASE" -eq 1 && "$DATA_UPDATED" -eq 0 ]]; then
+  log "==== retry-release: no new release installed (${RELEASE_ERROR:-up_to_date}); exit ===="
+  exit 0
 fi
 
 # Interim patch when official release lags (weekdays). Catch up day-by-day up to yesterday
@@ -258,8 +298,26 @@ print(d.isoformat())
 PY
 )"
 fi
-if [[ "$DOW" -le 5 && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" ]]; then
-  log "calendar_end=$CAL_END < patch_until=$PATCH_UNTIL; try sina scaled patch + dump_update"
+# Releases normally trail by one session; only a lag beyond that is "stale".
+LAG_FLOOR="$("$VENV/bin/python" - "$PATCH_UNTIL" <<'PY'
+import sys
+from datetime import date, timedelta
+d = date.fromisoformat(sys.argv[1]) - timedelta(days=1)
+while d.weekday() >= 5:
+    d -= timedelta(days=1)
+print(d.isoformat())
+PY
+)"
+if [[ "$DOW" -le 5 && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" && "$ALLOW_SINA" -eq 0 ]]; then
+  if [[ "$CAL_END" < "$LAG_FLOOR" ]]; then
+    set_status status=stale reason="${RELEASE_ERROR:-release_lag}" calendar_end="$CAL_END" expected="$PATCH_UNTIL" tag="$(cat "$STATE_FILE" 2>/dev/null || true)"
+    alert "数据停更：calendar_end=$CAL_END，期望 $PATCH_UNTIL，原因 ${RELEASE_ERROR:-release_lag}；未做 Sina 补丁（需要时加 --allow-sina-patch）"
+  else
+    set_status status=lagging reason="${RELEASE_ERROR:-release_lag}" calendar_end="$CAL_END" expected="$PATCH_UNTIL" tag="$(cat "$STATE_FILE" 2>/dev/null || true)"
+    log "calendar_end=$CAL_END trails $PATCH_UNTIL by one session (normal release lag); no interim patch"
+  fi
+elif [[ "$DOW" -le 5 && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" ]]; then
+  log "calendar_end=$CAL_END < patch_until=$PATCH_UNTIL; --allow-sina-patch: sina scaled patch + dump_update"
   PATCH_OK=0
   # Limit catch-up loops to avoid runaway (max 5 trading days).
   for _i in 1 2 3 4 5; do
@@ -294,6 +352,9 @@ if [[ "$DOW" -le 5 && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" ]]; then
   if [[ "$PATCH_OK" -eq 0 ]]; then
     log "WARN: interim patch did not advance calendar; continue with calendar_end=$CAL_END"
   fi
+  set_status status=interim_patched reason="${RELEASE_ERROR:-release_lag}" calendar_end="$CAL_END" expected="$PATCH_UNTIL" estimated_fields=vwap missing_fields=amount
+elif [[ -n "$CAL_END" && ! "$CAL_END" < "$PATCH_UNTIL" ]] || [[ "$DOW" -gt 5 ]]; then
+  set_status status=ok calendar_end="$CAL_END" tag="$(cat "$STATE_FILE" 2>/dev/null || true)" release_error="$RELEASE_ERROR"
 fi
 
 # Align csi*/all instrument ends with calendar (avoid stale prediction pool).
