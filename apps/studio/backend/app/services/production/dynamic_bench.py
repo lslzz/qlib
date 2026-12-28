@@ -12,6 +12,38 @@ import yaml
 
 from app.services.production.common import calendar_end, dump_json, ensure_qlib, report_subdir, state_path
 from app.services.production.config import load_pipeline_config
+from app.services.production.time_contract import (
+    assert_tasks_strict,
+    enforce_tasks_strict,
+    label_future_offsets,
+    provider_calendar,
+    strict_segments,
+)
+
+
+def _qlib_calendar() -> list[str]:
+    from qlib.data import D
+
+    return [str(pd.Timestamp(x).date()) for x in D.calendar(freq="day")]
+
+
+def strict_rolling_mixin(rolling_cls):
+    """Rolling subclass whose task list satisfies the strict label contract.
+
+    qlib Rolling labels are ``Ref($close, -(h+1)) / Ref($close, -1) - 1`` and it truncates
+    with ``h+1`` relative to test only; trim every adjacent segment to ``h+1`` sessions
+    of look-ahead plus one, then verify each task.
+    """
+
+    class _StrictRollingTasks(rolling_cls):  # type: ignore[misc,valid-type]
+        def get_task_list(self):
+            task_l = super().get_task_list()
+            self.time_contract = enforce_tasks_strict(
+                _qlib_calendar(), task_l, max_future=int(self.horizon) + 1
+            )
+            return task_l
+
+    return _StrictRollingTasks
 
 
 def harvest_rolling_pred(cfg: dict[str, Any], exp_name: str, *, dest_name: str) -> dict[str, Any]:
@@ -79,6 +111,13 @@ def _write_rolling_conf(cfg: dict[str, Any], end: str, *, model: str = "linear")
         test = [test[0], test[1]]
     # handler end_time should cover the configured test end (not always calendar last)
     handler_end = max(str(end), str(test[1]))
+    contract = strict_segments(
+        provider_calendar(cfg["paths"]["provider_uri"]),
+        {"train": segs["train"], "valid": segs["valid"], "test": test},
+        max_future=label_future_offsets(cfg["label"]["expression"])[1],
+    )
+    segs = {k: list(v) for k, v in contract["effective"].items()}
+    test = segs["test"]
 
     if model == "lgb":
         from app.services.production.hyperparam import load_applied_lgb_kwargs
@@ -174,7 +213,7 @@ class _StudioRolling:
 
     @staticmethod
     def make(base_cls, **kwargs):
-        class _R(base_cls):  # type: ignore[misc,valid-type]
+        class _R(strict_rolling_mixin(base_cls)):  # type: ignore[misc,valid-type]
             def basic_task(self, enable_handler_cache=False):
                 return super().basic_task(enable_handler_cache=False)
 
@@ -219,6 +258,7 @@ def run_rolling_baseline(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "rolling_exp": rolling_exp,
         "step": step,
         "horizon": horizon,
+        "time_contract": getattr(runner, "time_contract", None),
         "model": model,
         "calendar_end": end,
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -302,8 +342,17 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
 
-    class StudioDDGDA(DDGDA):
+    from qlib.contrib.rolling.base import Rolling
+
+    # MRO: StudioDDGDA -> DDGDA -> strict mixin -> Rolling, so DDGDA's meta inference
+    # consumes already-strict base tasks.
+    class StudioDDGDA(DDGDA, strict_rolling_mixin(Rolling)):
         """Unique InternalData exp name; skip completed dump stages on resume."""
+
+        def get_task_list(self):
+            task_l = super().get_task_list()
+            assert_tasks_strict(_qlib_calendar(), task_l, max_future=int(self.horizon) + 1)
+            return task_l
 
         def _dump_meta_ipt(self):
             import pickle
@@ -359,17 +408,20 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
                     },
                 },
             }
+            # Label looks h+1 sessions ahead; strict i + L < s needs L + 1 = h + 2.
+            strict_days = int(self.horizon) + 2
             rg = RollingGen(
                 step=self.step,
                 rtype=RollingGen.ROLL_SD,
-                trunc_days=1 + self.horizon,
+                trunc_days=strict_days,
                 task_copy_func=deepcopy_basic_type,
             )
             task_l = rg(tpl)
+            assert_tasks_strict(_qlib_calendar(), task_l, max_future=int(self.horizon) + 1)
             params = dict(
                 step=self.step,
                 segments=self.segments,
-                trunc_days=1 + self.horizon,
+                trunc_days=strict_days,
                 hist_step_n=self.hist_step_n,
                 fill_method=fill_method,
             )
@@ -420,6 +472,7 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "harvested": harvested,
         "step": step,
         "horizon": horizon,
+        "time_contract": getattr(runner, "time_contract", None),
         "calendar_end": end,
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }

@@ -162,8 +162,12 @@ def compute_valid_icir_weights(
     temperature: float = 0.05,
     min_weight: float = 0.05,
     max_weight: float = 0.35,
+    valid_segment: list[str] | tuple[str, str] | None = None,
 ) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
-    """Compute strictly out-of-sample model weights from valid-segment eval-universe main-board ICIR."""
+    """Compute strictly out-of-sample model weights from valid-segment eval-universe main-board ICIR.
+
+    ``valid_segment``: the effective (label-truncated) valid window the dataset used.
+    """
     names = list(valid_pred_map.keys())
     if not names:
         return {}, {}
@@ -171,7 +175,7 @@ def compute_valid_icir_weights(
         from qlib.data import D
 
         segs = cfg.get("segments") or {}
-        v_start, v_end = segs.get("valid", ["2024-01-01", "2024-12-31"])
+        v_start, v_end = valid_segment or segs.get("valid", ["2024-01-01", "2024-12-31"])
         eval_insts = D.instruments(cfg["market"]["instruments"])
         lbl = D.features(eval_insts, [cfg["label"]["expression"]], start_time=v_start, end_time=v_end)
         lbl.columns = ["score"]
@@ -465,6 +469,7 @@ def _train_into_staging(
                 temperature=w_temp,
                 min_weight=min_w,
                 max_weight=max_w,
+                valid_segment=(built.get("segments") or {}).get("valid"),
             )
         ens = combine_ensemble(pred_map, weights=ens_weights, norm=norm, ema_span=ema_span)
         ens_tradeable = filter_pred_tradeable(ens, cfg)
@@ -496,6 +501,8 @@ def _train_into_staging(
         "extra_features": built.get("extra_features") or [],
         "instruments": built.get("instruments"),
         "label": cfg["label"],
+        "segments": built.get("segments"),
+        "time_contract": built.get("time_contract"),
         "publish": publish,
         "lgb_kwargs_applied": applied or None,
         "trained_models": trained,

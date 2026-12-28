@@ -15,6 +15,13 @@ import pandas as pd
 
 from app.services.production.common import dump_json, ensure_qlib, report_subdir, state_path
 from app.services.production.config import load_pipeline_config, signal_meta_path, signal_pred_path
+from app.services.production.time_contract import (
+    PROTOCOL,
+    label_future_offsets,
+    provider_calendar,
+    strict_segments,
+    strict_trunc_days,
+)
 from app.services.production.universe import filter_pred_tradeable
 
 
@@ -35,8 +42,14 @@ def _build_rolling_task(cfg: dict[str, Any], end: str) -> dict[str, Any]:
         test = (test_start[0], end)
     else:
         test = (test_start, end)
-    handler_start = train[0]
     label_expr = cfg["label"]["expression"]
+    contract = strict_segments(
+        provider_calendar(cfg["paths"]["provider_uri"]),
+        {"train": train, "valid": valid, "test": test},
+        max_future=label_future_offsets(label_expr)[1],
+    )
+    train, valid, test = (tuple(contract["effective"][k]) for k in ("train", "valid", "test"))
+    handler_start = train[0]
     label_name = cfg["label"].get("name") or "LABEL0"
     market = (cfg.get("market") or {}).get("train_instruments") or cfg["market"]["instruments"]
     lgb_kwargs = {
@@ -115,14 +128,26 @@ def _make_manager(cfg: dict[str, Any], end: str):
     rolling_step = int(caps.get("rolling_step") or 40)
     exp_name = caps.get("experiment_name") or "studio_rolling_online"
     task = _build_rolling_task(cfg, end)
+    # The template is already strict train->valid->test; RollingGen shifts segments by whole
+    # sessions, and trunc_days re-guards valid/train against each new test window.
     strategy = RollingStrategy(
         exp_name,
         task,
-        RollingGen(step=rolling_step, rtype=RollingGen.ROLL_SD),
+        RollingGen(
+            step=rolling_step,
+            rtype=RollingGen.ROLL_SD,
+            trunc_days=strict_trunc_days(cfg["label"]["expression"]),
+        ),
         trusted=True,
     )
     trainer = TrainerR(experiment_name=exp_name)
-    return OnlineManager([strategy], trainer=trainer), exp_name, rolling_step, task
+    manager = OnlineManager([strategy], trainer=trainer)
+    manager.studio_time_contract = _manager_contract_id(cfg)
+    return manager, exp_name, rolling_step, task
+
+
+def _manager_contract_id(cfg: dict[str, Any]) -> dict[str, str]:
+    return {"protocol": PROTOCOL, "label": str(cfg["label"]["expression"])}
 
 
 def first_train(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -174,6 +199,22 @@ def routine(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     if not path.exists():
         return first_train(cfg)
     manager = OnlineManager.load(str(path))
+    found = getattr(manager, "studio_time_contract", None)
+    expected = _manager_contract_id(cfg)
+    if found != expected:
+        # Rolling tasks derive from the pickled strategy's template/RollingGen, so a manager
+        # built under another label or protocol would keep generating leaky windows.
+        out = {
+            "ok": False,
+            "action": "routine",
+            "error": "time_contract_mismatch: rebuild with rolling-online mode=first",
+            "manager_path": str(path),
+            "found_contract": found,
+            "expected_contract": expected,
+            "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        dump_json(state_path(cfg, "last_rolling_online.json"), out)
+        return out
     manager.routine()
     prepare_error = None
     signals = manager.get_signals()

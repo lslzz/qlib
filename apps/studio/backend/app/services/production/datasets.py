@@ -28,6 +28,11 @@ def build_handler_dataset(
     from app.services.production.common import calendar_end, ensure_qlib
     from app.services.production.factor_promote import load_extra_features, signal_meta_extra_names
     from app.services.production.handlers import Alpha158Promoted
+    from app.services.production.time_contract import (
+        label_future_offsets,
+        provider_calendar,
+        strict_segments,
+    )
 
     ensure_qlib(cfg)
     end = end or calendar_end(cfg["paths"]["provider_uri"])
@@ -40,7 +45,16 @@ def build_handler_dataset(
     )
     label_expr = cfg["label"]["expression"]
     label_name = cfg["label"].get("name") or "LABEL0"
-    segs = cfg["segments"]
+    contract = strict_segments(
+        provider_calendar(cfg["paths"]["provider_uri"]),
+        {
+            "train": cfg["segments"]["train"],
+            "valid": cfg["segments"]["valid"],
+            "test": (cfg["segments"]["test_start"], end),
+        },
+        max_future=label_future_offsets(label_expr)[1],
+    )
+    segs = contract["effective"]
     handler_start = segs["train"][0]
     names = extra_names
     if names is None and align_signal_meta:
@@ -82,11 +96,7 @@ def build_handler_dataset(
         )
     dataset = DatasetH(
         handler=handler,
-        segments={
-            "train": tuple(segs["train"]),
-            "valid": tuple(segs["valid"]),
-            "test": (segs["test_start"], end),
-        },
+        segments={k: tuple(v) for k, v in segs.items()},
     )
     return {
         "dataset": dataset,
@@ -94,11 +104,8 @@ def build_handler_dataset(
         "end": end,
         "instruments": market,
         "extra_features": [e["name"] for e in extras] if kind_name == "Alpha158Promoted" else [],
-        "segments": {
-            "train": list(segs["train"]),
-            "valid": list(segs["valid"]),
-            "test": [segs["test_start"], end],
-        },
+        "segments": {k: list(v) for k, v in segs.items()},
+        "time_contract": {k: v for k, v in contract.items() if k != "effective"},
     }
 
 
