@@ -15,8 +15,7 @@ from app.services.production.config import load_pipeline_config, signal_meta_pat
 from app.services.production.evolve import (
     _evo_cfg,
     _ic_mean,
-    evaluate_recent_window,
-    gate_promote,
+    gate_pair,
     snapshot_champion,
 )
 from app.services.production.universe import filter_pred_tradeable
@@ -98,7 +97,11 @@ def run_signal_challengers(
     names: list[str] | None = None,
     promote: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate available challenger preds; promote the best gated winner."""
+    """Gate available challenger preds against the champion on common mature samples.
+
+    Only a sole compared candidate can be promoted; when several are compared on the
+    same window, the best one is reported as ``research_only``.
+    """
     cfg = cfg or load_pipeline_config()
     evo = _evo_cfg(cfg)
     seed = seed_rolling_candidate(cfg)
@@ -109,7 +112,6 @@ def run_signal_challengers(
     }
     try:
         champ = _load_pred(signal_pred_path(cfg))
-        champ_ev = evaluate_recent_window(cfg, champ)
         champ_asof = _pred_asof(champ)
         out["champion_asof"] = champ_asof
     except Exception as e:
@@ -119,6 +121,7 @@ def run_signal_challengers(
 
     wanted = set(names) if names else None
     ranked: list[tuple[str, float, pd.DataFrame, dict[str, Any], str]] = []
+    n_compared = 0
     for name, path in _candidate_paths(cfg).items():
         if wanted is not None and name not in wanted:
             continue
@@ -138,18 +141,28 @@ def run_signal_challengers(
                             "gate_reason": f"stale:{asof}<{champ_asof}"})
                 out["candidates"][name] = row
                 continue
-            ev = evaluate_recent_window(cfg, pred)
-            promote_ok, reason = gate_promote(champ_ev, ev, evo)
+            g = gate_pair(cfg, champ, pred, evo)
+            short = g["short"]
+            ev = short.get("challenger") or {}
+            promote_ok, reason = g["promote"], g["reason"]
             ic = _ic_mean(ev)
-            row.update({"eval": ev, "promote": promote_ok, "gate_reason": reason, "ic": ic})
+            row.update({"eval": ev, "champion_eval": short.get("champion"), "promote": promote_ok,
+                        "gate_reason": reason, "ic": ic,
+                        "comparison": {k: short.get(k) for k in ("status", "range", "coverage")}})
+            n_compared += 1
             if promote_ok and ic is not None:
                 ranked.append((name, float(ic), pred, ev, reason))
         except Exception as e:
             row["error"] = str(e)
         out["candidates"][name] = row
 
-    out["champion_eval"] = champ_ev
-    if promote and ranked:
+    out["n_compared"] = n_compared
+    if promote and ranked and n_compared > 1:
+        # Picking the best of several candidates on one window is selection, not validation.
+        out["decision"] = "research_only"
+        out["research_winner"] = max(ranked, key=lambda x: x[1])[0]
+        out["gate_reason"] = f"selected_among_{n_compared}_candidates_on_same_window"
+    elif promote and ranked:
         ranked.sort(key=lambda x: x[1], reverse=True)
         winner, ic, pred, ev, reason = ranked[0]
         snapshot_champion(cfg)

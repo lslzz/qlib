@@ -61,7 +61,7 @@ def test_combine_ensemble_ema_is_strictly_causal():
 
 
 def test_gate_promote_short_window_and_multi_horizon_rules():
-    from app.services.production.evolve import _softmax, gate_promote
+    from app.services.production.evolve import gate_promote
 
     evo = {
         "promote_min_ic_lift": 0.001,
@@ -97,12 +97,6 @@ def test_gate_promote_short_window_and_multi_horizon_rules():
     )
     assert ok_rej is False
     assert reason_rej.startswith("reject:")
-
-    # 4) Low-temperature softmax separates stronger ICIR model meaningfully
-    w_sharp = _softmax(np.array([0.40, 0.25]), temperature=0.03)
-    w_flat = _softmax(np.array([0.40, 0.25]), temperature=8.0)
-    assert w_sharp[0] > 0.95
-    assert abs(w_flat[0] - 0.5) < 0.02
 
 
 def test_factor_promote_skips_parked_and_lookahead(tmp_path: Path):

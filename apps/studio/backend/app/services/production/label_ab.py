@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import pickle
-import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from app.services.production.common import dump_json, state_path
-from app.services.production.config import DEFAULT_CONFIG, load_pipeline_config
+from app.services.production.config import load_pipeline_config
 from app.services.production.evaluate import evaluate_pred_frame, recent_window_bounds
-from app.services.production.evolve import _evo_cfg, _ic_mean, gate_promote
+from app.services.production.evolve import _evo_cfg, _ic_mean, gate_pair
 from app.services.production.train_ensemble import train_and_publish
 
 
@@ -41,7 +40,6 @@ def _cfg_with_label(cfg: dict[str, Any], label: dict[str, Any]) -> dict[str, Any
 def run_label_ab(
     cfg: dict[str, Any] | None = None,
     *,
-    promote: bool = True,
     instruments: str | None = None,
 ) -> dict[str, Any]:
     cfg = cfg or load_pipeline_config()
@@ -54,6 +52,8 @@ def run_label_ab(
         "rows": [],
     }
     trained: list[dict[str, Any]] = []
+    preds: dict[int, Any] = {}
+    econ_cfg = _cfg_with_label(cfg, common)
     for spec in labels:
         row: dict[str, Any] = {"label": spec}
         try:
@@ -70,7 +70,6 @@ def run_label_ab(
                 pred = pickle.load(f)
             if hasattr(pred, "to_frame") and not hasattr(pred, "columns"):
                 pred = pred.to_frame(name="score")
-            econ_cfg = _cfg_with_label(cfg, common)
             start, end = recent_window_bounds(
                 econ_cfg, pred, lookback_days=int(evo.get("lookback_days") or 40)
             )
@@ -84,6 +83,7 @@ def run_label_ab(
                     "hit_rate": ((ev.get("topk_main_board") or {}).get("hit_rate")),
                 }
             )
+            preds[id(row)] = pred
             trained.append(row)
         except Exception as e:
             row["ok"] = False
@@ -103,18 +103,15 @@ def run_label_ab(
     winner = ranked[0] if ranked else None
     out["winner"] = None if winner is None else winner.get("label")
     decision = "kept_label"
-    if promote and winner and current and winner is not current:
-        ok, reason = gate_promote(
-            current.get("econ_eval") or {},
-            winner.get("econ_eval") or {},
-            evo,
-        )
+    if winner and current and winner is not current:
+        # The winner was picked among several labels on this same window, so this is a
+        # research finding; switching the production label needs a later, unseen window.
+        g = gate_pair(econ_cfg, preds[id(current)], preds[id(winner)], evo)
+        ok, reason = g["promote"], g["reason"]
         out["gate_reason"] = reason
-        if ok:
-            _write_label(cfg, winner["label"])
-            decision = "promoted_label"
-        else:
-            decision = "rejected_label"
+        out["comparison"] = {k: g["short"].get(k) for k in ("status", "reason", "range", "coverage")}
+        out["evidence"] = f"research:selected_among_{len(ranked)}_labels_on_same_window"
+        decision = "research_winner" if ok else "rejected_label"
     elif winner and current and winner is current:
         decision = "current_label_best"
     out["decision"] = decision
@@ -123,22 +120,3 @@ def run_label_ab(
     dump_json(state_path(cfg, "last_label_ab.json"), out)
     return out
 
-
-def _write_label(cfg: dict[str, Any], label: dict[str, Any]) -> None:
-    path = DEFAULT_CONFIG
-    block = (
-        "label:\n"
-        f'  expression: "{label["expression"]}"\n'
-        f"  horizon_days: {int(label.get('horizon_days') or 5)}\n"
-        f'  name: "{label.get("name") or "LABEL0"}"\n'
-    )
-    text = path.read_text(encoding="utf-8")
-    text2, n = re.subn(r"(?ms)^label:\n(?:[ \t].*\n)+", block + "\n", text, count=1)
-    if n != 1:
-        raise RuntimeError("failed to rewrite pipeline.yaml label block")
-    path.write_text(text2, encoding="utf-8")
-    cfg["label"] = {
-        "expression": label["expression"],
-        "horizon_days": int(label.get("horizon_days") or 5),
-        "name": label.get("name") or "LABEL0",
-    }

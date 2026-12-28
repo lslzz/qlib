@@ -227,6 +227,27 @@ def test_missing_valid_prediction_refuses_publish_and_challenger_falls_back(env,
     assert meta["ensemble_weight_fallback"].startswith("equal_weights:no_valid_pred")
 
 
+def test_untrustworthy_valid_weights_refuse_publish_and_challenger_records_reason(env, monkeypatch):
+    from app.services.production.evaluation_contract import InsufficientSample
+
+    signals, _, make_cfg = env
+
+    def _thin(*a, **k):
+        raise InsufficientSample("a: only 3 valid days with >=20 labeled names")
+
+    monkeypatch.setattr(te, "compute_valid_icir_weights", _thin)
+    cfg = make_cfg("Good", "Good")
+    cfg["ensemble"]["weight_mode"] = "valid_icir"
+    before = _live(signals)
+    with pytest.raises(RuntimeError, match="refuse to publish without valid weights"):
+        te.train_and_publish(cfg)
+    assert _live(signals) == before
+
+    meta = te.train_and_publish(cfg, publish=False)
+    assert meta["ensemble_weights"] is None
+    assert meta["ensemble_weight_fallback"] == "equal_weights:a: only 3 valid days with >=20 labeled names"
+
+
 def test_manifest_rejects_weights_that_do_not_cover_members(tmp_path):
     from app.services.production import fitted_state as fs
 

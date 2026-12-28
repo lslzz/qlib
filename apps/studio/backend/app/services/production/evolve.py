@@ -31,6 +31,14 @@ from app.services.production.evaluate import (
     evaluate_pred_frame,
     recent_window_bounds,
 )
+from app.services.production.evaluation_contract import (
+    InsufficientSample,
+    capped_weights,
+    compare_on_common_sample,
+    mature_window,
+    pred_dates,
+    threshold,
+)
 from app.services.production.universe import filter_pred_tradeable
 
 
@@ -161,35 +169,25 @@ def keep_stronger_champion(cfg: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "skipped": True, "reason": "no_snapshot_or_signal"}
 
     evo = _evo_cfg(cfg)
-    long_lb = int(evo.get("long_lookback_days") or 252)
     live = _load_pred_any(signal_pred_path(cfg))
     champ = _load_pred_any(snap_pred_path)
-    live_ev = evaluate_recent_window(cfg, live)
-    champ_ev = evaluate_recent_window(cfg, champ)
-    live_long_ev = evaluate_recent_window(cfg, live, lookback_days=long_lb)
-    champ_long_ev = evaluate_recent_window(cfg, champ, lookback_days=long_lb)
-    live_ic = _ic_mean(live_ev)
-    champ_ic = _ic_mean(champ_ev)
-    out: dict[str, Any] = {
-        "live_eval": {"ic_main_board": (live_ev or {}).get("ic_main_board"), "range": (live_ev or {}).get("range")},
-        "champion_eval": {"ic_main_board": (champ_ev or {}).get("ic_main_board"), "range": (champ_ev or {}).get("range")},
-        "live_ic": live_ic,
-        "champion_ic": champ_ic,
-    }
-    if live_ic is None or champ_ic is None:
-        out.update({"ok": True, "decision": "keep_live", "reason": "ic_missing"})
-        return out
     # Keep live if equal/better (0 lift tolerance for identical champion) or beats via multi-horizon gate.
     keep_evo = dict(evo)
     keep_evo["promote_min_ic_lift"] = 0.0
     keep_evo["promote_min_icir_lift"] = -0.005
-    ok_keep, keep_reason = gate_promote(
-        champ_ev,
-        live_ev,
-        keep_evo,
-        champion_long_ev=champ_long_ev,
-        challenger_long_ev=live_long_ev,
-    )
+    g = gate_pair(cfg, champ, live, keep_evo)
+    short = g["short"]
+    out: dict[str, Any] = {
+        "comparison": {k: short.get(k) for k in ("status", "reason", "range", "coverage")},
+        "live_eval": {"ic_main_board": (short.get("challenger") or {}).get("ic_main_board")},
+        "champion_eval": {"ic_main_board": (short.get("champion") or {}).get("ic_main_board")},
+        "live_ic": _ic_mean(short.get("challenger") or {}),
+        "champion_ic": _ic_mean(short.get("champion") or {}),
+    }
+    ok_keep, keep_reason = g["promote"], g["reason"]
+    if not ok_keep and keep_reason.startswith("pending:"):
+        out.update({"ok": True, "decision": "keep_live", "reason": keep_reason})
+        return out
     if ok_keep:
         snapshot_champion(cfg)  # live became the new champion
         out.update({"ok": True, "decision": "keep_live", "reason": keep_reason})
@@ -292,8 +290,39 @@ def evaluate_recent_window(
     lb = int(lookback_days or evo.get("lookback_days") or 40)
     if pred is None:
         pred = _load_pred_any(signal_pred_path(cfg))
-    start, end = recent_window_bounds(cfg, pred, lookback_days=lb)
+    try:
+        start, end = recent_window_bounds(cfg, pred, lookback_days=lb)
+    except InsufficientSample as e:
+        return {"status": "pending", "reason": f"insufficient_sample:{e}", "ic_main_board": None}
     return evaluate_pred_frame(cfg, pred, start=start, end=end)
+
+
+def gate_pair(
+    cfg: dict[str, Any],
+    champion: pd.DataFrame,
+    challenger: pd.DataFrame,
+    evo: dict[str, Any],
+    *,
+    lookback_days: int | None = None,
+    long_lookback_days: int | None = None,
+) -> dict[str, Any]:
+    """Gate a challenger against the champion on common mature samples (short + long window)."""
+    lb = int(lookback_days or evo.get("lookback_days") or 40)
+    long_lb = int(long_lookback_days or evo.get("long_lookback_days") or 252)
+    min_cov = threshold(evo, "min_common_coverage", 0.9)
+    short = compare_on_common_sample(cfg, champion, challenger, lookback_days=lb, min_coverage=min_cov)
+    if short["status"] != "ok":
+        return {"promote": False, "reason": f"pending:{short['reason']}", "short": short, "long": None}
+    long = compare_on_common_sample(cfg, champion, challenger, lookback_days=long_lb, min_coverage=min_cov)
+    long_ok = long["status"] == "ok"
+    promote, reason = gate_promote(
+        short["champion"],
+        short["challenger"],
+        evo,
+        champion_long_ev=long["champion"] if long_ok else None,
+        challenger_long_ev=long["challenger"] if long_ok else None,
+    )
+    return {"promote": promote, "reason": reason, "short": short, "long": long}
 
 
 def _ic_mean(ev: dict[str, Any]) -> float | None:
@@ -347,32 +376,28 @@ def gate_promote(
 ) -> tuple[bool, str]:
     c_ic, n_ic = _ic_mean(champion_ev), _ic_mean(challenger_ev)
     c_ir, n_ir = _icir(champion_ev), _icir(challenger_ev)
+    # Missing evidence is never a win: no auto-accept when the champion cannot be scored.
     if n_ic is None:
-        return False, "challenger_ic_missing"
+        return False, "pending:challenger_ic_missing"
     if c_ic is None:
-        return True, "champion_ic_missing_accept"
-    min_lift = float(evo.get("promote_min_ic_lift") or 0.0)
-    min_ir = float(evo.get("promote_min_icir_lift") or -1.0)
+        return False, "pending:champion_ic_missing"
+    if c_ir is None or n_ir is None:
+        return False, "pending:icir_undefined"
+    min_lift = threshold(evo, "promote_min_ic_lift", 0.0)
+    min_ir = threshold(evo, "promote_min_icir_lift", -1.0)
     ic_ok = n_ic >= c_ic + min_lift
-    ir_ok = True if (c_ir is None or n_ir is None) else (n_ir >= c_ir + min_ir)
+    ir_ok = n_ir >= c_ir + min_ir
     if ic_ok and ir_ok:
-        return True, f"ic_lift={n_ic - c_ic:.6f};icir_delta={(0 if c_ir is None or n_ir is None else n_ir - c_ir):.6f}"
+        return True, f"ic_lift={n_ic - c_ic:.6f};icir_delta={n_ir - c_ir:.6f}"
 
     # Multi-horizon stability gate: prevents noisy 40d luck from locking in an inferior champion
     # when challenger beats BOTH 1-year ICIR and recent ICIR decisively without losing 1-year IC.
     if champion_long_ev is not None and challenger_long_ev is not None:
         cl_ic, nl_ic = _ic_mean(champion_long_ev), _ic_mean(challenger_long_ev)
         cl_ir, nl_ir = _icir(champion_long_ev), _icir(challenger_long_ev)
-        long_ir_lift = float(evo.get("promote_long_icir_lift") or 0.02)
-        long_max_ic_drop = float(evo.get("promote_long_max_ic_drop") or 0.003)
-        if (
-            cl_ic is not None
-            and nl_ic is not None
-            and cl_ir is not None
-            and nl_ir is not None
-            and c_ir is not None
-            and n_ir is not None
-        ):
+        long_ir_lift = threshold(evo, "promote_long_icir_lift", 0.02)
+        long_max_ic_drop = threshold(evo, "promote_long_max_ic_drop", 0.003)
+        if cl_ic is not None and nl_ic is not None and cl_ir is not None and nl_ir is not None:
             long_ir_ok = (nl_ir - cl_ir) >= long_ir_lift
             long_ic_ok = (nl_ic - cl_ic) >= -long_max_ic_drop
             short_ir_ok = (n_ir - c_ir) >= long_ir_lift
@@ -402,15 +427,12 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
         out["skipped"] = True
         return out
 
-    long_lb = int(evo.get("long_lookback_days") or 252)
-    # Evaluate current champion on both recent & 1-year windows before mutating.
+    # Freeze the champion signal before training; both sides are scored later on common samples.
     try:
         champ_pred = _load_pred_any(signal_pred_path(cfg))
-        champ_ev = evaluate_recent_window(cfg, champ_pred)
-        champ_long_ev = evaluate_recent_window(cfg, champ_pred, lookback_days=long_lb)
     except Exception as e:
         out["ok"] = False
-        out["error"] = f"champion_eval_failed:{e}"
+        out["error"] = f"champion_load_failed:{e}"
         return out
 
     snap = snapshot_champion(cfg)
@@ -440,8 +462,7 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
             "publish": False,
         }
         chal_pred = _load_pred_any(chal_pred_path)
-        chal_ev = evaluate_recent_window(cfg, chal_pred)
-        chal_long_ev = evaluate_recent_window(cfg, chal_pred, lookback_days=long_lb)
+        g = gate_pair(cfg, champ_pred, chal_pred, evo)
     except Exception as e:
         restore_champion(cfg)
         out["ok"] = False
@@ -449,17 +470,13 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
         out["restored"] = True
         return out
 
-    promote, gate_reason = gate_promote(
-        champ_ev,
-        chal_ev,
-        evo,
-        champion_long_ev=champ_long_ev,
-        challenger_long_ev=chal_long_ev,
-    )
-    out["champion_eval"] = champ_ev
-    out["challenger_eval"] = chal_ev
-    out["champion_long_eval"] = champ_long_ev
-    out["challenger_long_eval"] = chal_long_ev
+    promote, gate_reason = g["promote"], g["reason"]
+    short, long = g["short"], g["long"] or {}
+    out["comparison"] = {k: short.get(k) for k in ("status", "reason", "range", "coverage")}
+    out["champion_eval"] = short.get("champion")
+    out["challenger_eval"] = short.get("challenger")
+    out["champion_long_eval"] = long.get("champion")
+    out["challenger_long_eval"] = long.get("challenger")
     out["promote"] = promote
     out["gate_reason"] = gate_reason
     if promote:
@@ -477,19 +494,9 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
     return out
 
 
-def _softmax(xs: np.ndarray, temperature: float) -> np.ndarray:
-    t = max(float(temperature), 1e-6)
-    z = xs / t
-    z = z - np.max(z)
-    e = np.exp(z)
-    s = e.sum()
-    if s <= 0:
-        return np.ones_like(xs) / len(xs)
-    return e / s
-
-
 def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Reweight saved models by recent IC; publish only if gated lift vs equal-weight."""
+    """Reweight live members by ICIR on a selection window; publish only if the new
+    weights beat the current ones on a later, unseen validation window."""
     cfg = cfg or load_pipeline_config()
     evo = _evo_cfg(cfg)
     out: dict[str, Any] = {
@@ -522,11 +529,20 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     model_ics: dict[str, float] = {}
     model_icirs: dict[str, float] = {}
     lb = int(evo.get("lookback_days") or 40)
-    long_lb = int(evo.get("long_lookback_days") or 252)
+    val_days = int(evo.get("adapt_validation_days") or 20)
 
+    # Select weights on mature dates *before* the validation window, then judge them only
+    # on the later validation window they never saw.
+    dates = pred_dates(next(iter(pred_map.values())))
+    try:
+        sel_start, sel_end, _ = mature_window(cfg, dates, lookback_days=lb, skip_last=val_days)
+    except InsufficientSample as e:
+        out.update({"ok": True, "skipped": True, "reason": f"insufficient_selection_window:{e}"})
+        return out
+    out["selection_window"] = {"start": sel_start, "end": sel_end}
     for name, pred in pred_map.items():
         try:
-            ev = evaluate_recent_window(cfg, pred, lookback_days=lb)
+            ev = evaluate_pred_frame(cfg, pred, start=sel_start, end=sel_end)
             ic = _ic_mean(ev)
             ir = _icir(ev)
             if ic is not None:
@@ -536,16 +552,22 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         except Exception as e:
             out.setdefault("eval_errors", {})[name] = str(e)
 
-    if set(model_ics) != set(pred_map):
+    if set(model_ics) != set(pred_map) or set(model_icirs) != set(pred_map):
         # Weights must cover every live member; a partial map would be refused online.
         out["ok"] = True
         out["skipped"] = True
         out["reason"] = "incomplete_model_ics"
         out["model_ics"] = model_ics
+        out["model_icirs"] = model_icirs
         return out
 
     # Use live ensemble contract (norm / ema_span / prior weights) as baseline
-    from app.services.production.train_ensemble import _atomic_pickle, _atomic_text, combine_ensemble
+    from app.services.production.train_ensemble import (
+        _atomic_pickle,
+        _atomic_text,
+        _ensemble_blend_params,
+        combine_ensemble,
+    )
 
     prev: dict[str, Any] = {}
     if signal_meta_path(cfg).exists():
@@ -555,40 +577,37 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             prev = {}
     norm, ema_span, base_weights = live_blend(cfg, prev, fitted, pinned_ensemble, sorted(pred_map))
 
-    equal = combine_ensemble(pred_map, weights=base_weights, norm=norm, ema_span=ema_span)
-    equal_ev = evaluate_recent_window(cfg, equal, lookback_days=lb)
-    equal_long_ev = evaluate_recent_window(cfg, equal, lookback_days=long_lb)
-
-    names = list(model_ics.keys())
-    # Weight by ICIR (properly scaled for softmax temperature ~0.03); fallback to IC if missing.
-    scores = np.array([model_icirs.get(n, model_ics[n]) for n in names], dtype=float)
-    scores_pos = np.maximum(scores, 0.0)
-    if float(scores_pos.sum()) <= 1e-12:
-        out["ok"] = True
-        out["skipped"] = True
-        out["reason"] = "all_model_ic_nonpositive"
-        out["model_ics"] = model_ics
-        out["model_icirs"] = model_icirs
+    if sum(max(v, 0.0) for v in model_icirs.values()) <= 1e-12:
+        out.update({"ok": True, "skipped": True, "reason": "all_model_icir_nonpositive",
+                    "model_ics": model_ics, "model_icirs": model_icirs})
         return out
-    temp = float(evo.get("adapt_temperature") or 0.03)
-    weights = _softmax(scores_pos, temp)
-    weight_map = {n: round(float(w), 6) for n, w in zip(names, weights)}
+    _, _, _, _, min_w, max_w = _ensemble_blend_params(cfg)
+    try:
+        weight_map = capped_weights(
+            model_icirs,
+            temperature=float(evo.get("adapt_temperature") or 0.03),
+            min_weight=min_w,
+            max_weight=max_w,
+        )
+    except ValueError as e:
+        out.update({"ok": True, "skipped": True, "reason": f"weight_constraints:{e}"})
+        return out
 
+    base = combine_ensemble(pred_map, weights=base_weights, norm=norm, ema_span=ema_span)
     weighted = combine_ensemble(pred_map, weights=weight_map, norm=norm, ema_span=ema_span)
-    weighted_ev = evaluate_recent_window(cfg, weighted, lookback_days=lb)
-    weighted_long_ev = evaluate_recent_window(cfg, weighted, lookback_days=long_lb)
-
-    promote, gate_reason = gate_promote(
-        equal_ev,
-        weighted_ev,
-        {
-            "promote_min_ic_lift": float(evo.get("adapt_min_ic_lift") or 0.0005),
-            "promote_min_icir_lift": float(evo.get("promote_min_icir_lift") or -0.02),
-            "promote_long_icir_lift": float(evo.get("promote_long_icir_lift") or 0.02),
-            "promote_long_max_ic_drop": float(evo.get("promote_long_max_ic_drop") or 0.003),
-        },
-        champion_long_ev=equal_long_ev,
-        challenger_long_ev=weighted_long_ev,
+    one_over_n = combine_ensemble(pred_map, weights=None, norm=norm, ema_span=ema_span)
+    adapt_gate = {
+        "promote_min_ic_lift": threshold(evo, "adapt_min_ic_lift", 0.0005),
+        "promote_min_icir_lift": threshold(evo, "promote_min_icir_lift", -0.02),
+    }
+    validation = compare_on_common_sample(cfg, base, weighted, lookback_days=val_days, min_coverage=1.0)
+    if validation["status"] != "ok":
+        promote, gate_reason = False, f"pending:{validation['reason']}"
+    else:
+        promote, gate_reason = gate_promote(validation["champion"], validation["challenger"], adapt_gate)
+    vr = validation.get("range") or {}
+    equal_ev = (
+        evaluate_pred_frame(cfg, one_over_n, start=vr["start"], end=vr["end"]) if vr else None
     )
     out.update(
         {
@@ -596,10 +615,13 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "model_ics": model_ics,
             "model_icirs": model_icirs,
             "weights": weight_map,
+            "weight_bounds": [min_w, max_w],
             "ensemble_norm": norm,
             "ensemble_ema_span": ema_span,
+            "validation_window": vr or None,
+            "base_eval": validation.get("champion"),
+            "weighted_eval": validation.get("challenger"),
             "equal_eval": equal_ev,
-            "weighted_eval": weighted_ev,
             "promote": promote,
             "gate_reason": gate_reason,
         }
@@ -650,7 +672,7 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         out["decision"] = "published_weighted"
         out["meta"] = meta
     else:
-        out["decision"] = "kept_equal_weight"
+        out["decision"] = "kept_current_weights"
     out["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return out
 

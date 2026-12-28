@@ -287,6 +287,7 @@ def _adapt_env(tmp_path, provider, monkeypatch, *, fail_eval_for: int | None = N
     from app.services.production import evolve
 
     cfg = {**_online_cfg(tmp_path, provider), "evolve": {"enabled": True}}
+    cfg["ensemble"] = {**cfg["ensemble"], "min_model_weight": 0.05, "max_model_weight": 0.9}
     signals = Path(cfg["paths"]["signal_dir"])
     Path(cfg["paths"]["state_dir"]).mkdir(parents=True)
     _train_dir(signals / "models", names=("linear", "ridge"))
@@ -294,15 +295,20 @@ def _adapt_env(tmp_path, provider, monkeypatch, *, fail_eval_for: int | None = N
     monkeypatch.setattr(evolve, "filter_pred_tradeable", lambda pred, cfg: pred)
     monkeypatch.setattr(evolve, "ensure_qlib", lambda cfg: None)
     monkeypatch.setattr(evolve, "gate_promote", lambda *a, **k: (True, "test"))
-    calls = {"n": 0}
+    calls = {"n": 0, "windows": []}
 
-    def _eval(cfg, pred, lookback_days=40):
+    def _eval(cfg, pred, start=None, end=None, **_k):
         calls["n"] += 1
+        calls["windows"].append((start, end))
         if fail_eval_for is not None and calls["n"] == fail_eval_for:
             raise RuntimeError("eval boom")
         return {"ic_main_board": {"ic_mean": 0.05, "icir": 1.0 if calls["n"] == 1 else 0.2}}
 
-    monkeypatch.setattr(evolve, "evaluate_recent_window", _eval)
+    from app.services.production import evaluate as evaluate_mod
+
+    monkeypatch.setattr(evolve, "evaluate_pred_frame", _eval)
+    monkeypatch.setattr(evaluate_mod, "evaluate_pred_frame", _eval)
+    cfg["calls"] = calls
     online.update_online_pred(cfg)
     return evolve, cfg, signals
 
@@ -311,6 +317,10 @@ def test_adapted_weights_cover_all_members_and_survive_next_online_update(provid
     evolve, cfg, signals = _adapt_env(tmp_path, provider, monkeypatch)
     out = evolve.adapt_ensemble_weights(cfg)
     assert out["decision"] == "published_weighted"
+    sel, val = out["selection_window"], out["validation_window"]
+    assert sel["end"] < val["start"]
+    assert all(end <= sel["end"] for _, end in cfg["calls"]["windows"][:2])
+    assert all(start >= val["start"] for start, _ in cfg["calls"]["windows"][2:])
     adapted = out["weights"]
     assert set(adapted) == {"linear", "ridge"} and adapted["linear"] > adapted["ridge"]
     meta = json.loads((signals / "pred_latest.meta.json").read_text())

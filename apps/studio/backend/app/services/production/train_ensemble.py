@@ -20,6 +20,11 @@ import pandas as pd
 from app.services.production.common import ensure_qlib
 from app.services.production.config import load_pipeline_config, signal_meta_path, signal_pred_path
 from app.services.production.datasets import build_handler_dataset, predict_to_frame
+from app.services.production.evaluation_contract import (
+    InsufficientSample,
+    capped_weights,
+    threshold,
+)
 from app.services.production.hyperparam import load_applied_lgb_kwargs
 from app.services.production.universe import filter_pred_tradeable
 
@@ -151,8 +156,8 @@ def _ensemble_blend_params(cfg: dict[str, Any]) -> tuple[str, int, str, float, f
         ens_cfg.get("weight_mode") or ("valid_icir" if "valid_icir" in method else "equal")
     ).lower()
     temp = float(ens_cfg.get("weight_temperature") or 0.05)
-    min_w = float(ens_cfg.get("min_model_weight") or 0.05)
-    max_w = float(ens_cfg.get("max_model_weight") or 0.35)
+    min_w = threshold(ens_cfg, "min_model_weight", 0.05)
+    max_w = threshold(ens_cfg, "max_model_weight", 0.35)
     return norm, ema_span, weight_mode, temp, min_w, max_w
 
 
@@ -169,6 +174,9 @@ def compute_valid_icir_weights(
     """Compute strictly out-of-sample model weights from valid-segment eval-universe main-board ICIR.
 
     ``valid_segment``: the effective (label-truncated) valid window the dataset used.
+    Raises ``InsufficientSample`` (labels unreadable, a member with too few days, no
+    positive ICIR) or ``ValueError`` (bounds infeasible) rather than defaulting to
+    equal or zero-IC weights.
     """
     names = list(valid_pred_map.keys())
     if not names:
@@ -189,9 +197,8 @@ def compute_valid_icir_weights(
             y_s = y_df.iloc[:, 0] if isinstance(y_df, pd.DataFrame) else y_df
             lbl_df = y_s.rename("score").to_frame()
             lbl_mb = filter_pred_tradeable(lbl_df, cfg)["score"].unstack(level="instrument").sort_index()
-        except Exception:
-            eq = {n: 1.0 / len(names) for n in names}
-            return eq, {}
+        except Exception as e:
+            raise InsufficientSample(f"valid labels unavailable: {e}") from e
 
     metrics: dict[str, dict[str, float]] = {}
     icirs: list[float] = []
@@ -203,9 +210,7 @@ def compute_valid_icir_weights(
         keep = (a.notna() & b.notna()).sum(axis=1) >= 20
         a, b = a[keep], b[keep]
         if len(a) < 10:
-            metrics[n] = {"ic": 0.0, "icir": 0.0, "rank_ic": 0.0, "rank_icir": 0.0, "n_days": int(len(a))}
-            icirs.append(0.0)
-            continue
+            raise InsufficientSample(f"{n}: only {len(a)} valid days with >=20 labeled names")
         am = a.where(b.notna())
         bm = b.where(a.notna())
         ac = am.sub(am.mean(axis=1), axis=0)
@@ -234,21 +239,13 @@ def compute_valid_icir_weights(
         }
         icirs.append(max(icir, 0.0))
 
-    arr = np.array(icirs, dtype=float)
-    if float(arr.sum()) <= 1e-12:
-        eq = {n: 1.0 / len(names) for n in names}
-        return eq, metrics
-    t = max(float(temperature), 1e-4)
-    z = (arr - np.max(arr)) / t
-    e = np.exp(z)
-    w = e / e.sum()
-    lo = float(min_weight) if (min_weight > 0 and min_weight * len(names) < 1.0) else 0.0
-    hi = float(max_weight) if (max_weight > 0 and max_weight * len(names) > 1.0) else 1.0
-    if lo > 0.0 or hi < 1.0:
-        for _ in range(12):
-            w = np.clip(w, lo, hi)
-            w = w / w.sum()
-    return {n: round(float(v), 6) for n, v in zip(names, w)}, metrics
+    if sum(icirs) <= 1e-12:
+        raise InsufficientSample(f"no member has positive valid ICIR: {metrics}")
+    weights = capped_weights(
+        dict(zip(names, icirs)), temperature=max(float(temperature), 1e-4),
+        min_weight=min_weight, max_weight=max_weight,
+    )
+    return weights, metrics
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -471,15 +468,20 @@ def _train_into_staging(
                 raise RuntimeError(f"refuse to publish: no valid predictions for {missing_valid}")
             weight_fallback = f"equal_weights:no_valid_pred:{missing_valid}"
         elif weight_mode == "valid_icir" and len(valid_pred_map) >= 2:
-            ens_weights, valid_metrics = compute_valid_icir_weights(
-                cfg,
-                dataset,
-                valid_pred_map,
-                temperature=w_temp,
-                min_weight=min_w,
-                max_weight=max_w,
-                valid_segment=(built.get("segments") or {}).get("valid"),
-            )
+            try:
+                ens_weights, valid_metrics = compute_valid_icir_weights(
+                    cfg,
+                    dataset,
+                    valid_pred_map,
+                    temperature=w_temp,
+                    min_weight=min_w,
+                    max_weight=max_w,
+                    valid_segment=(built.get("segments") or {}).get("valid"),
+                )
+            except ValueError as e:
+                if publish:
+                    raise RuntimeError(f"refuse to publish without valid weights: {e}") from e
+                weight_fallback = f"equal_weights:{e}"
         ens = combine_ensemble(pred_map, weights=ens_weights, norm=norm, ema_span=ema_span)
         ens_tradeable = filter_pred_tradeable(ens, cfg)
         R.save_objects(**{"pred.pkl": ens, "pred_tradeable.pkl": ens_tradeable})

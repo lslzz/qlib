@@ -65,8 +65,9 @@ def compute_ic_metrics(pred: pd.DataFrame, label: pd.Series) -> dict[str, Any]:
         if s.empty:
             return None, None
         mean = float(s.mean())
-        std = float(s.std(ddof=0)) or 1e-12
-        return mean, mean / std
+        std = float(s.std(ddof=0))
+        # One day or a constant IC series has no dispersion: ICIR is undefined, not huge.
+        return mean, (mean / std if len(s) >= 2 and std > 1e-12 else None)
 
     ic_mean, icir = _summ(ics)
     ric_mean, ricir = _summ(rics)
@@ -104,6 +105,7 @@ def topk_hit_rate(
         "days": days,
         "hit_days": hits,
         "hit_rate": None if days == 0 else round(hits / days, 4),
+        "definition": "share of dates whose TopK mean label > 0 (not a per-stock hit or trade win rate)",
         "universe": "tradeable_main_board",
     }
 
@@ -114,19 +116,14 @@ def recent_window_bounds(
     *,
     lookback_days: int = 40,
 ) -> tuple[str, str]:
-    """Labeled window ending before incomplete forward-return horizon."""
-    horizon = int((cfg.get("label") or {}).get("horizon_days") or 5)
-    if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
-        dts = pd.DatetimeIndex(pred.index.get_level_values("datetime").unique()).sort_values()
-    else:
-        raise ValueError("pred needs MultiIndex datetime")
-    if len(dts) == 0:
-        raise ValueError("empty pred datetime")
-    # Drop last `horizon` days — labels use future closes and are NaN there.
-    usable = dts[:-horizon] if len(dts) > horizon else dts
-    end = usable[-1]
-    start = usable[max(0, len(usable) - lookback_days)]
-    return str(pd.Timestamp(start).date()), str(pd.Timestamp(end).date())
+    """Last ``lookback_days`` pred dates whose label has matured on the provider calendar.
+
+    Raises ``InsufficientSample`` instead of falling back to immature dates.
+    """
+    from app.services.production.evaluation_contract import mature_window, pred_dates
+
+    start, end, _ = mature_window(cfg, pred_dates(pred), lookback_days=lookback_days)
+    return start, end
 
 
 def evaluate_pred_frame(
@@ -191,6 +188,7 @@ def run_accuracy_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
       - recent_252 / recent_40: rolling labeled lookbacks (official-style stability)
     """
     from app.services.production.common import dump_json, state_path
+    from app.services.production.evaluation_contract import label_horizon, last_mature_date
 
     cfg = cfg or load_pipeline_config()
     pred = _load_pred(cfg)
@@ -228,6 +226,7 @@ def run_accuracy_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "trained_models": signal_meta.get("trained_models"),
         },
         "windows": {},
+        "maturity": {"label_horizon_sessions": label_horizon(cfg), "last_mature_date": last_mature_date(cfg)},
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     for name, (start, end) in windows.items():

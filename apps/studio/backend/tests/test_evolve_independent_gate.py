@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import json
+import pickle
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.services.production import challengers as ch
+from app.services.production import evolve
+from app.services.production import label_ab
+
+RET5 = "Ref($close, -5) / Ref($close, -1) - 1"
+CAL = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-01-05", periods=60)]
+INSTS = [f"SH60{i:04d}" for i in range(10)]
+
+
+def _pred(seed: int = 0, dates=CAL) -> pd.DataFrame:
+    idx = pd.MultiIndex.from_product([pd.to_datetime(list(dates)), INSTS], names=["datetime", "instrument"])
+    return pd.DataFrame({"score": np.random.default_rng(seed).normal(size=len(idx))}, index=idx)
+
+
+def _dump(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(pickle.dumps(obj))
+
+
+@pytest.fixture()
+def cfg(tmp_path):
+    root = tmp_path / "cn_data"
+    (root / "calendars").mkdir(parents=True)
+    (root / "calendars" / "day.txt").write_text("\n".join(CAL) + "\n", encoding="utf-8")
+    signals, state = tmp_path / "signals", tmp_path / "state"
+    signals.mkdir()
+    state.mkdir()
+    _dump(signals / "pred_latest.pkl", _pred(0))
+    return {
+        "paths": {"provider_uri": str(root), "signal_dir": str(signals), "state_dir": str(state),
+                  "report_dir": str(tmp_path / "reports")},
+        "label": {"expression": RET5, "name": "RET5"},
+        "evolve": {"enabled": True},
+    }
+
+
+def _ev(ic, ir=0.5):
+    return {"ic_main_board": {"ic_mean": ic, "icir": ir}}
+
+
+def test_gate_pair_scores_both_sides_on_the_same_mature_sample(cfg, monkeypatch):
+    from app.services.production import evaluate as evaluate_mod
+
+    seen = []
+
+    def _eval(cfg, pred, start=None, end=None):
+        seen.append((len(pred), start, end))
+        return _ev(0.02 + 0.01 * (len(seen) % 2 == 0))
+
+    monkeypatch.setattr(evaluate_mod, "evaluate_pred_frame", _eval)
+    g = evolve.gate_pair(cfg, _pred(0), _pred(1), {"lookback_days": 20, "long_lookback_days": 40})
+    assert g["promote"] is True
+    assert g["short"]["range"] == {"start": CAL[-25], "end": CAL[-6], "n_days": 20}
+    assert g["long"]["range"]["end"] == CAL[-6]
+    assert seen[0] == seen[1] == (20 * len(INSTS), CAL[-25], CAL[-6])
+
+
+def test_gate_pair_is_pending_without_mature_overlap(cfg, monkeypatch):
+    from app.services.production import evaluate as evaluate_mod
+
+    monkeypatch.setattr(evaluate_mod, "evaluate_pred_frame", lambda *a, **k: pytest.fail("must not evaluate"))
+    g = evolve.gate_pair(cfg, _pred(0), _pred(1, dates=CAL[-4:]), {})
+    assert g["promote"] is False and g["reason"].startswith("pending:insufficient_sample")
+
+
+def _challenger_env(cfg, monkeypatch, passing: set[str]):
+    signals = Path(cfg["paths"]["signal_dir"])
+    for i, name in enumerate(("pred_a360.pkl", "pred_rolling_lgb.pkl")):
+        _dump(signals / name, _pred(10 + i))
+    published = []
+
+    def _gate(_cfg, champion, challenger, _evo):
+        key = "alpha360" if challenger.equals(ch._load_pred(signals / "pred_a360.pkl")) else "rolling_lgb"
+        ok = key in passing
+        return {"promote": ok, "reason": "test_pass" if ok else "reject:test", "long": None,
+                "short": {"status": "ok", "champion": _ev(0.01), "challenger": _ev(0.03 if ok else 0.0)}}
+
+    monkeypatch.setattr(ch, "gate_pair", _gate)
+    monkeypatch.setattr(ch, "_publish_pred", lambda cfg, pred, source: published.append(source) or {"source": source})
+    monkeypatch.setattr(ch, "snapshot_champion", lambda cfg: None)
+    return published
+
+
+def test_best_of_several_challengers_on_one_window_is_research_only(cfg, monkeypatch):
+    published = _challenger_env(cfg, monkeypatch, passing={"alpha360", "rolling_lgb"})
+    out = ch.run_signal_challengers(cfg, names=["alpha360", "rolling_lgb"])
+    assert out["n_compared"] == 2
+    assert out["decision"] == "research_only" and out["research_winner"] in {"alpha360", "rolling_lgb"}
+    assert published == []
+    assert "winner" not in out
+
+
+def test_sole_compared_challenger_can_be_promoted(cfg, monkeypatch):
+    published = _challenger_env(cfg, monkeypatch, passing={"alpha360"})
+    out = ch.run_signal_challengers(cfg, names=["alpha360"])
+    assert out["n_compared"] == 1 and out["decision"] == "promoted"
+    assert published == ["alpha360"]
+
+
+def test_label_ab_never_rewrites_the_production_label(cfg, monkeypatch):
+    signals = Path(cfg["paths"]["signal_dir"])
+    ics = {"RET1": 0.01, "RET5": 0.02, "RET20": 0.05}
+    current = {}
+
+    def _train(cfg, *, label, **_k):
+        current["name"] = label["name"]
+        _dump(signals / "pred_a158.pkl", _pred(hash(label["name"]) % 1000))
+        return {"asof": CAL[-1], "n_rows": 1}
+
+    gates = []
+
+    def _gate(econ_cfg, champion, challenger, evo):
+        gates.append(econ_cfg["label"]["name"])
+        return {"promote": True, "reason": "test_pass", "long": None, "short": {"status": "ok"}}
+
+    monkeypatch.setattr(label_ab, "train_and_publish", _train)
+    monkeypatch.setattr(label_ab, "recent_window_bounds", lambda *a, **k: (CAL[0], CAL[-6]))
+    monkeypatch.setattr(label_ab, "evaluate_pred_frame", lambda *a, **k: _ev(ics[current["name"]]))
+    monkeypatch.setattr(label_ab, "gate_pair", _gate)
+    monkeypatch.setattr(label_ab, "state_path", lambda _c, name: Path(cfg["paths"]["state_dir"]) / name)
+
+    before = json.dumps(cfg, sort_keys=True)
+    out = label_ab.run_label_ab(cfg)
+    assert out["winner"]["name"] == "RET20"
+    assert out["decision"] == "research_winner"
+    assert out["evidence"].startswith("research:selected_among_3_labels")
+    assert gates == ["RET5"]
+    assert json.dumps(cfg, sort_keys=True) == before
+    assert not hasattr(label_ab, "_write_label")
+
+
+def test_champion_guard_keeps_live_when_comparison_is_pending(cfg, monkeypatch):
+    snap = Path(cfg["paths"]["state_dir"]) / "champion_snapshot"
+    _dump(snap / "pred_latest.pkl", _pred(5))
+    monkeypatch.setattr(evolve, "restore_champion", lambda cfg: pytest.fail("must not restore on pending"))
+    monkeypatch.setattr(evolve, "snapshot_champion", lambda cfg: pytest.fail("must not re-snapshot on pending"))
+    monkeypatch.setattr(evolve, "gate_pair", lambda *a, **k: {
+        "promote": False, "reason": "pending:insufficient_sample:x", "long": None,
+        "short": {"status": "pending", "reason": "insufficient_sample:x"}})
+    out = evolve.keep_stronger_champion(cfg)
+    assert out["decision"] == "keep_live" and out["reason"].startswith("pending:")
+
+
+def test_challenger_retrain_gates_against_the_champion_frozen_before_training(cfg, monkeypatch):
+    from app.services.production import train_ensemble as te
+
+    signals = Path(cfg["paths"]["signal_dir"])
+    frozen = pickle.loads((signals / "pred_latest.pkl").read_bytes())
+
+    def _train(cfg, publish=True, **_k):
+        assert publish is False
+        _dump(signals / "pred_latest.pkl", _pred(99))
+        _dump(signals / "pred_a158.pkl", _pred(7))
+        return {"trained_models": ["a"]}
+
+    seen = {}
+
+    def _gate(_cfg, champion, challenger, _evo):
+        seen["champion"], seen["challenger"] = champion, challenger
+        return {"promote": False, "reason": "pending:icir_undefined", "long": None,
+                "short": {"status": "ok", "champion": _ev(0.01, None), "challenger": _ev(0.02)}}
+
+    restored = []
+    monkeypatch.setattr(te, "train_and_publish", _train)
+    monkeypatch.setattr(evolve, "gate_pair", _gate)
+    monkeypatch.setattr(evolve, "snapshot_champion", lambda cfg: {"ok": True})
+    monkeypatch.setattr(evolve, "restore_champion", lambda cfg: restored.append(1) or {"ok": True})
+    out = evolve.run_challenger_retrain(cfg, force=True)
+    assert seen["champion"].equals(frozen)
+    assert seen["challenger"].equals(_pred(7))
+    assert out["decision"] == "kept_champion" and out["gate_reason"] == "pending:icir_undefined"
+    assert restored == [1]
