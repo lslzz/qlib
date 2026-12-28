@@ -93,9 +93,13 @@ def test_prediction_tracker_backfill_t1_t5_and_recomputes_outliers(tmp_path: Pat
     assert "BUY次日" in stats["note"] and "T+1→T+5" in stats["note"]
 
 
-def test_leader_service_weak_tape_preserves_top_model_and_penalizes_extremes(monkeypatch):
+def test_leader_service_weak_tape_preserves_top_model_and_penalizes_extremes(monkeypatch, tmp_path):
     from app.services import leader_service as ls
+    from app.services.production import config as prod_cfg
 
+    meta_path = tmp_path / "pred_latest.meta.json"
+    meta_path.write_text(json.dumps({"asof": "2026-12-17"}), encoding="utf-8")
+    monkeypatch.setattr(prod_cfg, "signal_meta_path", lambda *a, **k: meta_path)
     monkeypatch.setattr(ls, "cache_get", lambda *a, **k: None)
     monkeypatch.setattr(ls, "cache_set", lambda *a, **k: None)
     monkeypatch.setattr(

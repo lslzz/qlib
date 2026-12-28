@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +10,10 @@ import yaml
 
 from app.core.config import PROJECT_ROOT
 
-DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "production" / "pipeline.yaml"
+DEFAULT_CONFIG = Path(
+    os.environ.get("QLIB_STUDIO_PIPELINE_CONFIG")
+    or PROJECT_ROOT / "configs" / "production" / "pipeline.yaml"
+)
 
 
 def load_pipeline_config(path: str | Path | None = None) -> dict[str, Any]:
