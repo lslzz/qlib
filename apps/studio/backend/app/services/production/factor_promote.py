@@ -39,6 +39,27 @@ def load_promoted(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     return data
 
 
+def _promote_caps(cfg: dict[str, Any]) -> dict[str, Any]:
+    return (cfg.get("capabilities") or {}).get("factor_promote") or {}
+
+
+def quarantine_reason(cfg: dict[str, Any], name: str, expression: str) -> str | None:
+    """Why a factor must stay out of new training/promotion, or None.
+
+    ``capabilities.factor_promote.quarantine_fields`` lists provider fields whose
+    recent values failed the data contract (e.g. ``amount``); any expression that
+    reads them is held back. ``quarantine_names`` holds back exact factor names.
+    """
+    caps = _promote_caps(cfg)
+    if name in {str(n).strip() for n in caps.get("quarantine_names") or []}:
+        return "quarantined_name"
+    for field in caps.get("quarantine_fields") or []:
+        token = "$" + str(field).strip().lstrip("$")
+        if re.search(re.escape(token) + r"(?![A-Za-z0-9_])", expression or ""):
+            return f"quarantined_field:{token}"
+    return None
+
+
 def load_extra_features(
     cfg: dict[str, Any] | None = None,
     *,
@@ -46,12 +67,13 @@ def load_extra_features(
 ) -> list[dict[str, str]]:
     """Extras for Alpha158Promoted — empty when promote disabled.
 
-    If ``names`` is provided, only those promoted factors are returned (order
-    preserved). Used to keep predict-time feature dim aligned with models that
-    were trained before newer factors were promoted (e.g. 159 vs 160).
+    If ``names`` is provided, exactly those promoted factors are returned (order
+    preserved) so predict-time features match an already-trained model; a pinned
+    name missing from the registry raises instead of silently shrinking the
+    feature dim. Without ``names`` (new training), quarantined factors are left out.
     """
     cfg = cfg or load_pipeline_config()
-    caps = (cfg.get("capabilities") or {}).get("factor_promote") or {}
+    caps = _promote_caps(cfg)
     if caps.get("enabled") is False:
         return []
     if not caps.get("use_promoted_handler", True):
@@ -66,11 +88,29 @@ def load_extra_features(
             continue
         if allow is not None and name not in allow:
             continue
+        if allow is None and quarantine_reason(cfg, name, expr):
+            continue
         out.append({"name": name, "expression": expr})
     if allow is not None:
-        # Stable order matching the requested names list (skip missing).
         by_name = {e["name"]: e for e in out}
-        out = [by_name[n] for n in names if n in by_name]  # type: ignore[misc]
+        missing = [n for n in names if n not in by_name]  # type: ignore[union-attr]
+        if missing:
+            raise ValueError(f"pinned extra features missing from promoted registry: {missing}")
+        out = [by_name[n] for n in names]  # type: ignore[union-attr]
+    return out
+
+
+def quarantined_factors(cfg: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """Promoted factors currently held back from new training, with reasons."""
+    cfg = cfg or load_pipeline_config()
+    out: list[dict[str, str]] = []
+    for f in load_promoted(cfg).get("factors") or []:
+        if not isinstance(f, dict):
+            continue
+        name, expr = str(f.get("name") or ""), str(f.get("expression") or "")
+        reason = quarantine_reason(cfg, name, expr)
+        if reason:
+            out.append({"name": name, "expression": expr, "reason": reason})
     return out
 
 
@@ -158,7 +198,7 @@ def promote_accepted_factors(
         if name in parked:
             skipped.append({"name": name, "reason": "parked"})
             continue
-        bad = _reject_lookahead(expr)
+        bad = _reject_lookahead(expr) or quarantine_reason(cfg, name, expr)
         if bad:
             skipped.append({"name": name, "reason": bad})
             continue

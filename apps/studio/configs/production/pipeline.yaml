@@ -109,6 +109,9 @@ capabilities:
   factor_promote:   # route 5 → handler (manual)
     enabled: true
     use_promoted_handler: true
+    # Held out of new training/promotion until the provider passes
+    # scripts/audit_cn_data_contract.py (amount unit broken 2026-12-15..25).
+    quarantine_fields: [amount]
 
 # Route 3 / Capability #6: multi-model AverageEnsemble
 ensemble:
