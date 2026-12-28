@@ -142,55 +142,59 @@ def fetch_sina_days(code: str, datalen: int = 30, timeout: float = 10.0) -> list
     return []
 
 
-def last_qlib_close_volume(code: str) -> tuple[float | None, float | None]:
-    fname = _fname(code)
-    close_p = CN_DATA / "features" / fname / "close.day.bin"
-    vol_p = CN_DATA / "features" / fname / "volume.day.bin"
-    if not close_p.exists():
-        return None, None
-    close = np.fromfile(close_p, dtype="<f")
-    vol = np.fromfile(vol_p, dtype="<f") if vol_p.exists() else None
-    if close.size == 0:
-        return None, None
-    return float(close[-1]), float(vol[-1]) if vol is not None and vol.size else None
+ANCHOR_FIELDS = ("close", "volume", "factor", "adjclose")
 
 
-def build_scaled_row(code: str, day: str, prev_day: str) -> dict | None:
+def qlib_value_on(code: str, field: str, cal_idx: int) -> float | None:
+    """Finite positive bin value at exactly calendar index ``cal_idx``, else None."""
+    path = CN_DATA / "features" / _fname(code) / f"{field}.day.bin"
+    if not path.exists():
+        return None
+    arr = np.fromfile(path, dtype="<f")
+    if arr.size < 2:
+        return None
+    pos = cal_idx - int(arr[0]) + 1
+    if pos < 1 or pos >= arr.size:
+        return None
+    val = float(arr[pos])
+    return val if np.isfinite(val) and val > 0 else None
+
+
+def build_scaled_row(code: str, day: str, prev_day: str, prev_idx: int) -> dict | None:
+    """Scale Sina OHLCV onto the Qlib adjusted basis anchored at ``prev_day``.
+
+    Sina day bars carry no amount, so amount is NaN. VWAP stays ``close`` because
+    the live Alpha158 ensemble has no infer-time Fillna (a NaN VWAP0 would blank
+    the linear member for every stock); it is reported as an estimated field.
+    ``factor`` and the ``adjclose/close`` ratio are carried from ``prev_day``,
+    which matches the price scaling when there is no corporate action that day.
+    """
     rows = fetch_sina_days(code)
     by_day = {r["day"]: r for r in rows}
     if day not in by_day or prev_day not in by_day:
         return None
     today = by_day[day]
     yest = by_day[prev_day]
-    if yest["close"] == 0:
+    if yest["close"] <= 0 or yest["volume"] <= 0 or today["close"] <= 0:
         return None
-    q_c, q_v = last_qlib_close_volume(code)
-    if q_c is None or q_c == 0:
+    anchor = {f: qlib_value_on(code, f, prev_idx) for f in ANCHOR_FIELDS}
+    if any(v is None for v in anchor.values()):
         return None
-    scale = q_c / yest["close"]
-    open_ = today["open"] * scale
-    high = today["high"] * scale
-    low = today["low"] * scale
+    scale = anchor["close"] / yest["close"]
     close = today["close"] * scale
-    if q_v is not None and yest["volume"] > 0:
-        volume = q_v * (today["volume"] / yest["volume"])
-    else:
-        volume = today["volume"]
-    amount = close * volume
-    change = today["close"] / yest["close"] - 1.0
     return {
         "symbol": _fname(code),
         "date": day,
-        "open": open_,
-        "high": high,
-        "low": low,
+        "open": today["open"] * scale,
+        "high": today["high"] * scale,
+        "low": today["low"] * scale,
         "close": close,
-        "volume": volume,
-        "amount": amount,
-        "factor": 1.0,
-        "change": change,
-        "adjclose": close,
-        "vwap": close if volume <= 0 else amount / volume,
+        "volume": anchor["volume"] * (today["volume"] / yest["volume"]),
+        "amount": float("nan"),
+        "factor": anchor["factor"],
+        "change": today["close"] / yest["close"] - 1.0,
+        "adjclose": close * (anchor["adjclose"] / anchor["close"]),
+        "vwap": close,
     }
 
 
@@ -249,6 +253,7 @@ def main() -> None:
     if args.day <= cal_end:
         raise SystemExit(f"day {args.day} already in calendar end={cal_end}; rollback first if needed")
     prev_day = cal_end
+    prev_idx = len(cal) - 1
     codes = active_codes(prev_day)
     if args.limit:
         codes = codes[: args.limit]
@@ -258,7 +263,7 @@ def main() -> None:
     fails = 0
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futs = {pool.submit(build_scaled_row, code, args.day, prev_day): code for code in codes}
+        futs = {pool.submit(build_scaled_row, code, args.day, prev_day, prev_idx): code for code in codes}
         done = 0
         for fut in as_completed(futs):
             done += 1
@@ -284,6 +289,9 @@ def main() -> None:
         "fail": fails,
         "out": str(out_dir),
         "source": "sina_kline_scaled",
+        "contract": "anchored_prev_day_v2",
+        "missing_fields": ["amount"],
+        "estimated_fields": ["vwap"],
         "elapsed_sec": round(time.time() - t0, 2),
     }
     (out_dir / "_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
