@@ -117,6 +117,34 @@ def build_webhook_payload(webhook_url: str, title: str, markdown_body: str) -> d
     return {"title": title, "text": markdown_body}
 
 
+def send_alert(
+    title: str,
+    markdown_body: str,
+    *,
+    webhook_url: str | None = None,
+    timeout: int = 8,
+) -> dict[str, Any]:
+    """Ops alert via ``QLIB_DATA_ALERT_WEBHOOK_URL``; returns ``sent=False`` when unset."""
+    url = (webhook_url or os.environ.get("QLIB_DATA_ALERT_WEBHOOK_URL") or "").strip()
+    if not url:
+        return {"ok": True, "sent": False, "reason": "webhook_not_configured"}
+    if not (url.startswith("https://") or url.startswith("http://")):
+        return {"ok": False, "sent": False, "reason": "invalid_webhook_url"}
+    payload = build_webhook_payload(url, title, markdown_body)
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+    except Exception as e:
+        return {"ok": False, "sent": False, "reason": f"send_failed:{e}"}
+    return {"ok": 200 <= status < 300, "sent": True, "status_code": status}
+
+
 def send_rebalance_webhook(
     dashboard: dict[str, Any],
     *,
