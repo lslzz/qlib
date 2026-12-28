@@ -30,9 +30,10 @@ def env(tmp_path):
     cfg = {"paths": {"qlib_root": str(tmp_path / "root"), "provider_uri": str(provider),
                      "signal_dir": str(signals), "state_dir": str(state)}}
 
-    def meta(asof=FRI):
+    def meta(asof=FRI, fitted_mode="pinned"):
         (signals / "pred_latest.meta.json").write_text(
-            json.dumps({"asof": asof, "published_at": f"{asof} 20:55:00"}), encoding="utf-8")
+            json.dumps({"asof": asof, "published_at": f"{asof} 20:55:00",
+                        "fitted_state": {"mode": fitted_mode}}), encoding="utf-8")
 
     def status(st="lagging", updated=f"{FRI}T20:40:00"):
         (upd / "data_update_status.json").write_text(
@@ -60,6 +61,13 @@ def test_healthy_chain_is_ok(env):
     rep = _run(env, f"{FRI}T22:45")
     assert rep["status"] == "ok", rep["checks"]
     assert rep["expected"] == {"target": FRI, "floor": "2026-12-10", "daily_run_day": FRI}
+
+
+def test_unpinned_live_models_only_warn(env):
+    env["meta"](fitted_mode="legacy_unpinned")
+    rep = _run(env, f"{FRI}T22:45")
+    assert rep["status"] == "warn"
+    assert not _by_name(rep)["fitted_state"]["ok"]
 
 
 def test_weekend_and_monday_morning_refer_to_friday_run(env):

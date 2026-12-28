@@ -145,6 +145,13 @@ def check_freshness(
         ))
     else:
         checks.append(_check("signal_matches_data", True, f"asof={asof} published_at={meta.get('published_at')}"))
+    if asof:
+        mode = (meta.get("fitted_state") or {}).get("mode")
+        checks.append(_check(
+            "fitted_state", mode == "pinned",
+            f"live models fitted_state={mode or 'unknown'}; next full train pins features/processors",
+            severity="warn",
+        ))
 
     run_day = daily_run_day(provider, now, grace_hhmm=daily_grace_hhmm)
     try:

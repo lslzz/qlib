@@ -33,6 +33,20 @@ class _Bad(_Good):
         raise RuntimeError("boom")
 
 
+class _FakeHandler:
+    def __init__(self):
+        self.data_loader = types.SimpleNamespace(fields={"feature": (["$close"], ["f0"])})
+        self.infer_processors = []
+
+
+class _FakeDataset:
+    def __init__(self):
+        self.handler = _FakeHandler()
+
+    def config(self, **kw):
+        pass
+
+
 class _FakeR:
     @contextmanager
     def start(self, experiment_name=None):
@@ -60,7 +74,13 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(
         te,
         "build_handler_dataset",
-        lambda cfg, **kw: {"dataset": object(), "end": "2026-12-25", "extra_features": [], "instruments": "csi800"},
+        lambda cfg, **kw: {
+            "dataset": _FakeDataset(),
+            "end": "2026-12-25",
+            "extra_features": [],
+            "instruments": "csi800",
+            "segments": {"train": ["a", "b"], "valid": ["c", "d"], "test": ["e", None]},
+        },
     )
     monkeypatch.setattr(te, "predict_to_frame", _pred)
     monkeypatch.setattr(te, "filter_pred_tradeable", lambda pred, cfg: pred)
@@ -144,11 +164,52 @@ def test_challenger_mode_never_touches_live(env):
     assert (state / "last_train_a158.json").exists()
 
 
-def test_subset_retrain_replaces_only_selected_member(env):
+def test_full_publish_writes_pinned_manifest(env):
+    from app.services.production import fitted_state as fs
+
     signals, _, make_cfg = env
+    meta = te.train_and_publish(make_cfg("Good", "Good"))
+    manifest = fs.read_manifest(signals / "models")
+    assert sorted(manifest["members"]) == ["a", "b"]
+    assert manifest["feature_schema"]["names"] == ["f0"]
+    assert manifest["label"]["expression"] == "x"
+    assert (signals / "models" / fs.FITTED_DATASET).exists()
+    assert meta["fitted_state"]["mode"] == "pinned"
+    assert set(fs.load_members(signals / "models", manifest)) == {"a", "b"}
+
+
+def test_subset_publish_into_unpinned_live_dir_is_refused(env):
+    signals, _, make_cfg = env
+    before = _live(signals)
+    with pytest.raises(RuntimeError, match="refuse partial publish"):
+        te.train_and_publish(make_cfg("Good", "Good"), model_names=["a"])
+    assert _live(signals) == before
+
+
+def test_subset_retrain_merges_into_compatible_pinned_dir(env):
+    from app.services.production import fitted_state as fs
+
+    signals, _, make_cfg = env
+    te.train_and_publish(make_cfg("Good", "Good"))
+    first = fs.read_manifest(signals / "models")
+    (signals / "models" / "b.pkl").write_bytes(pickle.dumps(_Good(tag="kept")))
+    first["members"]["b"]["sha256"] = fs.sha256_file(signals / "models" / "b.pkl")
+    (signals / "models" / fs.MANIFEST).write_text(json.dumps(first), encoding="utf-8")
+
     te.train_and_publish(make_cfg("Good", "Good"), model_names=["a"])
-    assert isinstance(pickle.loads((signals / "models" / "a.pkl").read_bytes()), _Good)
-    assert pickle.loads((signals / "models" / "b.pkl").read_bytes()) == {"old": "b"}
+    manifest = fs.read_manifest(signals / "models")
+    assert manifest["members"]["b"] == first["members"]["b"]
+    assert manifest["ensemble"] == first["ensemble"]
+    assert set(fs.load_members(signals / "models", manifest)) == {"a", "b"}
+
+
+def test_subset_challenger_with_other_label_replaces_whole_dir(env):
+    signals, _, make_cfg = env
+    te.train_and_publish(make_cfg("Good", "Good"), publish=False)
+    cfg = make_cfg("Good", "Good")
+    te.train_and_publish(cfg, publish=False, model_names=["a"], label={"expression": "y"})
+    ch = signals / "models_challenger" / "alpha158"
+    assert sorted(p.name for p in ch.glob("*.pkl")) == ["a.pkl"]
 
 
 def test_stale_staging_from_dead_process_is_swept(env, monkeypatch):

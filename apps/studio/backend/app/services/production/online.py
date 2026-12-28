@@ -15,6 +15,7 @@ import pandas as pd
 from app.services.production.common import calendar_end
 from app.services.production.config import load_pipeline_config, signal_meta_path, signal_pred_path
 from app.services.production.datasets import build_handler_dataset, predict_to_frame
+from app.services.production.fitted_state import FittedStateError
 from app.services.production.train_ensemble import (
     _ensemble_blend_params,
     average_ensemble,
@@ -89,28 +90,7 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     provider = cfg["paths"]["provider_uri"]
     qlib.init(provider_uri=provider, region=REG_CN)
     end = calendar_end(provider)
-    # Pin feature set to live signal meta so dim matches saved models
-    # (promoted factors may have grown since last successful train).
-    built = build_handler_dataset(cfg, end, align_signal_meta=True)
-    dataset = built["dataset"]
     model_dir = Path(cfg["paths"]["signal_dir"]) / "models"
-    pred_map: dict[str, pd.DataFrame] = {}
-    used = []
-    predict_errors: dict[str, str] = {}
-    for path in sorted(model_dir.glob("*.pkl")):
-        with path.open("rb") as f:
-            model = pickle.load(f)
-        name = path.stem
-        try:
-            pred_map[name] = predict_to_frame(model, dataset)
-            used.append(name)
-        except Exception as e:
-            predict_errors[name] = str(e)
-            continue
-    if predict_errors and not pred_map:
-        raise RuntimeError(f"online predict failed for all models: {predict_errors}")
-    if not pred_map:
-        raise FileNotFoundError("no saved models for online update")
     import json
 
     prev: dict = {}
@@ -120,10 +100,21 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             prev = json.loads(meta_path.read_text(encoding="utf-8")) or {}
         except Exception:
             prev = {}
+    pred_map, fitted, pinned_ensemble, built = _predict_live_members(cfg, model_dir, end)
+    used = sorted(pred_map)
+    blend = pinned_ensemble or {
+        "norm": prev.get("ensemble_norm"),
+        "ema_span": prev.get("ensemble_ema_span"),
+        "weights": prev.get("ensemble_weights"),
+    }
     cfg_norm, cfg_ema, _, _, _, _ = _ensemble_blend_params(cfg)
-    norm = str(prev.get("ensemble_norm") or cfg_norm)
-    ema_span = int(prev.get("ensemble_ema_span") or cfg_ema)
-    weights = prev.get("ensemble_weights") if isinstance(prev.get("ensemble_weights"), dict) else None
+    norm = str(blend.get("norm") or cfg_norm)
+    ema_span = int(blend.get("ema_span") or cfg_ema)
+    weights = blend.get("weights") if isinstance(blend.get("weights"), dict) else None
+    if weights is not None and set(weights) != set(pred_map):
+        raise FittedStateError(
+            f"ensemble weights {sorted(weights)} do not match loaded members {used}; refuse to re-weight"
+        )
     ens = combine_ensemble(pred_map, weights=weights, norm=norm, ema_span=ema_span)
     ens_t = filter_pred_tradeable(ens, cfg)
     out = signal_pred_path(cfg)
@@ -154,11 +145,71 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "ensemble_ema_span": ema_span,
         "ensemble_weights": weights,
         "valid_model_metrics": prev.get("valid_model_metrics"),
+        "fitted_state": fitted,
     }
-    if predict_errors:
-        meta["predict_errors"] = predict_errors
     _atomic_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
     return meta
+
+
+def _predict_live_members(
+    cfg: dict[str, Any], model_dir: Path, end: str
+) -> tuple[dict[str, pd.DataFrame], dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
+    """Predict every live member on the pinned dataset; any failure aborts the publish.
+
+    Returns ``(pred_map, fitted_state_info, pinned_ensemble_or_None, built_like)``.
+    """
+    from app.services.production import fitted_state as fs
+
+    manifest = fs.read_manifest(model_dir)
+    if manifest is not None:
+        members = fs.load_members(model_dir, manifest)
+        test_start = ((manifest.get("segments") or {}).get("test") or [None])[0] or cfg["segments"]["test_start"]
+        dataset = fs.load_fitted_dataset(model_dir, manifest, start=str(test_start), end=end)
+        fitted = {
+            "mode": "pinned",
+            "fingerprint": manifest["fitted_fingerprint"],
+            "feature_schema_sha256": manifest["feature_schema"]["sha256"],
+            "members": sorted(members),
+        }
+        ensemble = manifest.get("ensemble") or None
+        built = {
+            "extra_features": manifest.get("extra_features"),
+            "handler_class": manifest.get("handler_class"),
+            "instruments": manifest.get("instruments"),
+        }
+    else:
+        # Pre-manifest dir: only safe when inference has no fitted processor state.
+        # Pin feature set to live signal meta so dim matches saved models.
+        built = build_handler_dataset(cfg, end, align_signal_meta=True)
+        dataset = built["dataset"]
+        stateful = fs.stateful_infer_processors(dataset.handler)
+        if stateful:
+            raise fs.FittedStateError(
+                f"models have no saved fitted state and inference needs fitted processors {stateful}; "
+                "retrain into a candidate instead of re-fitting"
+            )
+        schema = fs.feature_schema(dataset.handler)
+        members = {}
+        for path in sorted(model_dir.glob("*.pkl")):
+            with path.open("rb") as f:
+                members[path.stem] = pickle.load(f)
+        if not members:
+            raise FileNotFoundError("no saved models for online update")
+        for name, model in members.items():
+            fs.check_member_schema(name, model, schema)
+        fitted = {
+            "mode": "legacy_unpinned",
+            "feature_schema_sha256": schema["sha256"],
+            "members": sorted(members),
+        }
+        ensemble = None
+    pred_map: dict[str, pd.DataFrame] = {}
+    for name, model in members.items():
+        try:
+            pred_map[name] = predict_to_frame(model, dataset)
+        except Exception as e:
+            raise fs.FittedStateError(f"{name}: predict failed, live signal left untouched: {e}") from e
+    return pred_map, fitted, ensemble, built
 
 
 def run_online_step(cfg: dict[str, Any] | None = None) -> dict[str, Any]:

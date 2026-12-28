@@ -116,7 +116,9 @@ def combine_ensemble(
     span = int(ema_span or 1)
     if span > 1:
         # Strictly causal per-instrument EMA along datetime (past & present only)
-        out_mat = out_mat.ewm(span=span, min_periods=1).mean()
+        # ewm carries the last value through NaN; an instrument without a blended
+        # score today (left the pool, no valid member) must not inherit yesterday's.
+        out_mat = out_mat.ewm(span=span, min_periods=1).mean().where(out_mat.notna())
         std = out_mat.std(axis=1, ddof=0).replace(0, np.nan)
         out_mat = out_mat.sub(out_mat.mean(axis=1), axis=0).div(std, axis=0)
 
@@ -292,10 +294,13 @@ def _promote_model_dir(staging: Path, final: Path, *, replace_all: bool) -> Path
     ``<signal_dir>/.model_backups`` so a bad publish can be rolled back by hand.
     Otherwise only the retrained ``*.pkl`` files replace their namesakes.
     """
+    from app.services.production.fitted_state import MANIFEST
+
     final.parent.mkdir(parents=True, exist_ok=True)
     if not replace_all:
         final.mkdir(parents=True, exist_ok=True)
-        for p in sorted(staging.glob("*.pkl")):
+        files = [p for p in staging.iterdir() if p.is_file()]
+        for p in sorted(files, key=lambda p: p.name == MANIFEST):
             os.replace(p, final / p.name)
         shutil.rmtree(staging, ignore_errors=True)
         return None
@@ -308,6 +313,47 @@ def _promote_model_dir(staging: Path, final: Path, *, replace_all: bool) -> Path
         os.replace(final, backup)
     os.replace(staging, final)
     return backup if backup.exists() else None
+
+
+def _merge_plan(
+    final: Path,
+    dataset: Any,
+    built: dict[str, Any],
+    label: dict[str, Any],
+    *,
+    partial: bool,
+    publish: bool,
+    ensemble: dict[str, Any],
+) -> tuple[bool, dict[str, dict[str, Any]] | None, dict[str, Any]]:
+    """Decide how a training run lands in ``final``: (replace_all, carried members, ensemble).
+
+    A partial run may only keep previous members that share label, segments and
+    fitted state; otherwise a challenger dir is replaced whole and a live publish
+    is refused, so one directory never mixes incompatible members.
+    """
+    from app.services.production import fitted_state as fs
+
+    if not partial or not final.exists() or not any(final.glob("*.pkl")):
+        return True, None, ensemble
+    try:
+        prev = fs.read_manifest(final)
+    except fs.FittedStateError:
+        prev = None
+    compatible = bool(
+        prev
+        and prev.get("fitted_fingerprint") == fs.fitted_fingerprint(dataset)
+        and (prev.get("label") or {}).get("expression") == label.get("expression")
+        and prev.get("segments") == built.get("segments")
+    )
+    if compatible:
+        assert prev is not None
+        return False, dict(prev.get("members") or {}), dict(prev.get("ensemble") or ensemble)
+    if publish:
+        raise RuntimeError(
+            "refuse partial publish: live models were trained under a different label, "
+            "segments or fitted state; run a full train instead"
+        )
+    return True, None, ensemble
 
 
 def train_and_publish(
@@ -364,10 +410,14 @@ def _train_into_staging(
     model_dir: Path,
     final_model_dir: Path,
 ) -> dict[str, Any]:
+    from app.services.production import fitted_state as fs
+
     dataset = built["dataset"]
     end = built["end"]
+    schema = fs.feature_schema(dataset.handler)
     pred_map: dict[str, pd.DataFrame] = {}
     valid_pred_map: dict[str, pd.DataFrame] = {}
+    member_features: dict[str, int | None] = {}
     trained: list[str] = []
     skipped: list[str] = []
 
@@ -441,6 +491,7 @@ def _train_into_staging(
             except Exception as e:
                 skipped.append(f"{spec['name']}:fit_error:{e}")
                 continue
+            member_features[spec["name"]] = fs.check_member_schema(spec["name"], model, schema)
             pred_map[spec["name"]] = pred
             trained.append(spec["name"])
             with (model_dir / f"{spec['name']}.pkl").open("wb") as mf:
@@ -480,10 +531,26 @@ def _train_into_staging(
         except Exception:
             run_id = None
 
+    ensemble = {"norm": norm, "ema_span": ema_span, "weight_mode": weight_mode, "weights": ens_weights}
+    replace_all, carried, ensemble = _merge_plan(
+        final_model_dir, dataset, built, cfg["label"], partial=want is not None, publish=publish, ensemble=ensemble
+    )
+    manifest = fs.write_manifest(
+        model_dir,
+        dataset=dataset,
+        member_features=member_features,
+        kind=kind,
+        built=built,
+        label=cfg["label"],
+        ensemble=ensemble,
+        run_id=run_id,
+        carried=carried,
+    )
+
     out = signal_pred_path(cfg)
     tag = kind.lower().replace("alpha", "a")
     _atomic_pickle(out.parent / f"pred_{tag}.pkl", ens)
-    backup = _promote_model_dir(model_dir, final_model_dir, replace_all=want is None)
+    backup = _promote_model_dir(model_dir, final_model_dir, replace_all=replace_all)
     if publish:
         _atomic_pickle(out, ens)
         _atomic_pickle(out.parent / "pred_tradeable.pkl", ens_tradeable)
@@ -520,6 +587,12 @@ def _train_into_staging(
         "signal_path": str(out),
         "model_dir": str(final_model_dir),
         "model_backup_dir": str(backup) if backup else None,
+        "fitted_state": {
+            "mode": "pinned",
+            "fingerprint": manifest["fitted_fingerprint"],
+            "feature_schema_sha256": manifest["feature_schema"]["sha256"],
+            "members": sorted(manifest["members"]),
+        },
     }
     # Stamp current train evidence even if process later overwrites signal meta elsewhere.
     meta["feature_dim_hint"] = (
