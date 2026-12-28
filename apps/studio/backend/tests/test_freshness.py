@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -15,7 +16,11 @@ FRI = "2026-12-11"
 
 
 @pytest.fixture()
-def env(tmp_path):
+def env(tmp_path, monkeypatch):
+    from app.services.production import publication as pub
+    from app.services.production import universe
+
+    monkeypatch.setattr(universe, "filter_pred_tradeable", lambda pred, cfg: pred)
     provider = tmp_path / "root" / "cn_data"
     days = _make_provider(provider, patched=0)
     assert days[-1] == FRI
@@ -31,9 +36,12 @@ def env(tmp_path):
                      "signal_dir": str(signals), "state_dir": str(state)}}
 
     def meta(asof=FRI, fitted_mode="pinned"):
-        (signals / "pred_latest.meta.json").write_text(
-            json.dumps({"asof": asof, "published_at": f"{asof} 20:55:00",
-                        "fitted_state": {"mode": fitted_mode}}), encoding="utf-8")
+        shutil.rmtree(signals / pub.RELEASES_DIR, ignore_errors=True)
+        for name in (pub.CURRENT_FILE, *pub.MIRRORS.values()):
+            (signals / name).unlink(missing_ok=True)
+        idx = pd.MultiIndex.from_product([pd.to_datetime([asof]), ["SH600000"]], names=["datetime", "instrument"])
+        pub.publish_release(cfg, pd.DataFrame({"score": [1.0]}, index=idx),
+                            {"fitted_state": {"mode": fitted_mode}}, producer="test")
 
     def status(st="lagging", updated=f"{FRI}T20:40:00"):
         (upd / "data_update_status.json").write_text(
@@ -160,3 +168,18 @@ def test_persist_and_alert_without_webhook(env, monkeypatch):
 def test_ok_report_does_not_append_alert(env):
     fr.persist_report(_run(env, f"{FRI}T22:45"), env["state"])
     assert not (env["state"] / "alerts.log").exists()
+
+
+def test_publication_check_flags_missing_release_and_stale_mirror(env):
+    signals = Path(env["cfg"]["paths"]["signal_dir"])
+    assert _by_name(_run(env, f"{FRI}T22:45:00"))["publication"]["ok"]
+
+    (signals / "pred_tradeable.pkl").write_bytes(b"tampered")
+    check = _by_name(_run(env, f"{FRI}T22:45:00"))["publication"]
+    assert not check["ok"] and check["severity"] == "fail" and "pred_tradeable.pkl" in check["detail"]
+
+    shutil.rmtree(signals / "releases")
+    (signals / "CURRENT.json").unlink()
+    (signals / "pred_latest.meta.json").write_text(json.dumps({"asof": FRI}), encoding="utf-8")
+    check = _by_name(_run(env, f"{FRI}T22:45:00"))["publication"]
+    assert not check["ok"] and check["severity"] == "warn"

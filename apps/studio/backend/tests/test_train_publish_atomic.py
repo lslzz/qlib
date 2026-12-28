@@ -84,6 +84,9 @@ def env(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(te, "predict_to_frame", _pred)
     monkeypatch.setattr(te, "filter_pred_tradeable", lambda pred, cfg: pred)
+    from app.services.production import universe
+
+    monkeypatch.setattr(universe, "filter_pred_tradeable", lambda pred, cfg: pred)
     monkeypatch.setattr(qlib.workflow, "R", _FakeR())
 
     signals, state = tmp_path / "signals", tmp_path / "state"
@@ -91,8 +94,11 @@ def env(tmp_path, monkeypatch):
     state.mkdir()
     for name in ("a", "b"):
         (signals / "models" / f"{name}.pkl").write_bytes(pickle.dumps({"old": name}))
-    (signals / "pred_latest.pkl").write_bytes(pickle.dumps("old_pred"))
-    (signals / "pred_tradeable.pkl").write_bytes(pickle.dumps("old_tradeable"))
+    old_idx = pd.MultiIndex.from_product([pd.to_datetime(["2026-12-22", "2026-12-23"]), INSTS],
+                                         names=["datetime", "instrument"])
+    old = pd.DataFrame({"score": -np.arange(len(old_idx), dtype=float)}, index=old_idx)
+    (signals / "pred_latest.pkl").write_bytes(pickle.dumps(old))
+    (signals / "pred_tradeable.pkl").write_bytes(pickle.dumps(old))
     (signals / "pred_latest.meta.json").write_text(json.dumps({"asof": "old"}), encoding="utf-8")
 
     def make_cfg(*classes: str) -> dict:
@@ -117,7 +123,7 @@ def _live(signals: Path) -> dict:
     return {
         "models": sorted(p.name for p in (signals / "models").glob("*.pkl")),
         "model_a": pickle.loads((signals / "models" / "a.pkl").read_bytes()),
-        "pred": pickle.loads((signals / "pred_latest.pkl").read_bytes()),
+        "pred": (signals / "pred_latest.pkl").read_bytes(),
         "meta": json.loads((signals / "pred_latest.meta.json").read_text()),
     }
 
@@ -146,8 +152,12 @@ def test_successful_publish_swaps_models_and_keeps_backup(env):
     live = _live(signals)
     assert live["models"] == ["a.pkl", "b.pkl"]
     assert isinstance(live["model_a"], _Good)
-    assert isinstance(live["pred"], pd.DataFrame)
+    official = pickle.loads(live["pred"])
+    assert sorted({str(d.date()) for d in official.index.get_level_values("datetime")}) == [
+        "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"]
     assert live["meta"]["run_id"] == "run-test"
+    assert live["meta"]["producer"] == "train_publish" and live["meta"]["parent_release_id"]
+    assert live["meta"]["official"]["new_dates"] == 2
     backup = Path(meta["model_backup_dir"])
     assert pickle.loads((backup / "a.pkl").read_bytes()) == {"old": "a"}
     assert json.loads((state / "last_train.json").read_text())["trained_models"] == ["a", "b"]
@@ -264,3 +274,27 @@ def test_stale_staging_from_dead_process_is_swept(env, monkeypatch):
     (dead / "x.pkl").write_bytes(b"x")
     te.train_and_publish(make_cfg("Good", "Good"), publish=False)
     assert not dead.exists()
+
+
+def test_late_full_train_cannot_overwrite_a_newer_release(env, monkeypatch):
+    from app.services.production import publication as pub
+
+    signals, _, make_cfg = env
+    cfg = make_cfg("Good", "Good")
+    pub.ensure_bootstrapped(cfg)
+    real_build = te.build_handler_dataset
+    newer = {}
+
+    def _build_while_someone_publishes(cfg, **kw):
+        out = real_build(cfg, **kw)
+        idx = pd.MultiIndex.from_product([pd.to_datetime(["2026-12-24"]), INSTS], names=["datetime", "instrument"])
+        rel = pub.publish_release(cfg, pd.DataFrame({"score": [1.0, 2.0, 3.0]}, index=idx), {}, producer="online_update")
+        newer["id"] = rel["release_id"]
+        return out
+
+    monkeypatch.setattr(te, "build_handler_dataset", _build_while_someone_publishes)
+    with pytest.raises(pub.StaleBase):
+        te.train_and_publish(cfg)
+    assert pub.current_release_id(cfg) == newer["id"]
+    assert pickle.loads((signals / "models" / "a.pkl").read_bytes()) == {"old": "a"}
+    assert pub.publication_status(cfg)["ok"]

@@ -99,7 +99,7 @@ def test_leader_service_weak_tape_preserves_top_model_and_penalizes_extremes(mon
 
     meta_path = tmp_path / "pred_latest.meta.json"
     meta_path.write_text(json.dumps({"asof": "2026-12-17"}), encoding="utf-8")
-    monkeypatch.setattr(prod_cfg, "signal_meta_path", lambda *a, **k: meta_path)
+    monkeypatch.setattr(prod_cfg, "load_pipeline_config", lambda *a, **k: {"paths": {"signal_dir": str(tmp_path)}})
     monkeypatch.setattr(ls, "cache_get", lambda *a, **k: None)
     monkeypatch.setattr(ls, "cache_set", lambda *a, **k: None)
     monkeypatch.setattr(

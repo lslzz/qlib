@@ -77,7 +77,7 @@ def _challenger_env(cfg, monkeypatch, passing: set[str]):
     signals = Path(cfg["paths"]["signal_dir"])
     for i, name in enumerate(("pred_a360.pkl", "pred_rolling_lgb.pkl")):
         _dump(signals / name, _pred(10 + i))
-    published = []
+    before = (signals / "pred_latest.pkl").read_bytes()
 
     def _gate(_cfg, champion, challenger, _evo):
         key = "alpha360" if challenger.equals(ch._load_pred(signals / "pred_a360.pkl")) else "rolling_lgb"
@@ -86,25 +86,23 @@ def _challenger_env(cfg, monkeypatch, passing: set[str]):
                 "short": {"status": "ok", "champion": _ev(0.01), "challenger": _ev(0.03 if ok else 0.0)}}
 
     monkeypatch.setattr(ch, "gate_pair", _gate)
-    monkeypatch.setattr(ch, "_publish_pred", lambda cfg, pred, source: published.append(source) or {"source": source})
-    monkeypatch.setattr(ch, "snapshot_champion", lambda cfg: None)
-    return published
+    return lambda: (signals / "pred_latest.pkl").read_bytes() == before and not (signals / "CURRENT.json").exists()
 
 
 def test_best_of_several_challengers_on_one_window_is_research_only(cfg, monkeypatch):
-    published = _challenger_env(cfg, monkeypatch, passing={"alpha360", "rolling_lgb"})
+    live_untouched = _challenger_env(cfg, monkeypatch, passing={"alpha360", "rolling_lgb"})
     out = ch.run_signal_challengers(cfg, names=["alpha360", "rolling_lgb"])
     assert out["n_compared"] == 2
     assert out["decision"] == "research_only" and out["research_winner"] in {"alpha360", "rolling_lgb"}
-    assert published == []
-    assert "winner" not in out
+    assert live_untouched()
 
 
-def test_sole_compared_challenger_can_be_promoted(cfg, monkeypatch):
-    published = _challenger_env(cfg, monkeypatch, passing={"alpha360"})
+def test_sole_passing_bare_signal_is_only_a_candidate(cfg, monkeypatch):
+    live_untouched = _challenger_env(cfg, monkeypatch, passing={"alpha360"})
     out = ch.run_signal_challengers(cfg, names=["alpha360"])
-    assert out["n_compared"] == 1 and out["decision"] == "promoted"
-    assert published == ["alpha360"]
+    assert out["n_compared"] == 1 and out["decision"] == "candidate_ready"
+    assert out["candidate"] == "alpha360" and out["candidate_path"].endswith("pred_a360.pkl")
+    assert live_untouched()
 
 
 def test_label_ab_never_rewrites_the_production_label(cfg, monkeypatch):
@@ -170,13 +168,12 @@ def test_challenger_retrain_gates_against_the_champion_frozen_before_training(cf
         return {"promote": False, "reason": "pending:icir_undefined", "long": None,
                 "short": {"status": "ok", "champion": _ev(0.01, None), "challenger": _ev(0.02)}}
 
-    restored = []
     monkeypatch.setattr(te, "train_and_publish", _train)
     monkeypatch.setattr(evolve, "gate_pair", _gate)
     monkeypatch.setattr(evolve, "snapshot_champion", lambda cfg: {"ok": True})
-    monkeypatch.setattr(evolve, "restore_champion", lambda cfg: restored.append(1) or {"ok": True})
+    monkeypatch.setattr(evolve, "restore_champion", lambda cfg: pytest.fail("challenger never touched live"))
     out = evolve.run_challenger_retrain(cfg, force=True)
     assert seen["champion"].equals(frozen)
     assert seen["challenger"].equals(_pred(7))
     assert out["decision"] == "kept_champion" and out["gate_reason"] == "pending:icir_undefined"
-    assert restored == [1]
+    assert out["live_untouched"] is True

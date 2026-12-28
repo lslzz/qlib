@@ -479,9 +479,9 @@ def refresh_portfolio_if_stale(cfg: dict[str, Any] | None = None, *, max_age_day
     signal_asof = None
     try:
         import json
-        from app.services.production.config import signal_meta_path
+        from app.services.production.publication import current_signal_paths
 
-        mp = signal_meta_path(cfg)
+        mp = current_signal_paths(cfg)["meta"]
         if mp.exists():
             signal_asof = (json.loads(mp.read_text(encoding="utf-8")) or {}).get("asof")
     except Exception:

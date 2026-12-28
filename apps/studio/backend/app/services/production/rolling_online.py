@@ -14,7 +14,7 @@ from typing import Any
 import pandas as pd
 
 from app.services.production.common import dump_json, ensure_qlib, report_subdir, state_path
-from app.services.production.config import load_pipeline_config, signal_meta_path, signal_pred_path
+from app.services.production.config import load_pipeline_config
 from app.services.production.time_contract import (
     PROTOCOL,
     label_future_offsets,
@@ -291,37 +291,27 @@ def _publish_signals(cfg: dict[str, Any], signals: Any, *, source: str) -> dict[
         return {"ok": False, "reason": f"unsupported_type:{type(signals)}"}
 
     pred = _dedupe_signals(pred).sort_index()
-    out = signal_pred_path(cfg)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    rolling_path = out.parent / "pred_rolling.pkl"
+    signal_dir = Path(cfg["paths"]["signal_dir"])
+    signal_dir.mkdir(parents=True, exist_ok=True)
+    rolling_path = signal_dir / "pred_rolling.pkl"
     with rolling_path.open("wb") as f:
         pickle.dump(pred, f)
     tradeable = filter_pred_tradeable(pred, cfg)
-    # Keep production champion intact; rolling is a gated challenger candidate.
-    publish_live = not out.exists()
-    if publish_live:
-        with out.open("wb") as f:
-            pickle.dump(pred, f)
-        with (out.parent / "pred_tradeable.pkl").open("wb") as f:
-            pickle.dump(tradeable, f)
     asof = None
     if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
         asof = str(pd.Timestamp(pred.index.get_level_values("datetime").max()).date())
+    # Rolling output never goes live directly, even with no live release yet: it has
+    # no pinned models the daily update could continue from.
     meta = {
         "published_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "asof": asof,
         "source": source,
         "n_rows": int(len(pred)),
         "n_tradeable_rows": int(len(tradeable)),
-        "signal_path": str(out if publish_live else rolling_path),
+        "signal_path": str(rolling_path),
         "candidate_path": str(rolling_path),
-        "published_live": publish_live,
+        "published_live": False,
     }
-    if publish_live:
-        signal_meta_path(cfg).write_text(
-            __import__("json").dumps(meta, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
     # keep a rolling-specific copy
     rdir = report_subdir(cfg, "rolling_online")
     with (rdir / "signals.pkl").open("wb") as f:

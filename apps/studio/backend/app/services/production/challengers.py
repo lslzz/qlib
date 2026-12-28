@@ -11,14 +11,13 @@ from typing import Any
 import pandas as pd
 
 from app.services.production.common import dump_json, state_path
-from app.services.production.config import load_pipeline_config, signal_meta_path, signal_pred_path
+from app.services.production.config import load_pipeline_config
 from app.services.production.evolve import (
     _evo_cfg,
     _ic_mean,
     gate_pair,
-    snapshot_champion,
 )
-from app.services.production.universe import filter_pred_tradeable
+from app.services.production.publication import current_signal_paths
 
 
 def _candidate_paths(cfg: dict[str, Any]) -> dict[str, Path]:
@@ -53,30 +52,6 @@ def _pred_asof(pred: pd.DataFrame) -> str | None:
     return None
 
 
-def _publish_pred(cfg: dict[str, Any], pred: pd.DataFrame, *, source: str) -> dict[str, Any]:
-    tradeable = filter_pred_tradeable(pred, cfg)
-    out = signal_pred_path(cfg)
-    with out.open("wb") as f:
-        pickle.dump(pred, f)
-    with (out.parent / "pred_tradeable.pkl").open("wb") as f:
-        pickle.dump(tradeable, f)
-    asof = _pred_asof(pred)
-    meta = {
-        "published_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "asof": asof,
-        "mode": "signal_challenger",
-        "source": source,
-        "n_rows": int(len(pred)),
-        "n_tradeable_rows": int(len(tradeable)),
-        "signal_path": str(out),
-    }
-    signal_meta_path(cfg).write_text(
-        __import__("json").dumps(meta, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    return meta
-
-
 def seed_rolling_candidate(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Copy last rolling signals into pred_rolling.pkl when daily routine has not yet rewritten it."""
     cfg = cfg or load_pipeline_config()
@@ -99,8 +74,9 @@ def run_signal_challengers(
 ) -> dict[str, Any]:
     """Gate available challenger preds against the champion on common mature samples.
 
-    Only a sole compared candidate can be promoted; when several are compared on the
-    same window, the best one is reported as ``research_only``.
+    These are bare signals without restorable models, so none goes live here. A
+    sole candidate that passes is ``candidate_ready`` for manual approval; picking
+    the best of several on the same window is ``research_only``.
     """
     cfg = cfg or load_pipeline_config()
     evo = _evo_cfg(cfg)
@@ -111,7 +87,7 @@ def run_signal_challengers(
         "candidates": {},
     }
     try:
-        champ = _load_pred(signal_pred_path(cfg))
+        champ = _load_pred(current_signal_paths(cfg)["replay"])
         champ_asof = _pred_asof(champ)
         out["champion_asof"] = champ_asof
     except Exception as e:
@@ -165,15 +141,13 @@ def run_signal_challengers(
     elif promote and ranked:
         ranked.sort(key=lambda x: x[1], reverse=True)
         winner, ic, pred, ev, reason = ranked[0]
-        snapshot_champion(cfg)
-        meta = _publish_pred(cfg, pred, source=winner)
-        snapshot_champion(cfg)
-        out["decision"] = "promoted"
-        out["winner"] = winner
-        out["winner_ic"] = ic
+        out["decision"] = "candidate_ready"
+        out["candidate"] = winner
+        out["candidate_ic"] = ic
+        out["candidate_path"] = out["candidates"][winner]["path"]
         out["gate_reason"] = reason
-        out["meta"] = meta
-        out["winner_eval"] = ev
+        out["candidate_eval"] = ev
+        out["note"] = "bare signal without restorable models; needs manual approval to go live"
     else:
         out["decision"] = "kept_champion"
     out["ok"] = True

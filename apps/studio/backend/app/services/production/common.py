@@ -60,9 +60,9 @@ def dump_json(path: Path, obj: Any) -> None:
 def load_signal_pred(cfg: dict[str, Any]) -> pd.DataFrame:
     import pickle
 
-    from app.services.production.config import signal_pred_path
+    from app.services.production.publication import current_signal_paths
 
-    path = signal_pred_path(cfg)
+    path = current_signal_paths(cfg)["pred"]
     if not path.exists():
         raise FileNotFoundError(f"missing production signal: {path}")
     with path.open("rb") as f:

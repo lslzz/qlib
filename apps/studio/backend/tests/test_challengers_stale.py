@@ -36,7 +36,6 @@ def test_stale_candidates_are_excluded_from_eval_and_promotion(tmp_path: Path, m
                 "short": {"status": "ok", "challenger": {"ic_main_board": {"ic_mean": 0.05}}}}
 
     monkeypatch.setattr(ch, "_evo_cfg", lambda _c: {})
-    monkeypatch.setattr(ch, "signal_pred_path", lambda _c: champ_path)
     monkeypatch.setattr(ch, "gate_pair", _fake_gate)
     monkeypatch.setattr(ch, "state_path", lambda _c, name: tmp_path / name)
 

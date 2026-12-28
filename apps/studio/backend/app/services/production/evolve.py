@@ -19,13 +19,13 @@ import pickle
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
 
 from app.services.production.common import dump_json, ensure_qlib, state_path
-from app.services.production.config import load_pipeline_config, signal_meta_path, signal_pred_path
+from app.services.production.config import load_pipeline_config
 from app.services.production.evaluate import (
     compute_ic_metrics,
     evaluate_pred_frame,
@@ -39,7 +39,6 @@ from app.services.production.evaluation_contract import (
     pred_dates,
     threshold,
 )
-from app.services.production.universe import filter_pred_tradeable
 
 
 def _evo_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -136,41 +135,83 @@ def _champion_dir(cfg: dict[str, Any]) -> Path:
     return p
 
 
+def _swap_in_copy(src: Path, dst: Path) -> Callable[[], None]:
+    """Copy ``src`` beside ``dst``, swap it in, and return an undo for the swap."""
+    import os
+
+    tmp = dst.with_name(f".{dst.name}.tmp-{os.getpid()}")
+    old = dst.with_name(f".{dst.name}.old-{os.getpid()}")
+    for p in (tmp, old):
+        if p.exists():
+            shutil.rmtree(p)
+    shutil.copytree(src, tmp)
+    had_old = dst.exists()
+    if had_old:
+        os.replace(dst, old)
+    os.replace(tmp, dst)
+
+    def _undo() -> None:
+        shutil.rmtree(dst, ignore_errors=True)
+        if had_old:
+            os.replace(old, dst)
+
+    return _undo
+
+
 def snapshot_champion(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Freeze current production signal + models before a challenger train."""
+    """Record the current release as the gated champion and freeze its models."""
+    from app.services.production.publication import ensure_bootstrapped, pin_release
+
     signal_dir = Path(cfg["paths"]["signal_dir"])
     snap = _champion_dir(cfg)
+    release_id = ensure_bootstrapped(cfg)
     models_src = signal_dir / "models"
     models_dst = snap / "models"
     if models_src.exists():
         _replace_dir_copy(models_src, models_dst)
     elif models_dst.exists():
         shutil.rmtree(models_dst)
-    copied: list[str] = []
-    for name in ("pred_latest.pkl", "pred_tradeable.pkl", "pred_latest.meta.json"):
-        src = signal_dir / name
-        if src.exists():
-            shutil.copy2(src, snap / name)
-            copied.append(name)
+    if release_id:
+        pin_release(cfg, release_id, role="champion")
     meta = {
         "snapshotted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "copied": copied,
+        "release_id": release_id,
         "n_models": len(list(models_dst.glob("*.pkl"))) if models_dst.exists() else 0,
     }
     dump_json(snap / "snapshot_meta.json", meta)
     return meta
 
 
+def _champion_release_id(cfg: dict[str, Any]) -> str | None:
+    return (_read_json(_champion_dir(cfg) / "snapshot_meta.json") or {}).get("release_id")
+
+
+def _champion_pred(cfg: dict[str, Any]) -> pd.DataFrame | None:
+    """The champion's own scores: its release replay, or a pre-release snapshot file."""
+    from app.services.production.publication import PRED, open_release
+
+    rid = _champion_release_id(cfg)
+    if rid:
+        return open_release(cfg, rid).load(PRED)
+    legacy = _champion_dir(cfg) / "pred_latest.pkl"
+    return _load_pred_any(legacy) if legacy.exists() else None
+
+
+def _live_replay_pred(cfg: dict[str, Any]) -> pd.DataFrame | None:
+    from app.services.production.publication import current_signal_paths
+
+    p = current_signal_paths(cfg)["replay"]
+    return _load_pred_any(p) if p.exists() else None
+
+
 def keep_stronger_champion(cfg: dict[str, Any]) -> dict[str, Any]:
-    """If rolling/online publish is weaker than the last gated champion, restore and refresh."""
-    snap = _champion_dir(cfg)
-    snap_pred_path = snap / "pred_latest.pkl"
-    if not snap_pred_path.exists() or not signal_pred_path(cfg).exists():
+    """If the live release is weaker than the last gated champion, republish the champion."""
+    champ = _champion_pred(cfg)
+    live = _live_replay_pred(cfg)
+    if champ is None or live is None:
         return {"ok": True, "skipped": True, "reason": "no_snapshot_or_signal"}
 
     evo = _evo_cfg(cfg)
-    live = _load_pred_any(signal_pred_path(cfg))
-    champ = _load_pred_any(snap_pred_path)
     # Keep live if equal/better (0 lift tolerance for identical champion) or beats via multi-horizon gate.
     keep_evo = dict(evo)
     keep_evo["promote_min_ic_lift"] = 0.0
@@ -216,23 +257,29 @@ def keep_stronger_champion(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def restore_champion(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Republish the champion's models and scores as a new release.
+
+    Dates already published keep their official scores; the champion only
+    supplies later dates.
+    """
+    from app.services.production.publication import publish_release, republish
+
     signal_dir = Path(cfg["paths"]["signal_dir"])
     snap = _champion_dir(cfg)
-    if not (snap / "pred_latest.pkl").exists():
-        return {"ok": False, "error": "no champion snapshot"}
     models_src = snap / "models"
-    models_dst = signal_dir / "models"
-    if models_src.exists():
-        _replace_dir_copy(models_src, models_dst)
-    elif models_dst.exists():
-        shutil.rmtree(models_dst)
-    restored: list[str] = []
-    for name in ("pred_latest.pkl", "pred_tradeable.pkl", "pred_latest.meta.json"):
-        src = snap / name
-        if src.exists():
-            shutil.copy2(src, signal_dir / name)
-            restored.append(name)
-    return {"ok": True, "restored": restored}
+    if not models_src.is_dir() or not any(models_src.glob("*.pkl")):
+        return {"ok": False, "error": "champion snapshot has no models"}
+    swap = lambda: _swap_in_copy(models_src, signal_dir / "models")  # noqa: E731
+    rid = _champion_release_id(cfg)
+    if rid:
+        rel = republish(cfg, rid, producer="restore_champion", pre_commit=swap)
+    else:
+        pred = _champion_pred(cfg)
+        if pred is None:
+            return {"ok": False, "error": "no champion snapshot"}
+        legacy_meta = _read_json(snap / "pred_latest.meta.json") or {}
+        rel = publish_release(cfg, pred, legacy_meta, producer="restore_champion", pre_commit=swap)
+    return {"ok": True, "release_id": rel["release_id"], "from_release": rid}
 
 
 def _promote_challenger_artifacts(
@@ -241,29 +288,28 @@ def _promote_challenger_artifacts(
     kind: str,
     pred_path: Path,
     train_meta: dict[str, Any],
+    base: str | None,
 ) -> dict[str, Any]:
-    """Copy gated challenger models/signal into production paths."""
-    from app.services.production.universe import filter_pred_tradeable
+    """Publish the gated challenger's models and scores as one release."""
+    from app.services.production.publication import publish_release
 
     signal_dir = Path(cfg["paths"]["signal_dir"])
     src_models = signal_dir / "models_challenger" / kind.lower()
+    if not src_models.is_dir() or not (src_models / "manifest.json").is_file():
+        raise RuntimeError(f"challenger models missing or unpinned: {src_models}")
     dst_models = signal_dir / "models"
-    if src_models.exists():
-        _replace_dir_copy(src_models, dst_models)
-    pred = _load_pred_any(pred_path)
-    shutil.copy2(pred_path, signal_pred_path(cfg))
-    tradeable = filter_pred_tradeable(pred, cfg)
-    with (signal_dir / "pred_tradeable.pkl").open("wb") as f:
-        pickle.dump(tradeable, f)
     meta = dict(train_meta)
     meta["publish"] = True
     meta["promoted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    meta["signal_path"] = str(signal_pred_path(cfg))
-    signal_meta_path(cfg).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    (Path(cfg["paths"]["state_dir"]) / "last_train.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    meta["model_dir"] = str(dst_models)
+    rel = publish_release(
+        cfg, _load_pred_any(pred_path), meta, producer="challenger_retrain", base=base,
+        pre_commit=lambda: _swap_in_copy(src_models, dst_models),
     )
-    return {"ok": True, "models": str(dst_models), "signal": str(signal_pred_path(cfg))}
+    (Path(cfg["paths"]["state_dir"]) / "last_train.json").write_text(
+        json.dumps(rel, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
+    )
+    return {"ok": True, "models": str(dst_models), "release_id": rel["release_id"]}
 
 
 def _load_pred_any(path: Path) -> pd.DataFrame:
@@ -289,7 +335,9 @@ def evaluate_recent_window(
     evo = _evo_cfg(cfg)
     lb = int(lookback_days or evo.get("lookback_days") or 40)
     if pred is None:
-        pred = _load_pred_any(signal_pred_path(cfg))
+        from app.services.production.publication import current_signal_paths
+
+        pred = _load_pred_any(current_signal_paths(cfg)["pred"])
     try:
         start, end = recent_window_bounds(cfg, pred, lookback_days=lb)
     except InsufficientSample as e:
@@ -427,9 +475,14 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
         out["skipped"] = True
         return out
 
-    # Freeze the champion signal before training; both sides are scored later on common samples.
+    # Freeze the champion before training; both sides are scored later on common samples.
+    from app.services.production.publication import current_release_id
+
     try:
-        champ_pred = _load_pred_any(signal_pred_path(cfg))
+        base = current_release_id(cfg)
+        champ_pred = _live_replay_pred(cfg)
+        if champ_pred is None:
+            raise FileNotFoundError("no live signal")
     except Exception as e:
         out["ok"] = False
         out["error"] = f"champion_load_failed:{e}"
@@ -464,10 +517,10 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
         chal_pred = _load_pred_any(chal_pred_path)
         g = gate_pair(cfg, champ_pred, chal_pred, evo)
     except Exception as e:
-        restore_champion(cfg)
+        # Challenger training writes only its own dirs; the live release is untouched.
         out["ok"] = False
         out["error"] = f"challenger_train_failed:{e}"
-        out["restored"] = True
+        out["live_untouched"] = True
         return out
 
     promote, gate_reason = g["promote"], g["reason"]
@@ -480,14 +533,21 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
     out["promote"] = promote
     out["gate_reason"] = gate_reason
     if promote:
-        _promote_challenger_artifacts(cfg, kind=kind, pred_path=chal_pred_path, train_meta=train_meta)
+        try:
+            pub = _promote_challenger_artifacts(
+                cfg, kind=kind, pred_path=chal_pred_path, train_meta=train_meta, base=base
+            )
+        except Exception as e:
+            out.update({"ok": False, "decision": "kept_champion", "error": f"challenger_publish_failed:{e}",
+                        "live_untouched": True})
+            return out
         snapshot_champion(cfg)
         out["decision"] = "promoted"
         out["promoted_from"] = str(chal_pred_path)
+        out["release_id"] = pub["release_id"]
     else:
-        restore_champion(cfg)
         out["decision"] = "kept_champion"
-        out["restored"] = True
+        out["live_untouched"] = True
     out["ok"] = True
     out["last_challenger_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     out["finished_at"] = out["last_challenger_at"]
@@ -521,6 +581,9 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         out["reason"] = "need>=2_models"
         return out
 
+    from app.services.production.publication import current_release_id, publish_release, read_current_meta
+
+    base_release = current_release_id(cfg)
     end = calendar_end(cfg["paths"]["provider_uri"])
     # Same members/dataset as the live online update; any member failure raises.
     pred_map, fitted, pinned_ensemble, built = _predict_live_members(cfg, model_dir, end)
@@ -562,19 +625,9 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         return out
 
     # Use live ensemble contract (norm / ema_span / prior weights) as baseline
-    from app.services.production.train_ensemble import (
-        _atomic_pickle,
-        _atomic_text,
-        _ensemble_blend_params,
-        combine_ensemble,
-    )
+    from app.services.production.train_ensemble import _ensemble_blend_params, combine_ensemble
 
-    prev: dict[str, Any] = {}
-    if signal_meta_path(cfg).exists():
-        try:
-            prev = json.loads(signal_meta_path(cfg).read_text(encoding="utf-8")) or {}
-        except Exception:
-            prev = {}
+    prev = read_current_meta(cfg)
     norm, ema_span, base_weights = live_blend(cfg, prev, fitted, pinned_ensemble, sorted(pred_map))
 
     if sum(max(v, 0.0) for v in model_icirs.values()) <= 1e-12:
@@ -627,16 +680,7 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         }
     )
     if promote:
-        ens_t = filter_pred_tradeable(weighted, cfg)
-        out_path = signal_pred_path(cfg)
-        _atomic_pickle(out_path, weighted)
-        _atomic_pickle(out_path.parent / "pred_tradeable.pkl", ens_t)
-        asof = None
-        if isinstance(weighted.index, pd.MultiIndex):
-            asof = str(pd.Timestamp(weighted.index.get_level_values("datetime").max()).date())
         meta = {
-            "published_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "asof": asof,
             "calendar_end": end,
             "mode": "adapt_ensemble_weights",
             "weights": weight_map,
@@ -645,12 +689,10 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "ensemble_ema_span": ema_span,
             "model_ics": model_ics,
             "model_icirs": model_icirs,
-            "n_rows": int(len(weighted)),
             "extra_features": built.get("extra_features")
             if built.get("extra_features") is not None
             else prev.get("extra_features"),
             "feature_dim_hint": 158 + len(built.get("extra_features") or prev.get("extra_features") or []),
-            "signal_path": str(out_path),
             "models": sorted(pred_map),
             "fitted_state": fitted,
         }
@@ -667,7 +709,7 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         ):
             if k in prev and k not in meta:
                 meta[k] = prev[k]
-        _atomic_text(signal_meta_path(cfg), json.dumps(meta, ensure_ascii=False, indent=2))
+        meta = publish_release(cfg, weighted, meta, producer="adapt_weights", base=base_release)
         dump_json(state_path(cfg, "last_weight_adapt.json"), meta)
         out["decision"] = "published_weighted"
         out["meta"] = meta

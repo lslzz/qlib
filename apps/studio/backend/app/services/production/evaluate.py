@@ -10,14 +10,16 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from app.services.production.config import load_pipeline_config, signal_pred_path
+from app.services.production.config import load_pipeline_config
 from app.services.production.universe import filter_pred_tradeable, is_tradeable
 
 
 def _load_pred(cfg: dict[str, Any]) -> pd.DataFrame:
     import pickle
 
-    path = signal_pred_path(cfg)
+    from app.services.production.publication import current_signal_paths
+
+    path = current_signal_paths(cfg)["pred"]
     if not path.exists():
         raise FileNotFoundError(f"missing signal: {path}")
     with path.open("rb") as f:
@@ -207,7 +209,9 @@ def run_accuracy_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "recent_40": recent_window_bounds(cfg, pred, lookback_days=40),
     }
 
-    meta_path = Path(cfg["paths"]["signal_dir"]) / "pred_latest.meta.json"
+    from app.services.production.publication import current_signal_paths
+
+    meta_path = current_signal_paths(cfg)["meta"]
     signal_meta = {}
     if meta_path.exists():
         try:

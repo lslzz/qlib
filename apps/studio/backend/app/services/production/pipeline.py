@@ -14,7 +14,7 @@ from typing import Any
 
 from app.services.board_cache import cache_clear
 from app.services.prediction_tracker import backfill_prediction_outcomes, learning_stats
-from app.services.production.config import load_pipeline_config, signal_meta_path, signal_pred_path
+from app.services.production.config import load_pipeline_config
 from app.services.production.evaluate import evaluate_production_signal
 from app.services.production.factor_gate import run_factor_gates
 from app.services.production.online import run_online_step
@@ -65,7 +65,14 @@ def _public_report_urls(report_dir: Path, official: dict[str, Any] | None) -> di
 
 def get_production_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg = cfg or load_pipeline_config()
-    meta = _read_json(signal_meta_path(cfg)) or {}
+    from app.services.production.publication import current_signal_paths, publication_status
+
+    cur = current_signal_paths(cfg)
+    meta = _read_json(cur["meta"]) or {}
+    try:
+        publication = publication_status(cfg, verify=False)
+    except Exception as e:
+        publication = {"ok": False, "reason": str(e)}
     report = Path(cfg["paths"]["report_dir"])
     state = Path(cfg["paths"]["state_dir"])
     signal_dir = Path(cfg["paths"]["signal_dir"])
@@ -98,8 +105,9 @@ def get_production_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "roles": cfg.get("roles") or {},
         "label": cfg.get("label") or {},
         "online": cfg.get("online") or {},
-        "signal_exists": signal_pred_path(cfg).exists(),
+        "signal_exists": cur["pred"].exists(),
         "signal_meta": meta,
+        "publication": publication,
         "learning": learning_stats(),
         "latest_eval": _read_json(report / "latest_eval.json"),
         "weekly_report": _read_json(report / "weekly_report.json"),
@@ -202,7 +210,9 @@ def run_weekly_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         except Exception as e:
             report["rdagent_import_error"] = str(e)
     report["learning"] = learning_stats()
-    report["signal_meta"] = _read_json(signal_meta_path(cfg)) or {}
+    from app.services.production.publication import read_current_meta
+
+    report["signal_meta"] = read_current_meta(cfg)
     path = Path(cfg["paths"]["report_dir"]) / "weekly_report.json"
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     return report

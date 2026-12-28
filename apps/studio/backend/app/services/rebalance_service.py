@@ -41,7 +41,8 @@ from app.services.leader_service import (
     _fetch_sina_quotes_many,
     _is_main_board,
 )
-from app.services.production.config import load_pipeline_config, signal_pred_path
+from app.services.production.config import load_pipeline_config
+from app.services.production.publication import current_signal_paths
 
 DEFAULT_ACCOUNT = "default"
 BUY_FEE_RATE = 0.0003   # 0.03% brokerage (min 5 RMB when applied)
@@ -136,8 +137,8 @@ def _ensure_qlib() -> None:
 def load_latest_signal_rankings() -> tuple[str | None, list[dict[str, Any]]]:
     """Load latest main-board cross-section sorted descending by model score."""
     cfg = load_pipeline_config()
-    pred_latest = signal_pred_path(cfg)
-    pred_tradeable = pred_latest.parent / "pred_tradeable.pkl"
+    cur = current_signal_paths(cfg)
+    pred_latest, pred_tradeable = cur["pred"], cur["tradeable"]
     target = pred_tradeable if pred_tradeable.exists() else pred_latest
     if not target.exists():
         return None, []

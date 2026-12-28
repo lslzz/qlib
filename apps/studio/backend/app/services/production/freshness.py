@@ -15,7 +15,6 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from app.services.production.config import signal_meta_path
 from app.services.production.data_audit import audit_provider, read_calendar
 
 BAD_UPDATE_STATUS = {"stale", "rejected"}
@@ -130,11 +129,25 @@ def check_freshness(
             f"flagged_days={flagged}" if flagged else f"last {audit_days} sessions clean",
         ))
 
-    meta_p = signal_meta_path(cfg)
+    from app.services.production.publication import current_signal_paths, publication_status
+
     try:
+        meta_p = current_signal_paths(cfg)["meta"]
         meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.exists() else {}
     except Exception as e:
-        meta = {"_error": str(e)}
+        meta_p, meta = None, {"_error": str(e)}
+    try:
+        pub = publication_status(cfg)
+    except Exception as e:
+        pub = {"ok": False, "release_id": None, "reason": str(e)}
+    if pub.get("release_id") is None:
+        checks.append(_check("publication", False, "no versioned release yet; live files are pre-release legacy",
+                             severity="warn"))
+    else:
+        checks.append(_check(
+            "publication", bool(pub.get("ok")),
+            f"release={pub['release_id']}" + ("" if pub.get("ok") else f" {pub.get('reason')}"),
+        ))
     asof = meta.get("asof")
     if not asof:
         checks.append(_check("signal_matches_data", False, f"no readable signal meta at {meta_p}"))

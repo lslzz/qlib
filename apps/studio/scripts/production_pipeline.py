@@ -7,6 +7,7 @@ Examples:
   python production_pipeline.py evolve [--skip-challenger|--force-challenger]
   python production_pipeline.py weekly
   python production_pipeline.py status
+  python production_pipeline.py publication [status|verify|bootstrap]   # versioned live releases
   python production_pipeline.py factor-gates
   python production_pipeline.py train [Alpha158] [--publish]   # candidate only unless --publish
   python production_pipeline.py train-alpha360 [--publish]
@@ -88,6 +89,17 @@ def main(argv: list[str] | None = None) -> int:
         _print(run_weekly_report(cfg))
     elif cmd == "status":
         _print(get_production_status(cfg))
+    elif cmd in {"publication", "releases"}:
+        from app.services.production import publication as pub
+
+        sub = argv[1] if len(argv) > 1 else "status"
+        if sub == "bootstrap":
+            _print({"release_id": pub.ensure_bootstrapped(cfg)})
+        elif sub in {"status", "verify"}:
+            _print(pub.publication_status(cfg, verify=sub == "verify"))
+        else:
+            print("usage: publication [status|verify|bootstrap]")
+            return 2
     elif cmd in {"factor-gates", "factors"}:
         _print(run_factor_gates(cfg))
     elif cmd in {"factor-promote", "promote"}:

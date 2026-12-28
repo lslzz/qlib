@@ -202,15 +202,17 @@ def load_latest_day_scores(tracking_uri: str) -> dict[str, Any]:
     warnings: list[str] = []
     # Route 3/4: production published signal
     try:
-        from app.services.production.config import signal_meta_path, signal_pred_path
+        from app.services.production.config import load_pipeline_config
+        from app.services.production.publication import current_signal_paths
         import pickle
 
-        sp = signal_pred_path()
+        cur = current_signal_paths(load_pipeline_config())
+        sp = cur["pred"]
         if sp.exists():
             with sp.open("rb") as f:
                 prod_pred = pickle.load(f)
             meta = {}
-            mp = signal_meta_path()
+            mp = cur["meta"]
             if mp.exists():
                 import json
 
@@ -340,10 +342,11 @@ def get_decision_overview(tracking_uri: str, topk: int = 20) -> dict[str, Any]:
     try:
         import json
         import pickle
-        from app.services.production.config import signal_meta_path, signal_pred_path
+        from app.services.production.config import load_pipeline_config
+        from app.services.production.publication import current_signal_paths
 
-        sp_latest = signal_pred_path()
-        sp_trade = sp_latest.parent / "pred_tradeable.pkl"
+        cur = current_signal_paths(load_pipeline_config())
+        sp_latest, sp_trade = cur["pred"], cur["tradeable"]
         sp = sp_trade if sp_trade.exists() else sp_latest
         if sp.exists():
             with sp.open("rb") as f:
@@ -352,7 +355,7 @@ def get_decision_overview(tracking_uri: str, topk: int = 20) -> dict[str, Any]:
             warnings.extend(pred_warnings)
             if topk_items:
                 sources.append(f"production:{sp.name}")
-                mp = signal_meta_path()
+                mp = cur["meta"]
                 if mp.exists():
                     meta = json.loads(mp.read_text(encoding="utf-8")) or {}
                     if meta.get("asof") and not topk_asof:

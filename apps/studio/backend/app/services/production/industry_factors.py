@@ -18,7 +18,7 @@ import pandas as pd
 
 from app.services.industry_service import get_industry, load_industry_map, normalize_instrument
 from app.services.production.common import ensure_qlib
-from app.services.production.config import load_pipeline_config, signal_pred_path
+from app.services.production.config import load_pipeline_config
 
 # Qlib-expression microstructure candidates (zero lookahead — strictly past/current bars)
 QLIB_MICROSTRUCTURE_CANDIDATES: list[dict[str, str]] = [
@@ -209,7 +209,9 @@ def run_industry_and_microstructure_gate(cfg: dict[str, Any] | None = None) -> d
     ind_factors = compute_industry_relative_frame(base_df[["close", "volume"]], ind_map)
 
     champ_series = None
-    p_trade = signal_pred_path(cfg).parent / "pred_tradeable.pkl"
+    from app.services.production.publication import current_signal_paths
+
+    p_trade = current_signal_paths(cfg)["tradeable"]
     if p_trade.exists():
         try:
             pobj = pd.read_pickle(p_trade)

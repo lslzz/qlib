@@ -118,9 +118,9 @@ def signal_meta_extra_names(cfg: dict[str, Any] | None = None) -> list[str] | No
     """Return live signal meta ``extra_features`` names, or None if unavailable."""
     cfg = cfg or load_pipeline_config()
     try:
-        from app.services.production.config import signal_meta_path
+        from app.services.production.publication import current_signal_paths
 
-        path = signal_meta_path(cfg)
+        path = current_signal_paths(cfg)["meta"]
         if not path.exists():
             return None
         import json

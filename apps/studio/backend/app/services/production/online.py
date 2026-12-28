@@ -13,17 +13,20 @@ from typing import Any
 import pandas as pd
 
 from app.services.production.common import calendar_end
-from app.services.production.config import load_pipeline_config, signal_meta_path, signal_pred_path
+from app.services.production.config import load_pipeline_config
 from app.services.production.datasets import build_handler_dataset, predict_to_frame
 from app.services.production.fitted_state import FittedStateError
+from app.services.production.publication import (
+    current_release_id,
+    current_signal_paths,
+    publish_release,
+    read_current_meta,
+)
 from app.services.production.train_ensemble import (
     _ensemble_blend_params,
     average_ensemble,
-    _atomic_pickle,
-    _atomic_text,
     combine_ensemble,
 )
-from app.services.production.universe import filter_pred_tradeable
 
 
 def _sessions_after(cfg: dict[str, Any], asof: str) -> int | None:
@@ -41,13 +44,10 @@ def _signal_age_days(cfg: dict[str, Any]) -> float | None:
     Falls back to natural days only when the provider calendar is unavailable,
     so a Friday signal on Monday is 1 session old, not 3 days.
     """
-    meta_p = signal_meta_path(cfg)
-    if not meta_p.exists():
+    meta = read_current_meta(cfg)
+    if not meta:
         return None
     try:
-        import json
-
-        meta = json.loads(meta_p.read_text(encoding="utf-8"))
         asof = meta.get("asof")
         if not asof:
             return None
@@ -66,7 +66,7 @@ def need_retrain(cfg: dict[str, Any] | None = None) -> tuple[bool, str]:
         return True, "mode=retrain"
     if mode == "update_pred":
         return False, "mode=update_pred"
-    if not signal_pred_path(cfg).exists():
+    if not current_signal_paths(cfg)["pred"].exists():
         return True, "missing_signal"
     age = _signal_age_days(cfg)
     max_age = float((cfg.get("online") or {}).get("max_signal_age_days", 2))
@@ -91,33 +91,17 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     qlib.init(provider_uri=provider, region=REG_CN)
     end = calendar_end(provider)
     model_dir = Path(cfg["paths"]["signal_dir"]) / "models"
-    import json
-
-    prev: dict = {}
-    meta_path = signal_meta_path(cfg)
-    if meta_path.exists():
-        try:
-            prev = json.loads(meta_path.read_text(encoding="utf-8")) or {}
-        except Exception:
-            prev = {}
+    base = current_release_id(cfg)
+    prev = read_current_meta(cfg)
     pred_map, fitted, pinned_ensemble, built = _predict_live_members(cfg, model_dir, end)
     used = sorted(pred_map)
     norm, ema_span, weights = live_blend(cfg, prev, fitted, pinned_ensemble, used)
     ens = combine_ensemble(pred_map, weights=weights, norm=norm, ema_span=ema_span)
-    ens_t = filter_pred_tradeable(ens, cfg)
-    out = signal_pred_path(cfg)
-    _atomic_pickle(out, ens)
-    _atomic_pickle(out.parent / "pred_tradeable.pkl", ens_t)
-    asof = str(pd.Timestamp(ens.index.get_level_values("datetime").max()).date())
     meta = {
-        "published_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "asof": asof,
         "calendar_end": end,
         "mode": "update_online_pred",
         "models": used,
         "label": cfg["label"],
-        "signal_path": str(out),
-        "n_rows": int(len(ens)),
         # Preserve train-time feature + ensemble contract so later online/adapt stays aligned.
         "extra_features": built.get("extra_features")
         if built.get("extra_features") is not None
@@ -135,8 +119,7 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "valid_model_metrics": prev.get("valid_model_metrics"),
         "fitted_state": fitted,
     }
-    _atomic_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
-    return meta
+    return publish_release(cfg, ens, meta, producer="online_update", base=base)
 
 
 def live_blend(
@@ -177,13 +160,7 @@ def live_blend(
 
 
 def _live_meta_fitted_mode(cfg: dict[str, Any]) -> str | None:
-    import json
-
-    try:
-        meta = json.loads(signal_meta_path(cfg).read_text(encoding="utf-8")) or {}
-    except Exception:
-        return None
-    return (meta.get("fitted_state") or {}).get("mode")
+    return (read_current_meta(cfg).get("fitted_state") or {}).get("mode")
 
 
 def _predict_live_members(
@@ -264,23 +241,15 @@ def run_online_step(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             if _manager_path(cfg).exists():
                 meta = routine(cfg)
                 meta["online_decision"] = {"retrain": False, "reason": "rolling_online_routine"}
-                # Rolling routine writes pred_rolling.pkl without overwriting live champion;
-                # ensure live champion pred_latest.pkl also advances to latest calendar_end.
-                pub = meta.get("published") or {}
-                if not pub.get("published_live"):
-                    try:
-                        import json
-
-                        end = calendar_end(cfg["paths"]["provider_uri"])
-                        live_asof = None
-                        if signal_meta_path(cfg).exists():
-                            live_asof = (
-                                json.loads(signal_meta_path(cfg).read_text(encoding="utf-8")) or {}
-                            ).get("asof")
-                        if not live_asof or str(live_asof) < str(end):
-                            meta["champion_online_update"] = update_online_pred(cfg)
-                    except Exception as ue:
-                        meta["champion_online_update_error"] = str(ue)
+                # Rolling output is only a candidate; the live release still advances
+                # from the pinned production models.
+                try:
+                    end = calendar_end(cfg["paths"]["provider_uri"])
+                    live_asof = read_current_meta(cfg).get("asof")
+                    if not live_asof or str(live_asof) < str(end):
+                        meta["champion_online_update"] = update_online_pred(cfg)
+                except Exception as ue:
+                    meta["champion_online_update_error"] = str(ue)
                 return meta
         except Exception as e:
             rolling_error = str(e)

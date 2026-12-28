@@ -11,6 +11,7 @@ import pytest
 
 from app.services.production import fitted_state as fs
 from app.services.production import online
+from app.services.production import universe
 from app.services.production.train_ensemble import combine_ensemble
 
 CAL = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2023-01-02", "2023-12-29")]
@@ -188,7 +189,7 @@ def test_update_online_pred_uses_pinned_state(provider, tmp_path, monkeypatch):
     cfg = _online_cfg(tmp_path, provider)
     signals = Path(cfg["paths"]["signal_dir"])
     _train_dir(signals / "models")
-    monkeypatch.setattr(online, "filter_pred_tradeable", lambda pred, cfg: pred)
+    monkeypatch.setattr(universe, "filter_pred_tradeable", lambda pred, cfg: pred)
     monkeypatch.setattr(online, "build_handler_dataset", lambda *a, **k: pytest.fail("must not rebuild"))
 
     meta = online.update_online_pred(cfg)
@@ -206,7 +207,7 @@ def test_update_online_pred_fails_closed_on_corrupt_member(provider, tmp_path, m
     (signals / "pred_latest.meta.json").write_text(json.dumps({"asof": "old"}), encoding="utf-8")
     (signals / "models" / "linear.pkl").write_bytes(pickle.dumps("tampered"))
     before = _live_files(signals)
-    monkeypatch.setattr(online, "filter_pred_tradeable", lambda pred, cfg: pred)
+    monkeypatch.setattr(universe, "filter_pred_tradeable", lambda pred, cfg: pred)
 
     with pytest.raises(fs.FittedStateError):
         online.update_online_pred(cfg)
@@ -222,7 +223,7 @@ def _legacy(tmp_path: Path, provider: Path, monkeypatch, *, stateful: bool, weig
     (signals / "pred_latest.meta.json").write_text(
         json.dumps({"asof": "old", "ensemble_weights": weights}), encoding="utf-8"
     )
-    monkeypatch.setattr(online, "filter_pred_tradeable", lambda pred, cfg: pred)
+    monkeypatch.setattr(universe, "filter_pred_tradeable", lambda pred, cfg: pred)
     monkeypatch.setattr(online, "build_handler_dataset",
                         lambda cfg, end, **k: {"dataset": _dataset(end, stateful=stateful), "extra_features": []})
     return cfg, signals
@@ -291,8 +292,7 @@ def _adapt_env(tmp_path, provider, monkeypatch, *, fail_eval_for: int | None = N
     signals = Path(cfg["paths"]["signal_dir"])
     Path(cfg["paths"]["state_dir"]).mkdir(parents=True)
     _train_dir(signals / "models", names=("linear", "ridge"))
-    monkeypatch.setattr(online, "filter_pred_tradeable", lambda pred, cfg: pred)
-    monkeypatch.setattr(evolve, "filter_pred_tradeable", lambda pred, cfg: pred)
+    monkeypatch.setattr(universe, "filter_pred_tradeable", lambda pred, cfg: pred)
     monkeypatch.setattr(evolve, "ensure_qlib", lambda cfg: None)
     monkeypatch.setattr(evolve, "gate_promote", lambda *a, **k: (True, "test"))
     calls = {"n": 0, "windows": []}

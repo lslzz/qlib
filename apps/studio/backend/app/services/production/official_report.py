@@ -10,7 +10,7 @@ from typing import Any
 import pandas as pd
 
 from app.services.production.common import dump_json, ensure_qlib, report_subdir, state_path
-from app.services.production.config import load_pipeline_config, signal_pred_path
+from app.services.production.config import load_pipeline_config
 
 
 def _save_plotly_figures(figs: Any, out_dir: Path, prefix: str) -> list[str]:
@@ -108,7 +108,9 @@ def run_official_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         except Exception as e:
             artifacts["graphs"]["risk_analysis_graph_error"] = str(e)
 
-    pred_path = signal_pred_path(cfg)
+    from app.services.production.publication import current_signal_paths
+
+    pred_path = current_signal_paths(cfg)["pred"]
     if pred_path.exists():
         try:
             with pred_path.open("rb") as f:

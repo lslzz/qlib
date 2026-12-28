@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 from app.services.production.common import ensure_qlib
-from app.services.production.config import load_pipeline_config, signal_meta_path, signal_pred_path
+from app.services.production.config import load_pipeline_config
 from app.services.production.datasets import build_handler_dataset, predict_to_frame
 from app.services.production.evaluation_contract import (
     InsufficientSample,
@@ -303,6 +303,16 @@ def _promote_model_dir(staging: Path, final: Path) -> Path | None:
     return backup if backup.exists() else None
 
 
+def _restore_model_dir(final: Path, backup: Path | None) -> None:
+    """Undo ``_promote_model_dir`` when the release could not be made current."""
+    failed = final.with_name(f".{final.name}.failed-{os.getpid()}")
+    if final.exists():
+        os.replace(final, failed)
+    if backup is not None and backup.exists():
+        os.replace(backup, final)
+    shutil.rmtree(failed, ignore_errors=True)
+
+
 def train_and_publish(
     cfg: dict[str, Any] | None = None,
     *,
@@ -324,6 +334,9 @@ def train_and_publish(
 
     from qlib.workflow import R
 
+    from app.services.production.publication import current_release_id
+
+    base = current_release_id(cfg) if publish else None
     ensure_qlib(cfg)
     built = build_handler_dataset(cfg, dataset_kind=kind, instruments=instruments)
     signal_dir = Path(cfg["paths"]["signal_dir"])
@@ -340,6 +353,7 @@ def train_and_publish(
             publish=publish,
             model_dir=model_dir,
             final_model_dir=final_model_dir,
+            base=base,
         )
     finally:
         if model_dir.exists():
@@ -358,6 +372,7 @@ def _train_into_staging(
     publish: bool,
     model_dir: Path,
     final_model_dir: Path,
+    base: str | None = None,
 ) -> dict[str, Any]:
     from app.services.production import fitted_state as fs
 
@@ -502,13 +517,9 @@ def _train_into_staging(
         run_id=run_id,
     )
 
-    out = signal_pred_path(cfg)
+    signal_dir = Path(cfg["paths"]["signal_dir"])
     tag = kind.lower().replace("alpha", "a")
-    _atomic_pickle(out.parent / f"pred_{tag}.pkl", ens)
-    backup = _promote_model_dir(model_dir, final_model_dir)
-    if publish:
-        _atomic_pickle(out, ens)
-        _atomic_pickle(out.parent / "pred_tradeable.pkl", ens_tradeable)
+    _atomic_pickle(signal_dir / f"pred_{tag}.pkl", ens)
 
     asof = None
     if isinstance(ens.index, pd.MultiIndex):
@@ -540,9 +551,7 @@ def _train_into_staging(
         "run_id": run_id,
         "n_rows": int(len(ens)),
         "n_tradeable_rows": int(len(ens_tradeable)),
-        "signal_path": str(out),
         "model_dir": str(final_model_dir),
-        "model_backup_dir": str(backup) if backup else None,
         "fitted_state": {
             "mode": "pinned",
             "fingerprint": manifest["fitted_fingerprint"],
@@ -557,12 +566,22 @@ def _train_into_staging(
         if str(kind).lower() in {"alpha360", "360"}
         else 158 + len(meta["extra_features"])
     )
-    text = json.dumps(meta, ensure_ascii=False, indent=2)
+    swapped: dict[str, Path | None] = {}
     if publish:
-        _atomic_text(signal_meta_path(cfg), text)
-        _atomic_text(Path(cfg["paths"]["state_dir"]) / "last_train.json", text)
+        from app.services.production.publication import publish_release
+
+        def _swap_models():
+            swapped["backup"] = _promote_model_dir(model_dir, final_model_dir)
+            return lambda: _restore_model_dir(final_model_dir, swapped["backup"])
+
+        meta = publish_release(cfg, ens, meta, producer="train_publish", base=base, pre_commit=_swap_models)
     else:
-        _atomic_text(Path(cfg["paths"]["state_dir"]) / f"last_train_{tag}.json", text)
+        swapped["backup"] = _promote_model_dir(model_dir, final_model_dir)
+        meta["signal_path"] = str(signal_dir / f"pred_{tag}.pkl")
+    meta["model_backup_dir"] = str(swapped["backup"]) if swapped.get("backup") else None
+    text = json.dumps(meta, ensure_ascii=False, indent=2)
+    name = "last_train.json" if publish else f"last_train_{tag}.json"
+    _atomic_text(Path(cfg["paths"]["state_dir"]) / name, text)
     return meta
 
 

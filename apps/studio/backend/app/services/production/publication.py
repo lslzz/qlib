@@ -1,0 +1,543 @@
+"""Single write boundary for the live signal.
+
+Every publish writes one immutable release directory, then switches the atomic
+``CURRENT.json`` pointer. A release carries the *official* forward view: for
+each date, the cross-section that was first published for it. Later releases
+only append dates after the last official one; their recomputed history stays
+in the release's own ``pred.pkl`` as replay and never rewrites what was already
+published. The legacy ``pred_latest*`` files are mirrors of the current release
+for readers outside this process.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import pickle
+import shutil
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+import pandas as pd
+
+FORMAT = "studio_release_v1"
+RELEASES_DIR = "releases"
+CURRENT_FILE = "CURRENT.json"
+LOCK_FILE = ".publish.lock"
+RECEIPTS = "receipts.jsonl"
+PRED = "pred.pkl"
+OFFICIAL = "official.pkl"
+OFFICIAL_TRADEABLE = "official_tradeable.pkl"
+LEDGER = "ledger_dates.json"
+META = "meta.json"
+MANIFEST = "manifest.json"
+PAYLOAD = (PRED, OFFICIAL, OFFICIAL_TRADEABLE)
+MIRRORS = {OFFICIAL: "pred_latest.pkl", OFFICIAL_TRADEABLE: "pred_tradeable.pkl", META: "pred_latest.meta.json"}
+ANY_BASE: Any = object()
+
+
+class PublishError(RuntimeError):
+    """The live signal was left on its previous release."""
+
+
+class StaleBase(PublishError):
+    """Another release became current after this job read its base."""
+
+
+def _signal_dir(cfg: dict[str, Any]) -> Path:
+    return Path(cfg["paths"]["signal_dir"])
+
+
+def releases_root(cfg: dict[str, Any]) -> Path:
+    return _signal_dir(cfg) / RELEASES_DIR
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    with tmp.open("wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _atomic_copy(src: Path, dst: Path) -> None:
+    tmp = dst.with_name(f".{dst.name}.tmp-{os.getpid()}")
+    shutil.copyfile(src, tmp)
+    with tmp.open("rb+") as f:
+        os.fsync(f.fileno())
+    os.replace(tmp, dst)
+
+
+def _day(x: Any) -> str:
+    return str(pd.Timestamp(x).date())
+
+
+def current_release_id(cfg: dict[str, Any]) -> str | None:
+    p = _signal_dir(cfg) / CURRENT_FILE
+    if not p.is_file():
+        return None
+    rid = (json.loads(p.read_text(encoding="utf-8")) or {}).get("release_id")
+    return str(rid) if rid else None
+
+
+@dataclass(frozen=True)
+class Release:
+    release_id: str
+    path: Path
+    meta: dict[str, Any]
+    manifest: dict[str, Any]
+
+    def load(self, name: str = OFFICIAL) -> pd.DataFrame:
+        with (self.path / name).open("rb") as f:
+            return pickle.load(f)
+
+    def ledger(self) -> dict[str, str]:
+        return json.loads((self.path / LEDGER).read_text(encoding="utf-8"))
+
+    def verify(self) -> None:
+        for name, info in (self.manifest.get("files") or {}).items():
+            p = self.path / name
+            if not p.is_file():
+                raise PublishError(f"release {self.release_id}: missing {name}")
+            if p.stat().st_size != info["size"] or _sha256(p) != info["sha256"]:
+                raise PublishError(f"release {self.release_id}: {name} does not match manifest")
+
+
+def open_release(cfg: dict[str, Any], release_id: str, *, verify: bool = False) -> Release:
+    path = releases_root(cfg) / release_id
+    try:
+        manifest = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
+        meta = json.loads((path / META).read_text(encoding="utf-8"))
+    except FileNotFoundError as e:
+        raise PublishError(f"release {release_id} is incomplete: {e}") from e
+    if manifest.get("format") != FORMAT or manifest.get("release_id") != release_id:
+        raise PublishError(f"release {release_id}: unexpected manifest")
+    rel = Release(release_id, path, meta, manifest)
+    if verify:
+        rel.verify()
+    return rel
+
+
+def open_current(cfg: dict[str, Any]) -> Release | None:
+    rid = current_release_id(cfg)
+    return open_release(cfg, rid) if rid else None
+
+
+def current_signal_paths(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the pointer once so a reader's files all come from one release."""
+    rel = open_current(cfg)
+    sd = _signal_dir(cfg)
+    if rel is None:
+        return {"release_id": None, "pred": sd / "pred_latest.pkl", "tradeable": sd / "pred_tradeable.pkl",
+                "meta": sd / "pred_latest.meta.json", "replay": sd / "pred_latest.pkl"}
+    return {"release_id": rel.release_id, "pred": rel.path / OFFICIAL, "tradeable": rel.path / OFFICIAL_TRADEABLE,
+            "meta": rel.path / META, "replay": rel.path / PRED}
+
+
+def read_current_meta(cfg: dict[str, Any]) -> dict[str, Any]:
+    p = current_signal_paths(cfg)["meta"]
+    if not p.is_file():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+
+
+@contextmanager
+def publish_lock(cfg: dict[str, Any], *, timeout: float = 300.0) -> Iterator[None]:
+    """One writer at a time; held only for the short commit, never for training."""
+    sd = _signal_dir(cfg)
+    sd.mkdir(parents=True, exist_ok=True)
+    with (sd / LOCK_FILE).open("a+") as fh:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise PublishError(f"publish lock busy for {timeout:.0f}s") from None
+                time.sleep(0.2)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _normalize(pred: pd.DataFrame | pd.Series) -> pd.DataFrame:
+    if isinstance(pred, pd.Series):
+        pred = pred.to_frame(name="score")
+    if "score" not in pred.columns:
+        raise PublishError("pred needs a 'score' column")
+    if not (isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or [])):
+        raise PublishError("pred needs a (datetime, instrument) MultiIndex")
+    if pred.index.duplicated().any():
+        raise PublishError("pred has duplicate (datetime, instrument) keys")
+    if pred.empty:
+        raise PublishError("pred is empty")
+    return pred[["score"]].sort_index()
+
+
+def _dates(pred: pd.DataFrame) -> list[str]:
+    return sorted({_day(d) for d in pred.index.get_level_values("datetime").unique()})
+
+
+def _rows_on(pred: pd.DataFrame, days: list[str]) -> pd.DataFrame:
+    if not days:
+        return pred.iloc[0:0]
+    keep = pd.DatetimeIndex(pd.to_datetime(days))
+    return pred[pred.index.get_level_values("datetime").isin(keep)]
+
+
+def _conflicting_dates(old: pd.DataFrame, new: pd.DataFrame) -> list[str]:
+    a, b = old["score"], new["score"]
+    joined = pd.concat([a.rename("a"), b.rename("b")], axis=1, join="outer")
+    differs = joined["a"].isna() != joined["b"].isna()
+    both = joined["a"].notna() & joined["b"].notna()
+    differs |= both & ((joined["a"] - joined["b"]).abs() > 1e-9)
+    bad = differs.groupby(level="datetime").any()
+    return sorted(_day(d) for d in bad[bad].index)
+
+
+def extend_official(
+    official: pd.DataFrame | None, ledger: dict[str, str] | None, pred: pd.DataFrame, release_id: str
+) -> tuple[pd.DataFrame, dict[str, str], dict[str, Any]]:
+    """Append only dates after the last official date; report how replay differs."""
+    pred_dates = _dates(pred)
+    if official is None or not ledger:
+        return pred, {d: release_id for d in pred_dates}, {
+            "new_dates": len(pred_dates), "first_new": pred_dates[0], "last_new": pred_dates[-1],
+            "conflicting_dates": 0, "identical_dates": 0, "replay_only_dates": 0}
+    last = max(ledger)
+    new = [d for d in pred_dates if d > last]
+    overlap = [d for d in pred_dates if d <= last and d in ledger]
+    conflicts = _conflicting_dates(_rows_on(official, overlap), _rows_on(pred, overlap)) if overlap else []
+    out = pd.concat([official, _rows_on(pred, new)]).sort_index() if new else official
+    report = {
+        "new_dates": len(new),
+        "first_new": new[0] if new else None,
+        "last_new": new[-1] if new else None,
+        "conflicting_dates": len(conflicts),
+        "conflict_range": [conflicts[0], conflicts[-1]] if conflicts else None,
+        "identical_dates": len(overlap) - len(conflicts),
+        "replay_only_dates": len([d for d in pred_dates if d <= last and d not in ledger]),
+    }
+    return out, {**ledger, **{d: release_id for d in new}}, report
+
+
+def _new_release_id(producer: str) -> str:
+    tag = "".join(c if c.isalnum() else "-" for c in producer.lower())[:32]
+    return f"{datetime.now().strftime('%Y%m%dT%H%M%S%f')}-{tag}-{os.getpid()}"
+
+
+def _write_release(
+    root: Path,
+    release_id: str,
+    *,
+    payload: dict[str, Callable[[Path], None]],
+    ledger: dict[str, str],
+    meta: dict[str, Any],
+    manifest_extra: dict[str, Any],
+) -> Path:
+    tmp = root / f".tmp-{release_id}"
+    tmp.mkdir(parents=True)
+    try:
+        for name, write in payload.items():
+            write(tmp / name)
+        (tmp / LEDGER).write_text(json.dumps(ledger, sort_keys=True), encoding="utf-8")
+        (tmp / META).write_text(json.dumps(meta, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        files = {}
+        for name in (*payload, LEDGER, META):
+            p = tmp / name
+            with p.open("rb") as f:
+                os.fsync(f.fileno())
+            files[name] = {"size": p.stat().st_size, "sha256": _sha256(p)}
+        manifest = {"format": FORMAT, "release_id": release_id, "files": files, **manifest_extra}
+        (tmp / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        _fsync_dir(tmp)
+        final = root / release_id
+        os.replace(tmp, final)
+        _fsync_dir(root)
+        return final
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _pickle_writer(obj: Any) -> Callable[[Path], None]:
+    def _w(path: Path) -> None:
+        with path.open("wb") as f:
+            pickle.dump(obj, f)
+    return _w
+
+
+def _copy_writer(src: Path) -> Callable[[Path], None]:
+    return lambda path: shutil.copyfile(src, path)
+
+
+def _set_current(cfg: dict[str, Any], release_id: str, parent: str | None, producer: str) -> None:
+    body = {"release_id": release_id, "parent": parent, "producer": producer,
+            "switched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    _atomic_bytes(_signal_dir(cfg) / CURRENT_FILE, json.dumps(body, indent=2).encode("utf-8"))
+    _fsync_dir(_signal_dir(cfg))
+
+
+def refresh_mirrors(cfg: dict[str, Any], release: Release | None = None) -> list[str]:
+    rel = release or open_current(cfg)
+    if rel is None:
+        return []
+    sd = _signal_dir(cfg)
+    for src, dst in MIRRORS.items():
+        _atomic_copy(rel.path / src, sd / dst)
+    return list(MIRRORS.values())
+
+
+def mirrors_in_sync(cfg: dict[str, Any]) -> tuple[bool, list[str]]:
+    rel = open_current(cfg)
+    if rel is None:
+        return True, []
+    sd = _signal_dir(cfg)
+    files = rel.manifest.get("files") or {}
+    stale = [dst for src, dst in MIRRORS.items()
+             if not (sd / dst).is_file() or _sha256(sd / dst) != files.get(src, {}).get("sha256")]
+    return not stale, stale
+
+
+def _append_receipt(cfg: dict[str, Any], receipt: dict[str, Any]) -> None:
+    with (releases_root(cfg) / RECEIPTS).open("a", encoding="utf-8") as f:
+        f.write(json.dumps(receipt, ensure_ascii=False, default=str) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _bootstrap_legacy(cfg: dict[str, Any]) -> str | None:
+    """Adopt the pre-release live files byte-for-byte as the genesis release."""
+    sd = _signal_dir(cfg)
+    pred_p, trade_p, meta_p = sd / "pred_latest.pkl", sd / "pred_tradeable.pkl", sd / "pred_latest.meta.json"
+    if not pred_p.is_file():
+        return None
+    with pred_p.open("rb") as f:
+        pred = _normalize(pickle.load(f))
+    if trade_p.is_file():
+        trade_writer = _copy_writer(trade_p)
+    else:
+        from app.services.production.universe import filter_pred_tradeable
+
+        trade_writer = _pickle_writer(filter_pred_tradeable(pred, cfg))
+    meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
+    rid = _new_release_id("legacy_import")
+    dates = _dates(pred)
+    meta = {**meta, "release_id": rid, "parent_release_id": None, "producer": "legacy_import",
+            "legacy_replay": True, "official": {"first_date": dates[0], "last_date": dates[-1], "n_dates": len(dates)}}
+    root = releases_root(cfg)
+    root.mkdir(parents=True, exist_ok=True)
+    _write_release(
+        root, rid,
+        payload={PRED: _copy_writer(pred_p), OFFICIAL: _copy_writer(pred_p), OFFICIAL_TRADEABLE: trade_writer},
+        ledger={d: rid for d in dates}, meta=meta,
+        manifest_extra={"producer": "legacy_import", "parent": None,
+                        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "official": meta["official"],
+                        "legacy_replay": True, "note": "history before releases is model replay, not a forward record"},
+    )
+    _set_current(cfg, rid, None, "legacy_import")
+    refresh_mirrors(cfg, open_release(cfg, rid))
+    _append_receipt(cfg, {"release_id": rid, "producer": "legacy_import", "parent": None,
+                          "published_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ledger": meta["official"]})
+    return rid
+
+
+def ensure_bootstrapped(cfg: dict[str, Any]) -> str | None:
+    with publish_lock(cfg):
+        return current_release_id(cfg) or _bootstrap_legacy(cfg)
+
+
+def _models_ref(cfg: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
+    man = _signal_dir(cfg) / "models" / "manifest.json"
+    return {"fitted_state": meta.get("fitted_state"),
+            "models_manifest_sha256": _sha256(man) if man.is_file() else None}
+
+
+def publish_release(
+    cfg: dict[str, Any],
+    pred: pd.DataFrame | pd.Series,
+    meta: dict[str, Any],
+    *,
+    producer: str,
+    base: Any = ANY_BASE,
+    pre_commit: Callable[[], Callable[[], None] | None] | None = None,
+) -> dict[str, Any]:
+    """Write a release and make it current; the only way to change the live signal.
+
+    ``base`` is the release id the job started from; if another release became
+    current meanwhile the publish is refused. ``pre_commit`` runs under the lock
+    after that check (e.g. swapping the model dir) and may return an undo used if
+    the pointer switch then fails.
+    """
+    from app.services.production.universe import filter_pred_tradeable
+
+    pred = _normalize(pred)
+    root = releases_root(cfg)
+    root.mkdir(parents=True, exist_ok=True)
+    with publish_lock(cfg):
+        cur = current_release_id(cfg)
+        if base is not ANY_BASE and base != cur:
+            raise StaleBase(f"current release is {cur}, job started from {base}; refusing to overwrite")
+        cur = cur or _bootstrap_legacy(cfg)
+        prev = open_release(cfg, cur) if cur else None
+        rid = _new_release_id(producer)
+        official, ledger, report = extend_official(
+            prev.load(OFFICIAL) if prev else None, prev.ledger() if prev else None, pred, rid
+        )
+        tradeable = filter_pred_tradeable(official, cfg)
+        replay_dates = _dates(pred)
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        rel_meta = {
+            **meta,
+            "release_id": rid,
+            "parent_release_id": cur,
+            "producer": producer,
+            "published_at": now,
+            "asof": max(ledger),
+            "release_asof": replay_dates[-1],
+            "n_rows": int(len(official)),
+            "n_tradeable_rows": int(len(tradeable)),
+            "signal_path": str(_signal_dir(cfg) / MIRRORS[OFFICIAL]),
+            "official": {"last_date": max(ledger), "n_dates": len(ledger), **report},
+        }
+        path = _write_release(
+            root, rid,
+            payload={PRED: _pickle_writer(pred), OFFICIAL: _pickle_writer(official),
+                     OFFICIAL_TRADEABLE: _pickle_writer(tradeable)},
+            ledger=ledger, meta=rel_meta,
+            manifest_extra={"producer": producer, "parent": cur, "created_at": now,
+                            "replay_range": [replay_dates[0], replay_dates[-1]], "official": rel_meta["official"],
+                            "models": _models_ref(cfg, meta)},
+        )
+        undo = pre_commit() if pre_commit else None
+        try:
+            _set_current(cfg, rid, cur, producer)
+        except BaseException:
+            if undo:
+                undo()
+            raise
+        release = open_release(cfg, rid)
+        mirror_error = None
+        try:
+            refresh_mirrors(cfg, release)
+        except Exception as e:
+            mirror_error = str(e)
+        receipt = {"release_id": rid, "parent": cur, "producer": producer, "published_at": now,
+                   "path": str(path), "official": rel_meta["official"], "mirror_error": mirror_error}
+        _append_receipt(cfg, receipt)
+        try:
+            keep = int((cfg.get("publication") or {}).get("keep_release_payloads") or 40)
+            receipt["pruned"] = prune_releases(cfg, keep=keep)
+        except Exception as e:
+            receipt["prune_error"] = str(e)
+    return {**rel_meta, "receipt": receipt}
+
+
+PINS = "pins.json"
+
+
+def pin_release(cfg: dict[str, Any], release_id: str, *, role: str) -> None:
+    """Keep a release's payload from pruning (e.g. the gated champion)."""
+    p = releases_root(cfg) / PINS
+    pins = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    pins[role] = release_id
+    _atomic_bytes(p, json.dumps(pins, indent=2, sort_keys=True).encode("utf-8"))
+
+
+def pinned_ids(cfg: dict[str, Any]) -> set[str]:
+    p = releases_root(cfg) / PINS
+    return set((json.loads(p.read_text(encoding="utf-8")) or {}).values()) if p.is_file() else set()
+
+
+def republish(cfg: dict[str, Any], release_id: str, *, producer: str, base: Any = ANY_BASE, **kw) -> dict[str, Any]:
+    """Make an older release's model output current again as a *new* release.
+
+    Already published dates keep their official scores; the old release only
+    supplies scores for later dates.
+    """
+    old = open_release(cfg, release_id, verify=True)
+    keep = {k: v for k, v in old.meta.items()
+            if k not in {"release_id", "parent_release_id", "producer", "published_at", "official",
+                         "release_asof", "n_rows", "n_tradeable_rows", "signal_path"}}
+    keep["republished_from"] = release_id
+    return publish_release(cfg, old.load(PRED), keep, producer=producer, base=base, **kw)
+
+
+def prune_releases(cfg: dict[str, Any], *, keep: int = 40, protect: tuple[str, ...] = ()) -> list[str]:
+    """Drop payload pickles of old releases; manifests, meta and ledgers stay for audit."""
+    root = releases_root(cfg)
+    if not root.is_dir():
+        return []
+    cur = current_release_id(cfg)
+    rels = sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+    keep_ids = {p.name for p in rels[-keep:]} | {cur} | set(protect) | pinned_ids(cfg)
+    pruned = []
+    for p in rels:
+        if p.name in keep_ids:
+            continue
+        hit = False
+        for name in PAYLOAD:
+            if (p / name).exists():
+                (p / name).unlink()
+                hit = True
+        if hit:
+            pruned.append(p.name)
+    for p in root.glob(".tmp-*"):
+        try:
+            pid = int(p.name.rsplit("-", 1)[-1])
+        except ValueError:
+            continue
+        from app.services.production.scratch import _pid_alive
+
+        if pid != os.getpid() and not _pid_alive(pid):
+            shutil.rmtree(p, ignore_errors=True)
+    return pruned
+
+
+def publication_status(cfg: dict[str, Any], *, verify: bool = True) -> dict[str, Any]:
+    rel = open_current(cfg)
+    if rel is None:
+        return {"ok": False, "release_id": None, "reason": "no_current_release"}
+    out: dict[str, Any] = {"release_id": rel.release_id, "producer": rel.manifest.get("producer"),
+                           "official": rel.meta.get("official"), "asof": rel.meta.get("asof")}
+    try:
+        if verify:
+            rel.verify()
+        out["verified"] = verify
+    except PublishError as e:
+        out.update({"ok": False, "reason": str(e)})
+        return out
+    in_sync, stale = mirrors_in_sync(cfg)
+    out.update({"ok": in_sync, "mirrors_in_sync": in_sync, "stale_mirrors": stale})
+    if not in_sync:
+        out["reason"] = f"stale_mirrors:{stale}"
+    return out

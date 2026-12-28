@@ -565,10 +565,11 @@ def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) ->
     asof = overview.get("topk_asof")
     # Prefer production signal asof when present (overview may still carry legacy run noise)
     try:
-        from app.services.production.config import signal_meta_path
+        from app.services.production.config import load_pipeline_config
+        from app.services.production.publication import current_signal_paths
         import json as _json
 
-        mp = signal_meta_path()
+        mp = current_signal_paths(load_pipeline_config())["meta"]
         if mp.exists():
             meta = _json.loads(mp.read_text(encoding="utf-8"))
             if meta.get("asof"):
