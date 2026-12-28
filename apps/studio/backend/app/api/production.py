@@ -130,17 +130,21 @@ def production_run_train(
     background: BackgroundTasks,
     dataset: str = Query("Alpha158"),
     async_mode: bool = Query(True),
+    publish: bool = Query(False),
 ):
     from app.services.production.train_ensemble import train_and_publish
 
     cfg = load_pipeline_config()
 
     def _job():
-        return train_and_publish(cfg, dataset_kind=dataset)
+        return train_and_publish(cfg, dataset_kind=dataset, publish=publish)
 
     if async_mode:
         background.add_task(_job)
-        return ProductionRunResponse(ok=True, result={"started": True, "dataset": dataset, "mode": "background"})
+        return ProductionRunResponse(
+            ok=True,
+            result={"started": True, "dataset": dataset, "mode": "background", "publish": publish},
+        )
     try:
         return ProductionRunResponse(ok=True, result=_job())
     except Exception as e:

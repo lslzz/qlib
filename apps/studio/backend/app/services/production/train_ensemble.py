@@ -7,7 +7,9 @@ from __future__ import annotations
 import gc
 import importlib
 import json
+import os
 import pickle
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -243,6 +245,67 @@ def compute_valid_icir_weights(
     return {n: round(float(v), 6) for n, v in zip(names, w)}, metrics
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    with tmp.open("wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _atomic_pickle(path: Path, obj: Any) -> None:
+    _atomic_write_bytes(path, pickle.dumps(obj))
+
+
+def _atomic_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _model_staging_dir(signal_dir: Path, kind: str) -> Path:
+    from app.services.production.scratch import _pid_alive
+
+    root = signal_dir / ".staging"
+    if root.is_dir():
+        for d in root.iterdir():
+            try:
+                pid = int(d.name.rsplit("_", 1)[-1])
+            except ValueError:
+                continue
+            if d.is_dir() and pid != os.getpid() and not _pid_alive(pid):
+                shutil.rmtree(d, ignore_errors=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    p = root / f"models_{kind.lower()}_{stamp}_{os.getpid()}"
+    p.mkdir(parents=True, exist_ok=False)
+    return p
+
+
+def _promote_model_dir(staging: Path, final: Path, *, replace_all: bool) -> Path | None:
+    """Move trained models from ``staging`` into ``final``; return the backup dir.
+
+    With ``replace_all`` the previous ``final`` is kept as one backup under
+    ``<signal_dir>/.model_backups`` so a bad publish can be rolled back by hand.
+    Otherwise only the retrained ``*.pkl`` files replace their namesakes.
+    """
+    final.parent.mkdir(parents=True, exist_ok=True)
+    if not replace_all:
+        final.mkdir(parents=True, exist_ok=True)
+        for p in sorted(staging.glob("*.pkl")):
+            os.replace(p, final / p.name)
+        shutil.rmtree(staging, ignore_errors=True)
+        return None
+    backup_root = staging.parent.parent / ".model_backups"
+    backup_root.mkdir(parents=True, exist_ok=True)
+    backup = backup_root / final.relative_to(staging.parent.parent).as_posix().replace("/", "__")
+    if backup.exists():
+        shutil.rmtree(backup)
+    if final.exists():
+        os.replace(final, backup)
+    os.replace(staging, final)
+    return backup if backup.exists() else None
+
+
 def train_and_publish(
     cfg: dict[str, Any] | None = None,
     *,
@@ -264,22 +327,45 @@ def train_and_publish(
 
     ensure_qlib(cfg)
     built = build_handler_dataset(cfg, dataset_kind=kind, instruments=instruments)
+    signal_dir = Path(cfg["paths"]["signal_dir"])
+    final_model_dir = signal_dir / ("models" if publish else f"models_challenger/{kind.lower()}")
+    model_dir = _model_staging_dir(signal_dir, kind)
+    try:
+        meta = _train_into_staging(
+            cfg,
+            R=R,
+            built=built,
+            kind=kind,
+            applied=applied,
+            want=want,
+            publish=publish,
+            model_dir=model_dir,
+            final_model_dir=final_model_dir,
+        )
+    finally:
+        if model_dir.exists():
+            shutil.rmtree(model_dir, ignore_errors=True)
+    return meta
+
+
+def _train_into_staging(
+    cfg: dict[str, Any],
+    *,
+    R: Any,
+    built: dict[str, Any],
+    kind: str,
+    applied: dict[str, Any] | None,
+    want: set[str] | None,
+    publish: bool,
+    model_dir: Path,
+    final_model_dir: Path,
+) -> dict[str, Any]:
     dataset = built["dataset"]
     end = built["end"]
-
     pred_map: dict[str, pd.DataFrame] = {}
     valid_pred_map: dict[str, pd.DataFrame] = {}
     trained: list[str] = []
     skipped: list[str] = []
-    signal_dir = Path(cfg["paths"]["signal_dir"])
-    model_dir = signal_dir / ("models" if publish else f"models_challenger/{kind.lower()}")
-    model_dir.mkdir(parents=True, exist_ok=True)
-    if want is None:
-        for old_pkl in model_dir.glob("*.pkl"):
-            try:
-                old_pkl.unlink()
-            except OSError:
-                pass
 
     exp_name = cfg["ensemble"]["experiment_name"]
     with R.start(experiment_name=exp_name):
@@ -360,6 +446,14 @@ def train_and_publish(
             del model
             gc.collect()
 
+        if not trained:
+            raise RuntimeError(f"no model trained; live models left untouched: {skipped}")
+        fit_errors = [s for s in skipped if ":fit_error:" in s]
+        if publish and fit_errors:
+            raise RuntimeError(
+                f"refuse to publish a partial ensemble; live models left untouched: {fit_errors}"
+            )
+
         norm, ema_span, weight_mode, w_temp, min_w, max_w = _ensemble_blend_params(cfg)
         ens_weights: dict[str, float] | None = None
         valid_metrics: dict[str, dict[str, float]] = {}
@@ -382,15 +476,12 @@ def train_and_publish(
             run_id = None
 
     out = signal_pred_path(cfg)
-    out.parent.mkdir(parents=True, exist_ok=True)
     tag = kind.lower().replace("alpha", "a")
-    with (out.parent / f"pred_{tag}.pkl").open("wb") as f:
-        pickle.dump(ens, f)
+    _atomic_pickle(out.parent / f"pred_{tag}.pkl", ens)
+    backup = _promote_model_dir(model_dir, final_model_dir, replace_all=want is None)
     if publish:
-        with out.open("wb") as f:
-            pickle.dump(ens, f)
-        with (out.parent / "pred_tradeable.pkl").open("wb") as f:
-            pickle.dump(ens_tradeable, f)
+        _atomic_pickle(out, ens)
+        _atomic_pickle(out.parent / "pred_tradeable.pkl", ens_tradeable)
 
     asof = None
     if isinstance(ens.index, pd.MultiIndex):
@@ -420,6 +511,8 @@ def train_and_publish(
         "n_rows": int(len(ens)),
         "n_tradeable_rows": int(len(ens_tradeable)),
         "signal_path": str(out),
+        "model_dir": str(final_model_dir),
+        "model_backup_dir": str(backup) if backup else None,
     }
     # Stamp current train evidence even if process later overwrites signal meta elsewhere.
     meta["feature_dim_hint"] = (
@@ -427,13 +520,12 @@ def train_and_publish(
         if str(kind).lower() in {"alpha360", "360"}
         else 158 + len(meta["extra_features"])
     )
+    text = json.dumps(meta, ensure_ascii=False, indent=2)
     if publish:
-        signal_meta_path(cfg).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        state = Path(cfg["paths"]["state_dir"]) / "last_train.json"
-        state.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_text(signal_meta_path(cfg), text)
+        _atomic_text(Path(cfg["paths"]["state_dir"]) / "last_train.json", text)
     else:
-        state = Path(cfg["paths"]["state_dir"]) / f"last_train_{tag}.json"
-        state.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_text(Path(cfg["paths"]["state_dir"]) / f"last_train_{tag}.json", text)
     return meta
 
 
@@ -444,7 +536,7 @@ def alpha360_instruments(cfg: dict[str, Any]) -> str | None:
     return str(inst) if inst else None
 
 
-def train_alpha360(cfg: dict[str, Any] | None = None, *, publish: bool = True) -> dict[str, Any]:
+def train_alpha360(cfg: dict[str, Any] | None = None, *, publish: bool = False) -> dict[str, Any]:
     """Explicit Alpha360 training entry (capability #2)."""
     cfg = cfg or load_pipeline_config()
     return train_and_publish(

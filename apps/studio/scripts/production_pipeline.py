@@ -8,8 +8,8 @@ Examples:
   python production_pipeline.py weekly
   python production_pipeline.py status
   python production_pipeline.py factor-gates
-  python production_pipeline.py train
-  python production_pipeline.py train-alpha360
+  python production_pipeline.py train [Alpha158] [--publish]   # candidate only unless --publish
+  python production_pipeline.py train-alpha360 [--publish]
   python production_pipeline.py rolling-online
   python production_pipeline.py portfolio [all|topk_dropout|soft_topk|enhanced]
   python production_pipeline.py accuracy-report
@@ -55,6 +55,10 @@ def _print(obj) -> None:
     print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
 
 
+def _wants_publish(argv: list[str]) -> bool:
+    return "--publish" in argv[1:]
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(argv or sys.argv[1:])
     if not argv or argv[0] in {"-h", "--help"}:
@@ -93,13 +97,11 @@ def main(argv: list[str] | None = None) -> int:
         all_accepted = any(a in {"--all", "--all-accepted", "all"} for a in argv[1:])
         _print(promote_accepted_factors(cfg, names=names or None, all_accepted=all_accepted))
     elif cmd == "train":
-        dataset = None
-        if len(argv) > 1 and argv[1] not in {"--", "-h"}:
-            dataset = argv[1]
-        _print(train_and_publish(cfg, dataset_kind=dataset))
+        positional = [a for a in argv[1:] if not a.startswith("-")]
+        dataset = positional[0] if positional else None
+        _print(train_and_publish(cfg, dataset_kind=dataset, publish=_wants_publish(argv)))
     elif cmd in {"train-alpha360", "alpha360"}:
-        publish = not any(a in {"--no-publish", "--no_publish"} for a in argv[1:])
-        _print(train_alpha360(cfg, publish=publish))
+        _print(train_alpha360(cfg, publish=_wants_publish(argv)))
     elif cmd == "online":
         _print(run_online_step(cfg))
     elif cmd in {"rolling-online", "rolling"}:
@@ -180,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             ("1_rolling_online", lambda: __import__(
                 "app.services.production.rolling_online", fromlist=["run_rolling_online"]
             ).run_rolling_online(cfg, mode="auto")),
-            ("2_alpha360", lambda: train_alpha360(cfg)),
+            ("2_alpha360", lambda: train_alpha360(cfg, publish=False)),
             ("3_portfolio", lambda: __import__(
                 "app.services.production.portfolio_run", fromlist=["run_portfolio"]
             ).run_portfolio(cfg, mode="all")),
@@ -190,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
             ("5_interpret", lambda: __import__(
                 "app.services.production.interpret", fromlist=["run_interpret"]
             ).run_interpret(cfg)),
-            ("6_multimodel_train", lambda: train_and_publish(cfg)),
+            ("6_multimodel_train", lambda: train_and_publish(cfg, publish=False)),
             ("7_official_report", lambda: __import__(
                 "app.services.production.official_report", fromlist=["run_official_report"]
             ).run_official_report(cfg)),

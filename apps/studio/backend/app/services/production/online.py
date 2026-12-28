@@ -18,13 +18,28 @@ from app.services.production.datasets import build_handler_dataset, predict_to_f
 from app.services.production.train_ensemble import (
     _ensemble_blend_params,
     average_ensemble,
+    _atomic_pickle,
+    _atomic_text,
     combine_ensemble,
-    train_and_publish,
 )
 from app.services.production.universe import filter_pred_tradeable
 
 
+def _sessions_after(cfg: dict[str, Any], asof: str) -> int | None:
+    """Provider trading sessions strictly after ``asof``; None if no calendar."""
+    cal_path = Path((cfg.get("paths") or {}).get("provider_uri") or "") / "calendars" / "day.txt"
+    if not cal_path.is_file():
+        return None
+    day = str(pd.Timestamp(asof).date())
+    return sum(1 for x in cal_path.read_text(encoding="utf-8").split() if x > day)
+
+
 def _signal_age_days(cfg: dict[str, Any]) -> float | None:
+    """Signal age in trading sessions behind the provider calendar.
+
+    Falls back to natural days only when the provider calendar is unavailable,
+    so a Friday signal on Monday is 1 session old, not 3 days.
+    """
     meta_p = signal_meta_path(cfg)
     if not meta_p.exists():
         return None
@@ -35,6 +50,9 @@ def _signal_age_days(cfg: dict[str, Any]) -> float | None:
         asof = meta.get("asof")
         if not asof:
             return None
+        sessions = _sessions_after(cfg, asof)
+        if sessions is not None:
+            return float(sessions)
         return float((pd.Timestamp(datetime.now().date()) - pd.Timestamp(asof)).days)
     except Exception:
         return None
@@ -109,10 +127,8 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     ens = combine_ensemble(pred_map, weights=weights, norm=norm, ema_span=ema_span)
     ens_t = filter_pred_tradeable(ens, cfg)
     out = signal_pred_path(cfg)
-    with out.open("wb") as f:
-        pickle.dump(ens, f)
-    with (out.parent / "pred_tradeable.pkl").open("wb") as f:
-        pickle.dump(ens_t, f)
+    _atomic_pickle(out, ens)
+    _atomic_pickle(out.parent / "pred_tradeable.pkl", ens_t)
     asof = str(pd.Timestamp(ens.index.get_level_values("datetime").max()).date())
     meta = {
         "published_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -141,7 +157,7 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     }
     if predict_errors:
         meta["predict_errors"] = predict_errors
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
     return meta
 
 
@@ -180,20 +196,24 @@ def run_online_step(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         except Exception as e:
             rolling_error = str(e)
 
+    # The daily path never trains into live: a wanted retrain is only reported, and
+    # candidates go through the evolve challenger gate or an explicit `train --publish`.
     retrain, reason = need_retrain(cfg)
-    if retrain:
-        meta = train_and_publish(cfg)
-        meta["online_decision"] = {"retrain": True, "reason": reason, "rolling_error": rolling_error}
-        return meta
+    decision = {
+        "retrain": False,
+        "retrain_wanted": retrain,
+        "reason": reason,
+        "rolling_error": rolling_error,
+    }
     try:
         meta = update_online_pred(cfg)
-        meta["online_decision"] = {"retrain": False, "reason": reason, "rolling_error": rolling_error}
-        return meta
     except Exception as e:
-        meta = train_and_publish(cfg)
-        meta["online_decision"] = {
-            "retrain": True,
-            "reason": f"update_failed:{e}",
-            "rolling_error": rolling_error,
+        return {
+            "ok": False,
+            "error": f"update_failed:{e}",
+            "signal_age_sessions": _signal_age_days(cfg),
+            "online_decision": decision,
         }
-        return meta
+    meta["ok"] = True
+    meta["online_decision"] = decision
+    return meta
