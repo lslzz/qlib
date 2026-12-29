@@ -31,7 +31,7 @@ from app.db.models import (
     PortfolioPosition,
     PortfolioTrade,
 )
-from app.services.order_rules import commission, settle
+from app.services.order_rules import commission, sellable_shares, settle
 from app.services.event_risk import screen_events_batch
 from app.services.fundamental_risk import screen_fundamentals_batch
 from app.services.industry_service import (
@@ -723,6 +723,7 @@ def build_rebalance_plan(
                 "instrument": inst,
                 "name": p.get("name") or q_name,
                 "shares": shares,
+                "sellable": sellable_shares(shares, int(p.get("locked_shares") or 0)),
                 "avg_cost": float(p.get("avg_cost") or 0.0),
                 "price": round(price, 3),
                 "change": chg,
@@ -798,6 +799,9 @@ def build_rebalance_plan(
                     keep_list.append(pos)
                 elif require_executable and not pos["executable"]:
                     pos["_lock_reason"] = f"{pos['price_note'] or '无可成交报价'}，暂不生成卖出单"
+                    keep_list.append(pos)
+                elif pos["sellable"] < pos["shares"]:
+                    pos["_lock_reason"] = "当日买入的股份受 T+1 限制，下一交易日再卖出"
                     keep_list.append(pos)
                 else:
                     exit_candidates.append(pos)
@@ -960,6 +964,9 @@ def build_rebalance_plan(
         target_amt = invest_budget * w
         target_shares = int(math.floor(target_amt / max(pos["price"], 1e-6) / 100.0)) * 100
         delta_shares = target_shares - pos["shares"]
+        if -delta_shares > pos["sellable"]:
+            delta_shares = -(pos["sellable"] // 100 * 100)
+            target_shares = pos["shares"] + delta_shares
         delta_amt = abs(delta_shares) * pos["price"]
         pnl_pct = ((pos["price"] / pos["avg_cost"]) - 1.0) if pos["avg_cost"] > 0 else None
         cur_weight = (pos["market_value"] / total_equity) if total_equity > 0 else 0.0
@@ -1028,6 +1035,7 @@ def build_rebalance_plan(
                 "l1": pos["l1"],
                 "l2": pos["l2"],
                 "shares": pos["shares"],
+                "sellable_shares": pos["sellable"],
                 "avg_cost": round(pos["avg_cost"], 3),
                 "price": pos["price"],
                 "change": pos["change"],
@@ -1457,6 +1465,17 @@ def _open_positions(db: Session, account_key: str) -> list[PortfolioPosition]:
             .filter(PortfolioPosition.account_key == account_key, PortfolioPosition.shares > 0).all())
 
 
+def _locked_shares(db: Session, account_key: str, day: str) -> dict[str, int]:
+    """Shares bought on or after ``day``; T+1 keeps them from being sold that day."""
+    locked: dict[str, int] = {}
+    rows = (db.query(PortfolioTrade.instrument, PortfolioTrade.shares)
+            .filter(PortfolioTrade.account_key == account_key, PortfolioTrade.side == "BUY",
+                    PortfolioTrade.trade_date >= day))
+    for inst, shares in rows:
+        locked[inst] = locked.get(inst, 0) + int(shares)
+    return locked
+
+
 def _normalize_order(raw: dict[str, Any], default_source: str) -> dict[str, Any]:
     side = str(raw.get("side") or "").upper()
     if side not in {"BUY", "SELL"}:
@@ -1505,9 +1524,10 @@ def execute_rebalance_orders(
     if not rows:
         raise ValueError("没有订单")
     now = _now()
-    tdate = (trade_date or now.date().isoformat()).strip()
-    if _parse_stamp(tdate, "%Y-%m-%d", "trade_date").date() > now.date():
+    day = _parse_stamp((trade_date or now.date().isoformat()).strip(), "%Y-%m-%d", "trade_date").date()
+    if day > now.date():
         raise ValueError("trade_date 不能晚于今天")
+    tdate = day.isoformat()
     asof = (signal_asof or tdate).strip()
     for o in rows:
         if o["filled_at"]:
@@ -1591,18 +1611,25 @@ def _book(db: Session, cfg: PortfolioConfig, rows: list[dict[str, Any]], *, tdat
     clipped: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    locked = _locked_shares(db, account_key, tdate)
     for o in sorted(rows, key=lambda x: 0 if x["side"] == "SELL" else 1):
         inst, side, sim = o["instrument"], o["side"], o["source"] == "simulated"
         pos = held.get(inst)
         price = float(pricing[inst]["price"]) if sim else o["price"]
+        held_n = pos.shares if pos else 0
+        free = sellable_shares(held_n, locked.get(inst, 0))
+        if side == "SELL" and not sim and free < held_n and free < o["shares"] <= held_n:
+            raise ValueError(f"{inst}: T+1 限制，{held_n - free} 股为当日买入，今日可卖 {free} 股")
         try:
-            fill = settle(side, o["shares"], price, cash=cash, held=pos.shares if pos else 0, clip=sim,
-                          fee=o["commission"])
+            fill = settle(side, o["shares"], price, cash=cash, held=free, clip=sim, fee=o["commission"])
         except ValueError as e:
             raise ValueError(f"{inst}: {e}") from e
         if fill is None:
-            skipped.append({"instrument": inst, "side": side,
-                            "reason": "现金不足一手" if side == "BUY" else "无可卖持仓"})
+            if side == "BUY":
+                reason = "现金不足一手"
+            else:
+                reason = "T+1 限制，当日买入不可卖" if held_n and not free else "无可卖持仓"
+            skipped.append({"instrument": inst, "side": side, "reason": reason})
             continue
         if fill.clipped:
             clipped.append({"instrument": inst, "side": side, "requested": o["shares"], "filled": fill.shares})
@@ -1678,11 +1705,13 @@ def get_portfolio_dashboard(
         .filter(PortfolioPosition.account_key == account_key, PortfolioPosition.shares > 0)
         .all()
     )
+    locked = _locked_shares(db, account_key, _now().date().isoformat()) if pos_rows else {}
     positions = [
         {
             "instrument": p.instrument,
             "name": p.name,
             "shares": p.shares,
+            "locked_shares": locked.get(p.instrument, 0),
             "avg_cost": p.avg_cost,
             "entry_date": p.entry_date,
             "l1": p.l1_industry,

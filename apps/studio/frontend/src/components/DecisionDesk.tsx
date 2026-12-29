@@ -1338,6 +1338,11 @@ export default function DecisionDesk() {
                             <td className="px-3 py-2 text-on-surface-variant">{h.l2}</td>
                             <td className="px-3 py-2 text-right font-label-mono tabular-nums">
                               {h.shares}
+                              {h.sellable_shares != null && h.sellable_shares < h.shares && (
+                                <div className="text-[10px] text-on-surface-variant" title="T+1：当日买入的股份次日可卖">
+                                  可卖 {h.sellable_shares}
+                                </div>
+                              )}
                             </td>
                             <td className="px-3 py-2 text-right font-label-mono tabular-nums">
                               <div className={h.executable === false ? "text-tertiary" : ""} title={h.price_note || h.price_time || ""}>

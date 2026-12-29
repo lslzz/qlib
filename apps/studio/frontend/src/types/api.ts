@@ -970,6 +970,7 @@ export interface RebalanceBuyOrder extends PriceProvenance {
 
 export interface RebalanceHoldItem extends PriceProvenance {
   exit_blocked?: boolean;
+  sellable_shares?: number;
   instrument: string;
   name: string;
   l1: string;

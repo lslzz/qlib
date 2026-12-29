@@ -160,8 +160,9 @@ def test_manual_fill_rules_are_atomic(ledger):
     r = c.post("/api/portfolio/execute", json={"source": "manual", "orders": [_order(shares=200), _order(shares=100)]})
     assert r.status_code == 400
     assert _state(make)[:2] == (3000.0, {})
-    r = c.post("/api/portfolio/execute", json={"source": "manual", "idempotency_key": "manual-0001", "orders": [
-        _order(shares=200, price=9.5, commission=0.0, filled_at=f"{DAY} 10:00:00")]})
+    r = c.post("/api/portfolio/execute", json={"source": "manual", "idempotency_key": "manual-0001",
+                                               "trade_date": "2026-12-17", "orders": [
+        _order(shares=200, price=9.5, commission=0.0, filled_at="2026-12-17 10:00:00")]})
     assert r.status_code == 200
     quotes["SH600183"]["close"] = 12.0
     c.post("/api/portfolio/snapshot", json=None, params={"snap_date": DAY})
@@ -169,7 +170,7 @@ def test_manual_fill_rules_are_atomic(ledger):
     assert cash == pytest.approx(1100.0) and pos == {"SH600183": 200}
     t = trades[0]
     assert (t.price, t.commission, t.source, t.price_source, t.filled_at) == (9.5, 0.0, "manual", "user_input",
-                                                                              f"{DAY} 10:00:00")
+                                                                              "2026-12-17 10:00:00")
     r = c.post("/api/portfolio/execute", json={"source": "manual", "orders": [_order("SELL", 300)]})
     assert r.status_code == 400
     r = c.post("/api/portfolio/execute", json={"source": "manual", "orders": [_order("SELL", 50)]})
@@ -252,3 +253,66 @@ def test_fills_stay_bound_to_the_reviewed_release(ledger, monkeypatch):
     bad = {"source": "manual", "release_id": "../x", "orders": [_order()]}
     assert c.post("/api/portfolio/execute", json=bad).status_code == 400
     assert len(_state(make)[2]) == 1
+
+
+def _manual(c, order, day=DAY):
+    return c.post("/api/portfolio/execute", json={"source": "manual", "trade_date": day, "orders": [order]})
+
+
+def test_same_day_buys_cannot_be_sold(ledger):
+    c, make, _ = ledger
+    c.put("/api/portfolio/config", json={"cash_balance": 10000})
+    assert c.post("/api/portfolio/execute", json={"orders": [_order(shares=200)]}).status_code == 200
+    before = _state(make)[:2]
+    r = c.post("/api/portfolio/execute", json={"orders": [_order("SELL", 200)]})
+    assert r.status_code == 400 and "T+1" in r.json()["detail"]
+    r = _manual(c, _order("SELL", 100))
+    assert r.status_code == 400 and "T+1" in r.json()["detail"]
+    # A backdated sale cannot release them either.
+    assert _manual(c, _order("SELL", 100), "2026-12-17").status_code == 400
+    assert _state(make)[:2] == before and len(_state(make)[2]) == 1
+
+
+def test_only_settled_shares_are_sellable(ledger):
+    c, make, _ = ledger
+    c.put("/api/portfolio/config", json={"cash_balance": 10000})
+    assert _manual(c, _order(shares=100), "2026-12-17").status_code == 200
+    assert c.post("/api/portfolio/execute", json={"orders": [_order(shares=200)]}).status_code == 200
+    r = _manual(c, _order("SELL", 200))
+    assert r.status_code == 400 and "今日可卖 100 股" in r.json()["detail"]
+    out = c.post("/api/portfolio/execute", json={"orders": [_order("SELL", 300), _order("SELL", 100)]}).json()
+    assert out["clipped"][0]["filled"] == 100 and "T+1" in out["skipped"][0]["reason"]
+    assert _state(make)[1] == {"SH600183": 200}
+
+
+def test_shares_settle_on_the_next_day(ledger, monkeypatch):
+    c, make, quotes = ledger
+    c.put("/api/portfolio/config", json={"cash_balance": 10000})
+    c.post("/api/portfolio/execute", json={"orders": [_order()]})
+    nxt = "2026-12-21"
+    monkeypatch.setattr(rs, "_now", lambda: datetime(2026, 12, 21, 14, 45))
+    monkeypatch.setattr(rs, "_session_days", lambda: [DAY, nxt])
+    for q in quotes.values():
+        q["quote_time"] = f"{nxt} 14:44:30"
+    assert c.post("/api/portfolio/execute", json={"orders": [_order("SELL", 100)]}).json()["executed_count"] == 1
+    assert _state(make)[1] == {}
+
+
+def test_plan_does_not_sell_locked_shares(ledger):
+    held = [{"instrument": "SH600000", "shares": 1000, "avg_cost": 10.0, "locked_shares": 1000}]
+    quotes = {i: {"close": 10.0, "change": 0.0} for i in ("SH600183", "SH600000")}
+    p = _plan(0.0, held, quotes=quotes)
+    assert p["sells"] == [] and p["buys"] == [] and "T+1" in p["holds"][0]["note"]
+    big = [{"instrument": "SH600183", "shares": 2000, "avg_cost": 10.0, "locked_shares": 1000}]
+    ranked = [{"instrument": "SH600183", "score": 2.0, "rank": 1, "percentile": 100.0}]
+    kw = dict(ranked_rows=ranked, positions=big, cash_balance=0.0, total_capital=20000.0, topk=1, n_drop=0,
+              max_per_l2=1, target_exposure=0.2, use_inverse_vol=False, industry_map={}, vol_map={},
+              quotes=quotes, signal_asof="2026-12-17", today=date(2026, 12, 18))
+    trim = rs.build_rebalance_plan(**kw)["sells"][0]
+    assert (trim["order_shares"], trim["target_shares"]) == (1000, 1000)
+
+    c, _, _ = ledger
+    c.put("/api/portfolio/config", json={"cash_balance": 30000, "topk": 1, "n_drop": 1})
+    c.post("/api/portfolio/execute", json={"orders": [_order(shares=1000, inst="SH600000")]})
+    plan = c.get("/api/portfolio/dashboard").json()["plan"]
+    assert plan["sells"] == [] and plan["holds"][0]["sellable_shares"] == 0

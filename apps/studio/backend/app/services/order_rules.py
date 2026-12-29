@@ -41,6 +41,11 @@ class Fill:
     clipped: bool = False
 
 
+def sellable_shares(held: int, locked: int = 0) -> int:
+    """Shares free under T+1: those bought on the trading day cannot be sold."""
+    return max(held - max(locked, 0), 0)
+
+
 def settle(side: str, shares: int, price: float, *, cash: float, held: int, clip: bool,
            fee: float | None = None) -> Fill | None:
     """Apply one order against the account.
