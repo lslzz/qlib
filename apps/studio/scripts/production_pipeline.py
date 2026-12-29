@@ -12,7 +12,7 @@ Examples:
   python production_pipeline.py train [Alpha158] [--publish]   # candidate only unless --publish
   python production_pipeline.py train-alpha360 [--publish]
   python production_pipeline.py rolling-online
-  python production_pipeline.py portfolio [all|topk_dropout|soft_topk|enhanced]
+  python production_pipeline.py portfolio [all|topk_dropout|soft_topk|enhanced|weekly]
   python production_pipeline.py accuracy-report
   python production_pipeline.py hyperparam
   python production_pipeline.py apply-hyperparam

@@ -134,6 +134,34 @@ def _ensure_qlib() -> None:
 # Signal, Volatility & Regime Data Loaders
 # ---------------------------------------------------------------------------
 
+def rank_cross_section(scores: pd.Series) -> list[dict[str, Any]]:
+    """Main-board ranking rows consumed by ``build_rebalance_plan``."""
+    s = pd.to_numeric(scores, errors="coerce").dropna()
+    rows: list[dict[str, Any]] = []
+    for inst_raw, val in s.items():
+        inst = normalize_instrument(str(inst_raw))
+        if not _is_main_board(inst):
+            continue
+        rows.append({"instrument": inst, "score": float(val)})
+
+    rows.sort(key=lambda r: r["score"], reverse=True)
+    total = len(rows)
+    for idx, row in enumerate(rows):
+        row["rank"] = idx + 1
+        row["total_universe"] = total
+        row["percentile"] = round((1.0 - idx / max(total - 1, 1)) * 100.0, 2) if total > 1 else 100.0
+    return rows
+
+
+def plan_quote_pool(ranked_rows: list[dict[str, Any]], held: list[str], topk: int) -> list[str]:
+    """Holdings plus the ranked candidates that get quotes and volatility."""
+    candidate_insts = [r["instrument"] for r in ranked_rows[: max(topk * 4, 40)]]
+    return list(dict.fromkeys(list(held) + candidate_insts))
+
+
+REGIME_BREADTH_SAMPLE = 300
+
+
 def load_latest_signal_rankings() -> tuple[str | None, list[dict[str, Any]]]:
     """Load latest main-board cross-section sorted descending by model score."""
     cfg = load_pipeline_config()
@@ -172,20 +200,7 @@ def load_latest_signal_rankings() -> tuple[str | None, list[dict[str, Any]]]:
         asof = datetime.now().strftime("%Y-%m-%d")
         sub = df
 
-    s = pd.to_numeric(sub[score_col], errors="coerce").dropna()
-    rows: list[dict[str, Any]] = []
-    for inst_raw, val in s.items():
-        inst = normalize_instrument(str(inst_raw))
-        if not _is_main_board(inst):
-            continue
-        rows.append({"instrument": inst, "score": float(val)})
-
-    rows.sort(key=lambda r: r["score"], reverse=True)
-    total = len(rows)
-    for idx, row in enumerate(rows):
-        row["rank"] = idx + 1
-        row["total_universe"] = total
-        row["percentile"] = round((1.0 - idx / max(total - 1, 1)) * 100.0, 2) if total > 1 else 100.0
+    rows = rank_cross_section(sub[score_col])
 
     _SIGNAL_CACHE.update({"path": str(target), "mtime": mtime, "asof": asof, "rows": rows})
     return asof, rows
@@ -395,8 +410,6 @@ def _load_shadow_curves() -> dict[str, Any]:
         pkl_candidates = [
             pdir / "report_normal.pkl",
             pdir / "report_normal_1day.pkl",
-            report_dir / "portfolio_soft_topk" / "report_normal.pkl",
-            report_dir / "soft_topk" / "report_normal_1day.pkl",
         ]
         summary_file = pdir / "summary.json"
         if not summary_file.exists():
@@ -1377,9 +1390,7 @@ def get_portfolio_dashboard(
     ]
 
     # Collect candidate + held instruments for price/vol lookups
-    candidate_insts = [r["instrument"] for r in ranked_rows[: max(cfg.topk * 4, 40)]]
-    held_insts = [p["instrument"] for p in positions]
-    quote_pool = list(dict.fromkeys(held_insts + candidate_insts))
+    quote_pool = plan_quote_pool(ranked_rows, [p["instrument"] for p in positions], int(cfg.topk))
 
     quotes = _fetch_sina_quotes_many(quote_pool) if quote_pool else {}
     missing_price_insts = [i for i in quote_pool if not (quotes.get(i) or {}).get("close")]
@@ -1389,7 +1400,7 @@ def get_portfolio_dashboard(
     regime = compute_regime_exposure(
         asof,
         use_market_regime=bool(cfg.use_market_regime),
-        sample_instruments=[r["instrument"] for r in ranked_rows[:300]],
+        sample_instruments=[r["instrument"] for r in ranked_rows[:REGIME_BREADTH_SAMPLE]],
     )
 
     plan = build_rebalance_plan(

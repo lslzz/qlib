@@ -79,7 +79,9 @@ def run_official_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     else:
         from app.services.production.portfolio_run import run_soft_topk
 
-        run_soft_topk(cfg)
+        res = run_soft_topk(cfg)
+        if res.get("status") == "blocked":
+            artifacts["sources"]["report_normal_blocked"] = res.get("blocked_reason")
         soft = Path(cfg["paths"]["report_dir"]) / "portfolio_soft_topk" / "report_normal.pkl"
         report_normal = pd.read_pickle(soft) if soft.exists() else None
         artifacts["sources"]["report_normal"] = str(soft)

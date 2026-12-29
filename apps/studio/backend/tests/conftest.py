@@ -30,6 +30,9 @@ def _write_sandbox_pipeline() -> Path:
             "factor_candidates": str(_SANDBOX_ROOT / "factor_candidates.yaml"),
         }
     )
+    portfolio = (raw.get("capabilities") or {}).get("portfolio")
+    if portfolio is not None:
+        portfolio["riskdata_root"] = str(_SANDBOX_ROOT / "state" / "riskdata")
     _SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
     out = _SANDBOX_ROOT / "pipeline.yaml"
     out.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")

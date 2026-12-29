@@ -148,7 +148,8 @@ def test_refresh_portfolio_if_stale_triggers_incremental_when_signal_advances(tm
 
     today = datetime.now().strftime("%Y-%m-%d")
     (state_dir / "last_portfolio.json").write_text(
-        json.dumps({"finished_at": f"{today} 09:00:00", "topk_dropout": {"end": "2026-12-15"}}),
+        json.dumps({"finished_at": f"{today} 09:00:00", "topk_dropout": {
+            "end": "2026-12-15", "backtest_protocol": portfolio_run._BACKTEST_PROTOCOL}}),
         encoding="utf-8",
     )
     (signal_dir / "pred_latest.meta.json").write_text(
@@ -160,7 +161,8 @@ def test_refresh_portfolio_if_stale_triggers_incremental_when_signal_advances(tm
     monkeypatch.setattr(
         portfolio_run,
         "run_topk_dropout",
-        lambda c: (called.__setitem__("topk", called["topk"] + 1) or {"ok": True, "end": "2026-12-17"}),
+        lambda c: (called.__setitem__("topk", called["topk"] + 1) or {"ok": True, "end": "2026-12-17",
+                                                                    "backtest_protocol": portfolio_run._BACKTEST_PROTOCOL}),
     )
     monkeypatch.setattr(
         portfolio_run,

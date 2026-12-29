@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import pickle
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -12,67 +14,53 @@ import pandas as pd
 from app.services.production.common import (
     dump_json,
     ensure_qlib,
-    load_signal_pred,
     report_subdir,
     state_path,
 )
 from app.services.production.config import load_pipeline_config
-from app.services.production.universe import filter_pred_tradeable
+
+_BACKTEST_PROTOCOL = "point_in_time_v1"
 
 
-def _pred_for_backtest(cfg: dict[str, Any], start: str, end: str) -> pd.DataFrame:
-    """Tradeable signal only; drop names with any NaN/$None close in the window.
-
-    SoftTopk order valuation crashes when a held name has deal_price None
-    (qlib Exchange.calculate_amount_position_value with only_tradable=False).
-    """
-    pred = filter_pred_tradeable(load_signal_pred(cfg), cfg)
-    if not isinstance(pred.index, pd.MultiIndex) or "instrument" not in (pred.index.names or []):
-        return pred
-    from qlib.data import D
-
-    instruments = sorted({str(x) for x in pred.index.get_level_values("instrument")})
-    if not instruments:
-        return pred
-    close = D.features(instruments, ["$close"], start_time=start, end_time=end)
-    if close is None or close.empty:
-        return pred
-    bad = close["$close"].isna().groupby(level="instrument").any()
-    bad_inst = {str(i) for i, flag in bad.items() if bool(flag)}
-    if not bad_inst:
-        return pred
-    keep = [inst not in bad_inst for inst in pred.index.get_level_values("instrument")]
-    out = pred.loc[keep]
-    return out
+def _caps(cfg: dict[str, Any]) -> dict[str, Any]:
+    return cfg.get("capabilities", {}).get("portfolio") or {}
 
 
 def riskdata_root(cfg: dict[str, Any]) -> Path:
-    caps = cfg.get("capabilities", {}).get("portfolio") or {}
-    root = Path(caps.get("riskdata_root") or (Path(cfg["paths"]["state_dir"]) / "riskdata"))
+    root = Path(_caps(cfg).get("riskdata_root") or (Path(cfg["paths"]["state_dir"]) / "riskdata"))
     root.mkdir(parents=True, exist_ok=True)
     return root
 
 
+def _atomic_pickle(obj: Any, path: Path) -> None:
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    with tmp.open("wb") as f:
+        pickle.dump(obj, f)
+    os.replace(tmp, path)
+
+
 def prepare_riskdata(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Prepare StructuredCovEstimator risk files for recent window (production-speed)."""
+    """Prepare StructuredCovEstimator risk files covering the backtest window."""
     cfg = cfg or load_pipeline_config()
     ensure_qlib(cfg)
     from qlib.data import D
     from qlib.model.riskmodel import StructuredCovEstimator
 
-    caps = cfg.get("capabilities", {}).get("portfolio") or {}
+    from app.services.production.backtest_contract import risk_day_problem
+
+    caps = _caps(cfg)
     T = int(caps.get("risk_lookback") or 60)
     prepare_days = int(caps.get("risk_prepare_days") or 40)
+    # Decision on the first backtest day reads the previous session's risk model.
+    need_days = max(prepare_days, int(caps.get("backtest_days") or 60) + 1)
     market = cfg["market"]["instruments"]
     root = riskdata_root(cfg)
 
     cal = D.calendar(start_time="2018-01-01", end_time="2099-01-01")
-    if len(cal) < T + prepare_days:
-        raise RuntimeError(f"calendar too short for riskdata T={T} days={prepare_days}")
+    if len(cal) < T + need_days:
+        raise RuntimeError(f"calendar too short for riskdata T={T} days={need_days}")
     end_ts = pd.Timestamp(cal[-1])
-    # need T-1 history before first prepare date
-    start_idx = max(0, len(cal) - prepare_days - T)
-    start_ts = pd.Timestamp(cal[start_idx])
+    start_ts = pd.Timestamp(cal[max(0, len(cal) - need_days - T)])
 
     universe = (
         D.features(D.instruments(market), ["$close"], start_time=start_ts, end_time=end_ts)
@@ -86,12 +74,17 @@ def prepare_riskdata(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     )
     riskmodel = StructuredCovEstimator()
     written: list[str] = []
-    # only materialize the last `prepare_days` dates
-    for i in range(len(price_all) - prepare_days, len(price_all)):
+    reused = 0
+    n = len(price_all)
+    for i in range(n - need_days, n):
         if i < T - 1:
             continue
         date = price_all.index[i]
         ref_date = price_all.index[i - T + 1]
+        day_root = root / date.strftime("%Y%m%d")
+        if i < n - prepare_days and risk_day_problem(day_root) is None:
+            reused += 1
+            continue
         try:
             codes = universe.loc[date].index
         except KeyError:
@@ -100,11 +93,10 @@ def prepare_riskdata(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         ret = price.pct_change(fill_method=None)
         ret.clip(ret.quantile(0.025), ret.quantile(0.975), axis=1, inplace=True)
         F, cov_b, var_u = riskmodel.predict(ret, is_price=False, return_decomposed_components=True)
-        day_root = root / date.strftime("%Y%m%d")
         day_root.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(F, index=codes).to_pickle(day_root / "factor_exp.pkl")
-        pd.DataFrame(cov_b).to_pickle(day_root / "factor_cov.pkl")
-        pd.Series(np.sqrt(var_u), index=codes).to_pickle(day_root / "specific_risk.pkl")
+        _atomic_pickle(pd.DataFrame(F, index=codes), day_root / "factor_exp.pkl")
+        _atomic_pickle(pd.DataFrame(cov_b), day_root / "factor_cov.pkl")
+        _atomic_pickle(pd.Series(np.sqrt(var_u), index=codes), day_root / "specific_risk.pkl")
         written.append(date.strftime("%Y-%m-%d"))
 
     out = {
@@ -112,27 +104,15 @@ def prepare_riskdata(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "riskdata_root": str(root),
         "T": T,
         "prepare_days": prepare_days,
+        "coverage_days": need_days,
         "n_days": len(written),
+        "reused_days": reused,
         "first": written[0] if written else None,
         "last": written[-1] if written else None,
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     dump_json(state_path(cfg, "last_riskdata.json"), out)
     return out
-
-
-def _backtest_window(cfg: dict[str, Any], pred: pd.DataFrame) -> tuple[str, str]:
-    caps = cfg.get("capabilities", {}).get("portfolio") or {}
-    days = int(caps.get("backtest_days") or 60)
-    if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
-        dates = pred.index.get_level_values("datetime")
-        end = str(pd.Timestamp(dates.max()).date())
-        uniq = sorted(pd.Timestamp(x).normalize() for x in dates.unique())
-        start_ts = uniq[max(0, len(uniq) - days)]
-        start = str(start_ts.date())
-        return start, end
-    cal_end = datetime.now().strftime("%Y-%m-%d")
-    return "2025-01-01", cal_end
 
 
 def latest_holdings(
@@ -183,6 +163,7 @@ def latest_holdings(
         for row in rows[:topn]:
             row.setdefault("name", row["instrument"])
     return {
+        "kind": "research_backtest",
         "asof": str(pd.Timestamp(last).date()),
         "n_holdings": len(rows),
         "holdings": rows[:topn],
@@ -210,20 +191,82 @@ def _exchange_kwargs_official() -> dict[str, Any]:
     }
 
 
-def _window_days(cfg: dict[str, Any], pred: pd.DataFrame, *, days: int | None) -> tuple[str, str]:
-    """days<=0 → full signal span; else last N unique dates."""
-    if days is None:
-        return _backtest_window(cfg, pred)
-    if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
-        dates = pred.index.get_level_values("datetime")
-        end = str(pd.Timestamp(dates.max()).date())
-        uniq = sorted(pd.Timestamp(x).normalize() for x in dates.unique())
-        if int(days) <= 0:
-            start = str(uniq[0].date())
-        else:
-            start = str(uniq[max(0, len(uniq) - int(days))].date())
-        return start, end
-    return _backtest_window(cfg, pred)
+def _run_strategy(cfg: dict[str, Any], *, name: str, strategy: str, days: int,
+                  build: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    """Shared point-in-time runner; a strategy that cannot run honestly is recorded as blocked."""
+    from qlib.backtest import backtest as qlib_backtest
+    from qlib.contrib.evaluate import risk_analysis
+
+    from app.services.production import backtest_contract as bc
+
+    ensure_qlib(cfg)
+    caps = _caps(cfg)
+    out_dir = report_subdir(cfg, f"portfolio_{name}")
+    signal = bc.load_backtest_signal(cfg)
+    result: dict[str, Any] = {"ok": False, "strategy": strategy, "backtest_protocol": bc.PROTOCOL,
+                              "report_dir": str(out_dir)}
+    try:
+        win = bc.exec_window(cfg, signal.pred, days=days)
+        start, end = win["start"], win["end"]
+        result.update({"start": start, "end": end, "requested_window": win["requested"],
+                       "end_clamped": win["end_clamped"],
+                       "signal": signal.provenance(win["prev"], end, win["calendar"])})
+        all_codes = sorted({str(x) for x in signal.pred.index.get_level_values("instrument")})
+        close = bc.load_quotes(all_codes, win["prev"], end)["$close"]
+        pred, coverage = bc.point_in_time_pred(cfg, signal.pred, win, close)
+        result["signal_coverage"] = coverage
+        spec = build(pred=pred["score"], window=win)
+        result.update(spec.get("info") or {})
+        codes = sorted(set(pred.index.get_level_values("instrument")) | set(spec.get("codes") or ()))
+        if set(codes) - set(all_codes):
+            close = bc.load_quotes(codes, win["prev"], end)["$close"]
+        kw = _exchange_kwargs_official()
+        ex = bc.build_exchange(codes, win, kw)
+        result["execution"] = bc.exchange_disclosure(ex, kw)
+        metrics, _ = qlib_backtest(
+            executor={"class": "SimulatorExecutor", "module_path": "qlib.backtest.executor",
+                      "kwargs": {"time_per_step": "day", "generate_portfolio_metrics": True}},
+            strategy=spec["strategy"],
+            start_time=start,
+            end_time=end,
+            account=float(caps.get("account") or 100_000_000),
+            benchmark=cfg["market"]["benchmark"],
+            exchange_kwargs={"exchange": ex},
+        )
+        report, positions = metrics.get("1day", (None, None))
+        valuation = bc.valuation_audit(report, positions, close)
+    except Exception as e:
+        for stale in ("report_normal.pkl", "positions.pkl"):
+            (out_dir / stale).unlink(missing_ok=True)
+        result.update({"status": "blocked",
+                       "blocked_reason": e.reason if isinstance(e, bc.BacktestBlocked) else f"{type(e).__name__}:{e}",
+                       "blocked_detail": getattr(e, "detail", {}),
+                       "analysis": {}, "holdings": {"asof": None, "holdings": []},
+                       "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+        dump_json(out_dir / "summary.json", result)
+        dump_json(state_path(cfg, f"last_{name}.json"), result)
+        return result
+    ex_s = bc.excess_series(report)
+    analysis = {"excess_return_without_cost": risk_analysis(ex_s["gross"]),
+                "excess_return_with_cost": risk_analysis(ex_s["net"])}
+    _atomic_pickle(report, out_dir / "report_normal.pkl")
+    _atomic_pickle(positions, out_dir / "positions.pkl")
+    result.update({
+        "ok": True,
+        "status": "ok" if valuation["status"] != "incomplete" else "incomplete_valuation",
+        "valuation": valuation,
+        "total_cost": float(report["total_cost"].iloc[-1]),
+        "analysis": _analysis_to_dict(analysis),
+        "holdings": latest_holdings(positions, cfg),
+        "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    dump_json(out_dir / "summary.json", result)
+    dump_json(state_path(cfg, f"last_{name}.json"), result)
+    return result
+
+
+def _bt_days(cfg: dict[str, Any]) -> int:
+    return int(_caps(cfg).get("backtest_days") or 60)
 
 
 def run_topk_dropout(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -234,231 +277,70 @@ def run_topk_dropout(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     capabilities.portfolio.topk_dropout_days is set.
     """
     cfg = cfg or load_pipeline_config()
-    ensure_qlib(cfg)
-    from qlib.backtest import backtest as qlib_backtest
-    from qlib.contrib.evaluate import risk_analysis
-
-    caps = cfg.get("capabilities", {}).get("portfolio") or {}
-    raw = load_signal_pred(cfg)
-    days = caps.get("topk_dropout_days")
-    days_i = 0 if days is None else int(days)
-    start, end = _window_days(cfg, raw, days=days_i)
-    pred = _pred_for_backtest(cfg, start, end)
+    caps = _caps(cfg)
     topk = int(caps.get("topk_dropout") or caps.get("official_topk") or 50)
     n_drop = int(caps.get("n_drop") or 5)
-    strategy_config = {
-        "class": "TopkDropoutStrategy",
-        "module_path": "qlib.contrib.strategy",
-        "kwargs": {
-            "signal": pred["score"],
-            "topk": topk,
-            "n_drop": n_drop,
-        },
-    }
-    executor_config = {
-        "class": "SimulatorExecutor",
-        "module_path": "qlib.backtest.executor",
-        "kwargs": {"time_per_step": "day", "generate_portfolio_metrics": True},
-    }
-    portfolio_metric_dict, _indicator = qlib_backtest(
-        executor=executor_config,
-        strategy=strategy_config,
-        start_time=start,
-        end_time=end,
-        account=float(caps.get("account") or 100_000_000),
-        benchmark=cfg["market"]["benchmark"],
-        exchange_kwargs=_exchange_kwargs_official(),
-    )
-    report_normal, positions = portfolio_metric_dict.get("1day", (None, None))
-    analysis: dict[str, Any] = {}
-    if report_normal is not None and "return" in report_normal.columns:
-        analysis["excess_return_without_cost"] = risk_analysis(
-            report_normal["return"] - report_normal["bench"]
-        )
-        if "cost" in report_normal.columns:
-            analysis["excess_return_with_cost"] = risk_analysis(
-                report_normal["return"] - report_normal["bench"] - report_normal["cost"]
-            )
-    out_dir = report_subdir(cfg, "portfolio_topk_dropout")
-    if report_normal is not None:
-        report_normal.to_pickle(out_dir / "report_normal.pkl")
-    if positions is not None:
-        import pickle
 
-        with (out_dir / "positions.pkl").open("wb") as f:
-            pickle.dump(positions, f)
-    result = {
-        "ok": True,
-        "strategy": "TopkDropoutStrategy",
-        "protocol": "official_benchmark_like",
-        "topk": topk,
-        "n_drop": n_drop,
-        "start": start,
-        "end": end,
-        "analysis": _analysis_to_dict(analysis),
-        "holdings": latest_holdings(positions, cfg),
-        "report_dir": str(out_dir),
-        "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    dump_json(out_dir / "summary.json", result)
-    dump_json(state_path(cfg, "last_topk_dropout.json"), result)
-    return result
+    def build(pred, window):
+        return {"strategy": {"class": "TopkDropoutStrategy", "module_path": "qlib.contrib.strategy",
+                             "kwargs": {"signal": pred, "topk": topk, "n_drop": n_drop}},
+                "info": {"protocol": "official_benchmark_like", "topk": topk, "n_drop": n_drop}}
+
+    days = caps.get("topk_dropout_days")
+    return _run_strategy(cfg, name="topk_dropout", strategy="TopkDropoutStrategy",
+                         days=0 if days is None else int(days), build=build)
 
 
 def run_soft_topk(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Backtest SoftTopkStrategy on production signal."""
     cfg = cfg or load_pipeline_config()
-    ensure_qlib(cfg)
-    from qlib.backtest import backtest as qlib_backtest
-    from qlib.contrib.evaluate import risk_analysis
-
-    caps = cfg.get("capabilities", {}).get("portfolio") or {}
-    raw = load_signal_pred(cfg)
-    start, end = _backtest_window(cfg, raw)
-    pred = _pred_for_backtest(cfg, start, end)
+    caps = _caps(cfg)
     topk = int(caps.get("soft_topk") or 30)
-    risk_degree = float(caps.get("risk_degree") or 0.95)
-    strategy_config = {
-        "class": "SoftTopkStrategy",
-        "module_path": "qlib.contrib.strategy",
-        "kwargs": {
-            "signal": pred["score"],
-            "topk": topk,
-            "risk_degree": risk_degree,
-            "trade_impact_limit": caps.get("trade_impact_limit", 0.05),
-        },
-    }
-    executor_config = {
-        "class": "SimulatorExecutor",
-        "module_path": "qlib.backtest.executor",
-        "kwargs": {"time_per_step": "day", "generate_portfolio_metrics": True},
-    }
-    portfolio_metric_dict, indicator_dict = qlib_backtest(
-        executor=executor_config,
-        strategy=strategy_config,
-        start_time=start,
-        end_time=end,
-        account=float(caps.get("account") or 100_000_000),
-        benchmark=cfg["market"]["benchmark"],
-        exchange_kwargs=_exchange_kwargs_official(),
-    )
-    report_normal, positions = portfolio_metric_dict.get("1day", (None, None))
-    analysis = {}
-    if report_normal is not None and "return" in report_normal.columns:
-        analysis["excess_return_without_cost"] = risk_analysis(
-            report_normal["return"] - report_normal["bench"]
-        )
-        if "cost" in report_normal.columns:
-            analysis["excess_return_with_cost"] = risk_analysis(
-                report_normal["return"] - report_normal["bench"] - report_normal["cost"]
-            )
-    out_dir = report_subdir(cfg, "portfolio_soft_topk")
-    if report_normal is not None:
-        report_normal.to_pickle(out_dir / "report_normal.pkl")
-    if positions is not None:
-        with (out_dir / "positions.pkl").open("wb") as f:
-            import pickle
 
-            pickle.dump(positions, f)
-    result = {
-        "ok": True,
-        "strategy": "SoftTopkStrategy",
-        "topk": topk,
-        "start": start,
-        "end": end,
-        "analysis": _analysis_to_dict(analysis),
-        "holdings": latest_holdings(positions, cfg),
-        "report_dir": str(out_dir),
-        "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    dump_json(out_dir / "summary.json", result)
-    dump_json(state_path(cfg, "last_soft_topk.json"), result)
-    return result
+    def build(pred, window):
+        return {"strategy": {"class": "CausalSoftTopk", "module_path": "app.services.production.backtest_contract",
+                             "kwargs": {"signal": pred, "topk": topk,
+                                        "risk_degree": float(caps.get("risk_degree") or 0.95),
+                                        "trade_impact_limit": caps.get("trade_impact_limit", 0.05)}},
+                "info": {"topk": topk}}
+
+    return _run_strategy(cfg, name="soft_topk", strategy="SoftTopkStrategy", days=_bt_days(cfg), build=build)
 
 
 def run_enhanced_indexing(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Backtest EnhancedIndexingStrategy; prepares riskdata if missing."""
+    """Backtest EnhancedIndexingStrategy; requires a risk model for every decision day."""
     cfg = cfg or load_pipeline_config()
-    ensure_qlib(cfg)
-    from qlib.backtest import backtest as qlib_backtest
-    from qlib.contrib.evaluate import risk_analysis
-
     root = riskdata_root(cfg)
     if not any(root.glob("*/factor_exp.pkl")):
         prepare_riskdata(cfg)
+    market = cfg["market"]["instruments"]
 
-    caps = cfg.get("capabilities", {}).get("portfolio") or {}
-    raw = load_signal_pred(cfg)
-    start, end = _backtest_window(cfg, raw)
-    pred = _pred_for_backtest(cfg, start, end)
-    # align window to available riskdata dates
-    risk_days = sorted(p.name for p in root.iterdir() if p.is_dir())
-    if risk_days:
-        rd_start = f"{risk_days[0][:4]}-{risk_days[0][4:6]}-{risk_days[0][6:]}"
-        rd_end = f"{risk_days[-1][:4]}-{risk_days[-1][4:6]}-{risk_days[-1][6:]}"
-        start = max(start, rd_start)
-        end = min(end, rd_end)
+    def build(pred, window):
+        from app.services.production import backtest_contract as bc
 
-    strategy_config = {
-        "class": "EnhancedIndexingStrategy",
-        "module_path": "qlib.contrib.strategy",
-        "kwargs": {
-            "signal": pred["score"],
-            "riskmodel_root": str(root),
-            "market": cfg["market"]["instruments"],
-        },
-    }
-    executor_config = {
-        "class": "SimulatorExecutor",
-        "module_path": "qlib.backtest.executor",
-        "kwargs": {"time_per_step": "day", "generate_portfolio_metrics": True},
-    }
-    portfolio_metric_dict, _indicator = qlib_backtest(
-        executor=executor_config,
-        strategy=strategy_config,
-        start_time=start,
-        end_time=end,
-        account=float(caps.get("account") or 100_000_000),
-        benchmark=cfg["market"]["benchmark"],
-        exchange_kwargs=_exchange_kwargs_official(),
-    )
-    report_normal, positions = portfolio_metric_dict.get("1day", (None, None))
-    analysis = {}
-    if report_normal is not None and "return" in report_normal.columns:
-        analysis["excess_return_without_cost"] = risk_analysis(
-            report_normal["return"] - report_normal["bench"]
-        )
-        if "cost" in report_normal.columns:
-            analysis["excess_return_with_cost"] = risk_analysis(
-                report_normal["return"] - report_normal["bench"] - report_normal["cost"]
-            )
-    out_dir = report_subdir(cfg, "portfolio_enhanced_indexing")
-    if report_normal is not None:
-        report_normal.to_pickle(out_dir / "report_normal.pkl")
-    if positions is not None:
-        import pickle
+        coverage, universe = bc.check_risk_coverage(root, window)
+        uni_cfg = {"market": {"exclude_prefixes": cfg.get("market", {}).get("exclude_prefixes") or []}}
+        weights = "provided" if bc.has_benchmark_weights(cfg, market) else \
+            f"missing ${market}_weight; optimizer benchmarks against zero weights"
+        return {"strategy": {"class": "CausalEnhancedIndexing",
+                             "module_path": "app.services.production.backtest_contract",
+                             "kwargs": {"signal": pred, "riskmodel_root": str(root), "market": market,
+                                        "universe_cfg": uni_cfg,
+                                        "optimizer_kwargs": dict(_caps(cfg).get("enhanced_indexing_optimizer") or {})}},
+                "codes": universe,
+                "info": {"riskdata_root": str(root), "risk_coverage": coverage, "benchmark_weights": weights}}
 
-        with (out_dir / "positions.pkl").open("wb") as f:
-            pickle.dump(positions, f)
-    result = {
-        "ok": True,
-        "strategy": "EnhancedIndexingStrategy",
-        "riskdata_root": str(root),
-        "start": start,
-        "end": end,
-        "analysis": _analysis_to_dict(analysis),
-        "holdings": latest_holdings(positions, cfg),
-        "report_dir": str(out_dir),
-        "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    dump_json(out_dir / "summary.json", result)
-    dump_json(state_path(cfg, "last_enhanced_indexing.json"), result)
-    return result
+    return _run_strategy(cfg, name="enhanced_indexing", strategy="EnhancedIndexingStrategy",
+                         days=_bt_days(cfg), build=build)
 
 
 def run_portfolio(cfg: dict[str, Any] | None = None, *, mode: str = "all") -> dict[str, Any]:
     cfg = cfg or load_pipeline_config()
     mode = (mode or "all").lower()
+    if mode in {"weekly", "weekly_replay"}:
+        from app.services.production.weekly_replay import run_weekly_replay
+
+        return {"weekly_replay": run_weekly_replay(cfg)}
     out: dict[str, Any] = {"started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     if mode in {"riskdata", "all"}:
         out["riskdata"] = prepare_riskdata(cfg)
@@ -468,6 +350,11 @@ def run_portfolio(cfg: dict[str, Any] | None = None, *, mode: str = "all") -> di
         out["soft_topk"] = run_soft_topk(cfg)
     if mode in {"enhanced", "enhanced_indexing", "all"}:
         out["enhanced_indexing"] = run_enhanced_indexing(cfg)
+    if mode == "all" and (_caps(cfg).get("weekly_replay") or {}).get("enabled"):
+        from app.services.production.weekly_replay import run_weekly_replay
+
+        out["weekly_replay"] = run_weekly_replay(cfg)
+    out["blocked"] = [k for k, v in out.items() if isinstance(v, dict) and v.get("status") == "blocked"]
     out["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     dump_json(state_path(cfg, "last_portfolio.json"), out)
     return out
@@ -476,49 +363,41 @@ def run_portfolio(cfg: dict[str, Any] | None = None, *, mode: str = "all") -> di
 def refresh_portfolio_if_stale(cfg: dict[str, Any] | None = None, *, max_age_days: int = 2) -> dict[str, Any]:
     cfg = cfg or load_pipeline_config()
     path = state_path(cfg, "last_portfolio.json")
-    signal_asof = None
+    import json
+
+    from app.services.production.publication import read_current_meta
+
+    signal_asof = read_current_meta(cfg).get("asof")
     try:
-        import json
-        from app.services.production.publication import current_signal_paths
-
-        mp = current_signal_paths(cfg)["meta"]
-        if mp.exists():
-            signal_asof = (json.loads(mp.read_text(encoding="utf-8")) or {}).get("asof")
+        last = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        finished = str(last.get("finished_at") or "")[:10]
+        age = (pd.Timestamp(datetime.now().date()) - pd.Timestamp(finished)).days if finished else None
     except Exception:
-        signal_asof = None
+        last, age = {}, None
+    if age is None or age > max_age_days:
+        return run_portfolio(cfg, mode="all")
 
-    if path.exists():
-        try:
-            import json
-
-            last = json.loads(path.read_text(encoding="utf-8"))
-            finished = str(last.get("finished_at") or "")[:10]
-            last_topk = last.get("topk_dropout") or {}
-            last_end = str(last_topk.get("end") or "")[:10]
-            if finished:
-                age = (pd.Timestamp(datetime.now().date()) - pd.Timestamp(finished)).days
-                if age <= max_age_days:
-                    # If live champion signal advanced past last TopkDropout end date,
-                    # do a fast TopkDropout-only refresh (~8s) to keep holdings & curves current.
-                    if signal_asof and (not last_end or str(signal_asof) > last_end):
-                        topk_res = run_topk_dropout(cfg)
-                        last["topk_dropout"] = topk_res
-                        last["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        dump_json(path, last)
-                        return {
-                            "ok": True,
-                            "mode": "topk_dropout_incremental",
-                            "prev_end": last_end or None,
-                            "end": topk_res.get("end"),
-                            "finished_at": last["finished_at"],
-                        }
-                    return {
-                        "ok": True,
-                        "skipped": True,
-                        "reason": f"fresh:{age}<={max_age_days}",
-                        "end": last_end or None,
-                        "finished_at": last.get("finished_at"),
-                    }
-        except Exception:
-            pass
-    return run_portfolio(cfg, mode="all")
+    last_topk = last.get("topk_dropout") or {}
+    last_end = str(last_topk.get("end") or "")[:10]
+    outdated = last_topk.get("backtest_protocol") != _BACKTEST_PROTOCOL
+    # Fast TopkDropout-only refresh when the signal advanced or the protocol changed.
+    if outdated or (signal_asof and (not last_end or str(signal_asof) > last_end)):
+        topk_res = run_topk_dropout(cfg)
+        last["topk_dropout"] = topk_res
+        last["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        dump_json(path, last)
+        return {
+            "ok": bool(topk_res.get("ok", True)),
+            "status": topk_res.get("status"),
+            "mode": "topk_dropout_incremental",
+            "prev_end": last_end or None,
+            "end": topk_res.get("end"),
+            "finished_at": last["finished_at"],
+        }
+    return {
+        "ok": True,
+        "skipped": True,
+        "reason": f"fresh:{age}<={max_age_days}",
+        "end": last_end or None,
+        "finished_at": last.get("finished_at"),
+    }

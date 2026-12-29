@@ -272,6 +272,8 @@ def _load_production_portfolio_fallback() -> tuple[dict[str, Any], list[dict[str
     if sp.exists():
         try:
             raw = json.loads(sp.read_text(encoding="utf-8")) or {}
+            if raw.get("status") == "blocked":
+                return {}, [], []
             an = raw.get("analysis") or {}
             wo = (an.get("excess_return_without_cost") or {}).get("risk") or {}
             wi = (an.get("excess_return_with_cost") or {}).get("risk") or {}
