@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   addWatchlist,
   fetchFocusBoard,
@@ -6,6 +6,7 @@ import {
 } from "../api/client";
 import type { FocusBoardResponse, StockSearchItem } from "../types/api";
 import ConstraintBanner from "./ConstraintBanner";
+import { FocusBoardMeta } from "./EvidenceInfo";
 import FocusCard, { stanceLabel } from "./FocusCard";
 import StockSearchInput from "./StockSearchInput";
 
@@ -16,19 +17,23 @@ export default function WatchFocus() {
   const [adding, setAdding] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
+  const seq = useRef(0);
   const load = useCallback(async (refresh = false) => {
-    if (data) setRefreshing(true);
-    else setLoading(true);
+    const mine = ++seq.current;
+    setRefreshing(true);
     setError(null);
     try {
-      setData(await fetchFocusBoard(undefined, refresh));
+      const res = await fetchFocusBoard(undefined, refresh);
+      if (mine === seq.current) setData(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "加载失败");
+      if (mine === seq.current) setError(e instanceof Error ? e.message : "加载失败");
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (mine === seq.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, [data]);
+  }, []);
 
   useEffect(() => {
     void load(false);
@@ -93,6 +98,7 @@ export default function WatchFocus() {
         </button>
       </div>
 
+      {data && <FocusBoardMeta board={data} />}
       <ConstraintBanner
         text={data?.constraint_banner}
         level={mkt?.regime === "bear" ? "block" : "info"}
@@ -100,7 +106,7 @@ export default function WatchFocus() {
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
         <div className="terminal-panel p-3 border-l-2 border-gain/70">
-          <div className="text-xs text-gain mb-1">{stanceLabel("BUY")} · BUY</div>
+          <div className="text-xs text-gain mb-1">{stanceLabel("BUY")}</div>
           {buys.length ? buys.map((x) => (
             <div key={`b-${x.instrument}`} className="text-sm font-medium">
               {x.name}
@@ -109,7 +115,7 @@ export default function WatchFocus() {
           )) : <div className="text-xs text-on-surface-variant">无</div>}
         </div>
         <div className="terminal-panel p-3 border-l-2 border-outline-variant">
-          <div className="text-xs text-on-surface-variant mb-1">{stanceLabel("HOLD")} · HOLD</div>
+          <div className="text-xs text-on-surface-variant mb-1">{stanceLabel("HOLD")}</div>
           {holds.length ? holds.map((x) => (
             <div key={`h-${x.instrument}`} className="text-sm">
               {x.name}
@@ -117,7 +123,7 @@ export default function WatchFocus() {
           )) : <div className="text-xs text-on-surface-variant">无</div>}
         </div>
         <div className="terminal-panel p-3 border-l-2 border-loss/70">
-          <div className="text-xs text-loss mb-1">{stanceLabel("SELL")} · SELL</div>
+          <div className="text-xs text-loss mb-1">{stanceLabel("SELL")}</div>
           {sells.length ? sells.map((x) => (
             <div key={`s-${x.instrument}`} className="text-sm font-medium">
               {x.name}

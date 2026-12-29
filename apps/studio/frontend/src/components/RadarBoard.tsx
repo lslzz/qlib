@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   addWatchlist,
   fetchFocusBoard,
@@ -10,6 +10,7 @@ import type {
   StockSearchItem,
   UniverseRankingsResponse,
 } from "../types/api";
+import { FocusBoardMeta } from "./EvidenceInfo";
 import FocusCard from "./FocusCard";
 import StockSearchInput from "./StockSearchInput";
 
@@ -38,19 +39,27 @@ export default function RadarBoard() {
   const [searchTerm, setSearchTerm] = useState("");
   const [adding, setAdding] = useState(false);
 
+  const seq = useRef(0);
+  const [refreshing, setRefreshing] = useState(false);
   const load = useCallback(async (refreshFocus = false) => {
+    const mine = ++seq.current;
     setError(null);
+    setRefreshing(true);
     try {
       const [rk, fc] = await Promise.all([
         fetchPortfolioRankings(40),
         fetchFocusBoard(undefined, refreshFocus),
       ]);
+      if (mine !== seq.current) return;
       setRankings(rk);
       setFocus(fc);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "加载选股雷达失败");
+      if (mine === seq.current) setError(e instanceof Error ? e.message : "加载选股雷达失败");
     } finally {
-      setLoading(false);
+      if (mine === seq.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
@@ -276,11 +285,19 @@ export default function RadarBoard() {
           <div className="shrink-0">
             <div className="text-sm font-medium">我的自选股量化诊断 ({watchItems.length})</div>
             <div className="text-xs text-on-surface-variant mt-0.5">
-              支持中文名或 6 位代码搜索主板个股，按 5 日模型分位与相对强弱体检
+              个股诊断与账户计划分开显示；账户计划直接来自执行台
             </div>
           </div>
           <StockSearchInput onPick={handlePickSearch} disabled={adding} />
+          <button
+            onClick={() => void load(true)}
+            disabled={refreshing}
+            className="shrink-0 border border-outline-variant px-3 py-1.5 rounded text-xs text-on-surface-variant hover:text-on-surface disabled:opacity-50"
+          >
+            {refreshing ? "刷新中…" : "刷新诊断"}
+          </button>
         </div>
+        {focus && <FocusBoardMeta board={focus} />}
 
         {watchItems.length === 0 ? (
           <div className="terminal-panel p-8 text-center text-xs text-on-surface-variant">

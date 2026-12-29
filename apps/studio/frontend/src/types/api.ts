@@ -358,17 +358,72 @@ export interface WatchlistItem {
   updated_at?: string | null;
 }
 
-export interface HorizonBlock {
+export interface EventBlock {
+  event_id: string | null;
+  horizon: number | null;
+  window: string | null;
+  title: string | null;
+  outcome_field: string | null;
+  asof: string | null;
+  generated_at: string | null;
+  engine_version: string | null;
+  raw_p_up: number | null;
+  calibrated_p_up: number | null;
+  p_up: number | null;
+  p_not_up: number | null;
+  calibration_version: string | null;
+  n_samples: number;
+  n_dates: number;
+  data_quality: string | null;
   direction: string;
   direction_label: string;
-  direction_probability: number;
+  direction_probability: number | null;
   headline: string;
-  up_probability?: number | null;
-  down_probability?: number | null;
-  flat_probability?: number | null;
-  calibration_method: string;
-  confidence: string;
+  kind: string | null;
+  model_version: string | null;
+  percentile: number | null;
   note: string;
+}
+
+export type HorizonBlock = EventBlock;
+
+export interface CacheInfo {
+  state: "computed" | "fresh" | "stale" | "live";
+  computed_at: string | null;
+  age_sec: number | null;
+  error: string | null;
+}
+
+export interface StrategyRank {
+  status: "ranked" | "out_of_pool" | "no_signal" | "unknown";
+  pool: string;
+  release_id: string | null;
+  asof: string | null;
+  rank: number | null;
+  percentile: number | null;
+  size: number;
+}
+
+export interface AccountIntent {
+  status: "no_context" | "unavailable" | "order" | "hold" | "skipped" | "untradable" | "no_change" | "out_of_pool" | "no_signal";
+  label: string;
+  reason: string;
+  action: "ENTER" | "ADD" | "TRIM" | "EXIT" | null;
+  order_shares: number;
+  held_shares: number;
+  target_shares: number | null;
+  price: number | null;
+  executable: boolean;
+  tag: string | null;
+}
+
+export interface AccountContext {
+  state: "ok" | "no_context" | "unavailable";
+  release_id: string | null;
+  signal_asof: string | null;
+  checked_at: string | null;
+  schedule: RebalanceSchedule | null;
+  cache: CacheInfo | null;
 }
 
 export interface MarketStateBlock {
@@ -394,11 +449,16 @@ export interface FocusItem {
   tradeable?: boolean;
   close: number | null;
   change: number | null;
+  price_source: string | null;
+  price_time: string | null;
   model_score: number | null;
   percentile: number | null;
   qlib_bias: string;
   qlib_bias_label: string;
   stance: string;
+  diagnosis: string;
+  strategy: StrategyRank;
+  account_intent: AccountIntent;
   gate: string | null;
   gate_detail: string | null;
   horizon: HorizonBlock;
@@ -421,15 +481,8 @@ export interface FocusItem {
     five_day_main_net?: number | null;
     label?: string | null;
   };
-  calibration?: {
-    up_probability?: number | null;
-    down_probability?: number | null;
-    flat_probability?: number | null;
-    calibration_method?: string | null;
-    calibration_samples?: number | null;
-    confidence?: string | null;
-    note?: string | null;
-  };
+  calibration?: EventBlock;
+  events: Partial<Record<"up_1d" | "up_5d" | "ret5_rank", EventBlock>>;
   retrospective?: {
     status: string;
     label: string;
@@ -463,6 +516,11 @@ export interface FocusItem {
 export interface FocusBoardResponse {
   asof: string | null;
   run_id: string | null;
+  release_id: string | null;
+  cached: boolean;
+  stale: boolean;
+  cache: CacheInfo;
+  account_context: AccountContext;
   universe: string;
   note: string;
   market_state?: MarketStateBlock;
@@ -666,7 +724,97 @@ export interface ProductionStatus {
   weekly_report?: Record<string, unknown> | null;
   factor_gates?: Record<string, unknown> | null;
   capabilities?: ProductionCapabilities;
+  operations?: PipelineOperations;
   config_path?: string;
+}
+
+export interface PipelineJob {
+  run_id?: string;
+  task?: string;
+  lane?: string;
+  status?: string;
+  started_at?: string;
+  finished_at?: string | null;
+  stage?: string | null;
+  stage_at?: string | null;
+  exit_code?: number | null;
+  reason?: string | null;
+  target?: string;
+  release_id?: string;
+  failed_stages?: string[];
+  elapsed_sec?: number | null;
+}
+
+export interface PipelineLane {
+  held: boolean;
+  state: "idle" | "running" | "unknown";
+  holder?: string;
+  job: PipelineJob | null;
+  last: PipelineJob | null;
+}
+
+export interface PipelineStage {
+  stage: string;
+  run_id?: string;
+  status?: string;
+  ok?: boolean;
+  started_at?: string;
+  finished_at?: string | null;
+  exit_code?: number | null;
+  timed_out?: boolean;
+  memory_limit?: number | null;
+  memory_peak?: number | null;
+  cgroup_events?: Record<string, number> | null;
+  daemon_reason?: string | null;
+  reason?: string | null;
+  elapsed_sec?: number | null;
+}
+
+export interface PipelineOperations {
+  generated_at: string;
+  core: PipelineLane;
+  research: PipelineLane;
+  research_queue: Record<string, { reason?: string; queued_at?: string }>;
+  scopes: { name: string; memory_current: number | null; memory_peak: number | null; memory_max: number | null }[];
+  data: { status?: string; calendar_end?: string; tag?: string; reason?: string; updated_at?: string } | null;
+  publication: {
+    ok?: boolean;
+    release_id?: string | null;
+    asof?: string;
+    published_at?: string;
+    effective_from?: string;
+    data_version?: string;
+    model_version?: string;
+    reason?: string;
+  } | null;
+  daily: {
+    state: "unknown" | "ok" | "degraded" | "superseded" | "failed" | "previous_batch";
+    job_run_id?: string | null;
+    target?: string;
+    release_id?: string | null;
+    started_at?: string | null;
+    finished_at?: string | null;
+    failures?: { stage: string; reason: string; detail?: string }[];
+  };
+  stages: PipelineStage[];
+  last_failure: {
+    stage: string;
+    reason: string;
+    status: string;
+    at: string | null;
+    run_id: string | null;
+    exit_code: number | null;
+    cgroup_events: Record<string, number> | null;
+    daemon_reason: string | null;
+    memory_peak: number | null;
+  } | null;
+  freshness: {
+    status?: string;
+    checked_at?: string;
+    problems: { name: string; severity?: string; detail?: string }[];
+  } | null;
+  prewarm: { ok?: boolean; release_id?: string | null; finished_at?: string; pages?: { page: string; ok: boolean; reason?: string; seconds?: number }[] } | null;
+  alerts: { stage: string; reason: string; target?: string; delivery?: string; first_seen?: string; count?: number; detail?: string }[];
 }
 
 // Live/Shadow Quant Portfolio & Weekly TopkDropout Rebalance Types
@@ -683,13 +831,36 @@ export interface PortfolioConfig {
   use_inverse_vol: boolean;
   rebalance_weekday: number;
   updated_at?: string | null;
+  initialized: boolean;
 }
 
 export interface StrategyPresetRef {
   ann: number;
   mdd: number;
-  calmar: number;
-  sharpe: number;
+  calmar: number | null;
+  fees: number | null;
+  net_return: number | null;
+  n_filled: number | null;
+}
+
+export interface StrategyEvidence {
+  report_id: string;
+  kind: "forward_ledger" | "mixed_forward_and_replay" | "research_replay" | null;
+  release_id: string | null;
+  window: [string | null, string | null];
+  n_rebalances: number | null;
+  execution_model: string | null;
+  forward_dates: number | null;
+  replay_dates: number | null;
+  use_inverse_vol: boolean | null;
+}
+
+export interface PriceProvenance {
+  executable?: boolean;
+  price_source?: string | null;
+  price_time?: string | null;
+  price_note?: string | null;
+  est_fee?: number;
 }
 
 export interface StrategyPreset {
@@ -703,7 +874,8 @@ export interface StrategyPreset {
   backtest_ref: {
     regime_on: StrategyPresetRef;
     full_invest: StrategyPresetRef;
-  };
+  } | null;
+  evidence: StrategyEvidence | null;
 }
 
 export interface PortfolioRegime {
@@ -717,7 +889,7 @@ export interface PortfolioRegime {
   reason: string;
 }
 
-export interface RebalanceSellOrder {
+export interface RebalanceSellOrder extends PriceProvenance {
   action: "EXIT" | "TRIM";
   instrument: string;
   name: string;
@@ -772,7 +944,7 @@ export interface EventRiskInfo {
   summary: string;
 }
 
-export interface RebalanceBuyOrder {
+export interface RebalanceBuyOrder extends PriceProvenance {
   action: "ENTER" | "ADD";
   instrument: string;
   name: string;
@@ -796,7 +968,8 @@ export interface RebalanceBuyOrder {
   event_risk?: EventRiskInfo;
 }
 
-export interface RebalanceHoldItem {
+export interface RebalanceHoldItem extends PriceProvenance {
+  exit_blocked?: boolean;
   instrument: string;
   name: string;
   l1: string;
@@ -850,6 +1023,36 @@ export interface PortfolioTradeRecord {
   commission: number;
   reason: string;
   signal_asof: string;
+  source: "manual" | "simulated" | "legacy_unknown";
+  price_source: string | null;
+  price_time: string | null;
+  filled_at: string | null;
+  fee_source: string | null;
+  dedupe_key: string | null;
+  release_id: string | null;
+}
+
+export interface RebalanceSchedule {
+  today: string;
+  today_weekday: string;
+  rebalance_weekday: number;
+  rebalance_weekday_label: string;
+  is_rebalance_day: boolean;
+  days_until_rebalance: number;
+  window_hint: string;
+}
+
+export interface ExecuteResult {
+  ok: boolean;
+  duplicate: boolean;
+  dedupe_key: string | null;
+  executed_count: number;
+  executed: PortfolioTradeRecord[];
+  skipped: { instrument: string; side: string; reason: string }[];
+  clipped?: { instrument: string; side: string; requested: number; filled: number }[];
+  cash_balance: number;
+  total_equity: number | null;
+  position_count: number;
 }
 
 export interface AccountNavPoint {
@@ -867,23 +1070,18 @@ export interface ShadowCurvePoint {
 }
 
 export interface PortfolioDashboardResponse {
+  release_id: string | null;
+  cache: CacheInfo;
   config: PortfolioConfig;
   presets: StrategyPreset[];
   industry_meta: { source?: string; updated_at?: string | null; count?: number };
   regime: PortfolioRegime;
   plan: {
+    release_id: string | null;
     signal_asof: string | null;
     live_checked: boolean;
     checked_at: string;
-    schedule: {
-      today: string;
-      today_weekday: string;
-      rebalance_weekday: number;
-      rebalance_weekday_label: string;
-      is_rebalance_day: boolean;
-      days_until_rebalance: number;
-      window_hint: string;
-    };
+    schedule: RebalanceSchedule;
     summary: {
       total_equity: number;
       cash_balance: number;
@@ -895,6 +1093,9 @@ export interface PortfolioDashboardResponse {
       est_buy_cost: number;
       est_fees: number;
       post_cash_balance: number;
+      valuation: "live" | "reference";
+      reference_priced: string[];
+      preview: boolean;
       position_count: number;
       target_count: number;
     };
@@ -910,6 +1111,18 @@ export interface PortfolioDashboardResponse {
     available: boolean;
     curves: ShadowCurvePoint[];
     summary: Record<string, unknown>;
+    disclosure?: {
+      kind: string;
+      release_id: string | null;
+      forward_dates: number | null;
+      replay_dates: number | null;
+      n_days: number;
+      gross_return: number;
+      net_return: number;
+      cost_rate_sum: number;
+      deal_price: string | null;
+      finished_at: string | null;
+    };
   };
 }
 

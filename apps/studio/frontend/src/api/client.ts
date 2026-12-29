@@ -29,6 +29,8 @@ import type {
   LeaderBoardResponse,
   FocusBoardResponse,
   ProductionStatus,
+  ExecuteResult,
+  PipelineOperations,
   PortfolioConfig,
   PortfolioDashboardResponse,
   UniverseRankingsResponse,
@@ -329,15 +331,20 @@ export async function fetchProductionStatus(): Promise<ProductionStatus> {
 
 // Live/Shadow Quant Portfolio & Weekly TopkDropout Rebalance API
 
+export async function fetchPipelineOperations(): Promise<PipelineOperations> {
+  return request<PipelineOperations>(`${BASE}/production/operations`);
+}
+
 export async function fetchPortfolioDashboard(
   liveCheck = false,
+  refresh = false,
 ): Promise<PortfolioDashboardResponse> {
-  const qs = liveCheck ? "?live_check=true" : "";
+  const qs = liveCheck ? "?live_check=true" : refresh ? "?refresh=true" : "";
   return request<PortfolioDashboardResponse>(`${BASE}/portfolio/dashboard${qs}`);
 }
 
 export async function updatePortfolioConfig(
-  updates: Partial<Omit<PortfolioConfig, "account_key" | "updated_at">>,
+  updates: Partial<Omit<PortfolioConfig, "account_key" | "updated_at" | "initialized">>,
 ): Promise<{ ok: boolean; config: PortfolioConfig }> {
   return request<{ ok: boolean; config: PortfolioConfig }>(`${BASE}/portfolio/config`, {
     method: "PUT",
@@ -378,16 +385,15 @@ export async function executePortfolioRebalance(payload: {
     shares: number;
     price: number;
     reason?: string;
+    commission?: number;
+    filled_at?: string;
   }[];
   trade_date?: string;
   signal_asof?: string | null;
-}): Promise<{
-  ok: boolean;
-  executed_count: number;
-  cash_balance: number;
-  total_equity: number;
-  position_count: number;
-}> {
+  release_id?: string;
+  source: "manual" | "simulated";
+  idempotency_key: string;
+}): Promise<ExecuteResult> {
   return request(`${BASE}/portfolio/execute`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

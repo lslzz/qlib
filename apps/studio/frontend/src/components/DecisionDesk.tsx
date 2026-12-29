@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CartesianGrid,
   Legend,
@@ -25,7 +25,22 @@ import type {
   ProductionStatus,
   RebalanceHoldItem,
 } from "../types/api";
+import { CacheBadge, priceSourceLabel, shortId } from "./EvidenceInfo";
+import PipelineStatusCard from "./PipelineStatusCard";
 import PositionModal from "./PositionModal";
+
+const EVIDENCE_KIND: Record<string, string> = {
+  forward_ledger: "前瞻记录",
+  mixed_forward_and_replay: "前瞻与回放混合",
+  research_replay: "研究回放",
+  legacy_unverified: "旧版未核验",
+};
+const TRADE_SOURCE: Record<string, string> = { manual: "手录", simulated: "模拟", legacy_unknown: "历史未标注" };
+
+function newIdempotencyKey(): string {
+  const b = crypto.getRandomValues(new Uint8Array(12));
+  return `desk-${Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("")}`;
+}
 
 function fmtMoney(v: number | null | undefined): string {
   if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -146,6 +161,11 @@ interface EditableOrder {
   heldDays?: number;
   pnlPct?: number | null;
   selected: boolean;
+  executable: boolean;
+  quotePrice: number;
+  priceTime?: string | null;
+  priceSource?: string | null;
+  fee?: string;
 }
 
 export default function DecisionDesk() {
@@ -173,6 +193,12 @@ export default function DecisionDesk() {
   const [activeTab, setActiveTab] = useState<"orders" | "holds" | "trades">("orders");
   const [showSkipped, setShowSkipped] = useState(false);
 
+  const [fillMode, setFillMode] = useState<"simulated" | "manual">("simulated");
+  const [filledAt, setFilledAt] = useState("");
+  const loadSeq = useRef(0);
+  const pending = useRef<{ sig: string; key: string } | null>(null);
+  const submitting = useRef(false);
+
   const hydrateOrders = useCallback((d: PortfolioDashboardResponse) => {
     const list: EditableOrder[] = [];
     for (const s of d.plan.sells) {
@@ -193,6 +219,10 @@ export default function DecisionDesk() {
         heldDays: s.held_days,
         pnlPct: s.pnl_pct,
         selected: true,
+        executable: !!s.executable,
+        quotePrice: s.price,
+        priceTime: s.price_time,
+        priceSource: s.price_source,
       });
     }
     for (const b of d.plan.buys) {
@@ -216,21 +246,26 @@ export default function DecisionDesk() {
         fundamental: b.fundamental,
         eventRisk: b.event_risk,
         selected: true,
+        executable: !!b.executable,
+        quotePrice: b.price,
+        priceTime: b.price_time,
+        priceSource: b.price_source,
       });
     }
     setOrders(list);
   }, []);
 
   const load = useCallback(
-    async (liveCheck = false) => {
-      if (liveCheck) setCheckingLive(true);
-      else if (!dash) setLoading(true);
+    async (liveCheck = false, refresh = false) => {
+      const mine = ++loadSeq.current;
+      setCheckingLive(liveCheck);
       setError(null);
       void fetchProductionStatus()
         .then(setProd)
         .catch(() => setProd(null));
       try {
-        const res = await fetchPortfolioDashboard(liveCheck);
+        const res = await fetchPortfolioDashboard(liveCheck, refresh);
+        if (mine !== loadSeq.current) return;
         setDash(res);
         setCapInput(String(Math.round(res.config.total_capital)));
         setCashInput(String(Math.round(res.config.cash_balance)));
@@ -239,13 +274,15 @@ export default function DecisionDesk() {
           setToast("已完成 14:45 实时盘口、财务与近 7 日公告/事件校验，调仓清单已按最新状态更新");
         }
       } catch (e) {
-        setError(e instanceof Error ? e.message : "加载实战组合台失败");
+        if (mine === loadSeq.current) setError(e instanceof Error ? e.message : "加载实战组合台失败");
       } finally {
-        setLoading(false);
-        setCheckingLive(false);
+        if (mine === loadSeq.current) {
+          setLoading(false);
+          setCheckingLive(false);
+        }
       }
     },
-    [dash, hydrateOrders],
+    [hydrateOrders],
   );
 
   useEffect(() => {
@@ -305,7 +342,7 @@ export default function DecisionDesk() {
 
   const updateOrderField = (
     key: string,
-    patch: Partial<Pick<EditableOrder, "selected" | "shares" | "price">>,
+    patch: Partial<Pick<EditableOrder, "selected" | "shares" | "price" | "fee">>,
   ) => {
     setOrders((prev) => prev.map((o) => (o.key === key ? { ...o, ...patch } : o)));
   };
@@ -321,12 +358,13 @@ export default function DecisionDesk() {
     let fees = 0;
     for (const o of selectedOrders) {
       const amt = o.shares * o.price;
+      const manualFee = fillMode === "manual" && o.fee ? Number(o.fee) : null;
       if (o.side === "SELL") {
         sellAmt += amt;
-        fees += Math.max(5, amt * 0.0013);
+        fees += manualFee ?? Math.max(5, amt * 0.0013);
       } else {
         buyAmt += amt;
-        fees += Math.max(5, amt * 0.0003);
+        fees += manualFee ?? Math.max(5, amt * 0.0003);
       }
     }
     const baseCash = dash?.config.cash_balance ?? 0;
@@ -336,32 +374,58 @@ export default function DecisionDesk() {
       fees,
       postCash: baseCash + sellAmt - buyAmt - fees,
     };
-  }, [selectedOrders, dash]);
+  }, [selectedOrders, dash, fillMode]);
+
+  const changeFillMode = (mode: "simulated" | "manual") => {
+    setFillMode(mode);
+    if (mode === "simulated") setOrders((prev) => prev.map((o) => ({ ...o, price: o.quotePrice, fee: undefined })));
+  };
 
   const handleExecuteAll = async () => {
-    if (selectedOrders.length === 0) return;
+    if (selectedOrders.length === 0 || submitting.current) return;
+    const manual = fillMode === "manual";
+    const stamp = manual && filledAt ? `${filledAt.replace("T", " ").slice(0, 16)}:00` : undefined;
+    const body = {
+      signal_asof: dash?.plan.signal_asof || undefined,
+      release_id: dash?.plan.release_id || undefined,
+      trade_date: stamp?.slice(0, 10),
+      source: fillMode,
+      orders: selectedOrders.map((o) => ({
+        instrument: o.instrument,
+        name: o.name,
+        side: o.side,
+        shares: o.shares,
+        price: o.price,
+        reason: o.reason,
+        ...(manual && o.fee ? { commission: Number(o.fee) } : {}),
+        ...(stamp ? { filled_at: stamp } : {}),
+      })),
+    };
+    const sig = JSON.stringify(body);
+    // A retry of the same batch reuses its key so the ledger books it once.
+    if (pending.current?.sig !== sig) pending.current = { sig, key: newIdempotencyKey() };
+    submitting.current = true;
     setExecuting(true);
     setError(null);
     setToast(null);
     try {
-      const res = await executePortfolioRebalance({
-        signal_asof: dash?.plan.signal_asof || undefined,
-        orders: selectedOrders.map((o) => ({
-          instrument: o.instrument,
-          name: o.name,
-          side: o.side,
-          shares: o.shares,
-          price: o.price,
-          reason: o.reason,
-        })),
-      });
-      setToast(
-        `已同步 ${res.executed_count} 笔成交流水至持仓账本 · 当前持仓 ${res.position_count} 只 · 现金 ${fmtMoney(res.cash_balance)}`,
-      );
+      const res = await executePortfolioRebalance({ ...body, idempotency_key: pending.current.key });
+      pending.current = null;
+      const notes = [
+        ...(res.clipped || []).map((c) => `${code6(c.instrument)} 裁切为 ${c.filled}/${c.requested} 股`),
+        ...res.skipped.map((s) => `${code6(s.instrument)} 跳过：${s.reason}`),
+      ];
       await load(false);
+      setToast(
+        (res.duplicate
+          ? "该批订单已记录过，账本未重复写入"
+          : `已记录 ${res.executed_count} 笔${TRADE_SOURCE[fillMode]}成交 · 当前持仓 ${res.position_count} 只 · 现金 ${fmtMoney(res.cash_balance)}`) +
+          (notes.length ? ` · ${notes.join("；")}` : ""),
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : "执行写入账本失败");
     } finally {
+      submitting.current = false;
       setExecuting(false);
     }
   };
@@ -404,11 +468,44 @@ export default function DecisionDesk() {
   const sellOrders = orders.filter((o) => o.side === "SELL");
   const buyOrders = orders.filter((o) => o.side === "BUY");
   const currentPreset = dash?.presets.find((p) => p.id === dash.config.preset);
-  const presetRef = currentPreset
+  const evidence = currentPreset?.evidence || null;
+  const presetRef = currentPreset?.backtest_ref
     ? dash?.config.use_market_regime
       ? currentPreset.backtest_ref.regime_on
       : currentPreset.backtest_ref.full_invest
     : null;
+  const initialized = !!dash?.config.initialized;
+  const locked = savingCfg || !initialized;
+  const unpriced = fillMode === "simulated" ? selectedOrders.filter((o) => !o.executable) : [];
+  const priceInput = (o: EditableOrder) => (
+    <>
+      <input
+        type="number"
+        step="0.01"
+        value={o.price}
+        disabled={fillMode === "simulated"}
+        aria-label={`${o.name} 成交价`}
+        onChange={(e) => updateOrderField(o.key, { price: Math.max(0.01, Number(e.target.value)) })}
+        className="w-20 text-right bg-surface-container-low border border-outline-variant rounded px-1.5 py-0.5 font-label-mono disabled:opacity-70"
+      />
+      {fillMode === "manual" ? (
+        <input
+          type="number"
+          min={0}
+          step="0.01"
+          placeholder="税费(选填)"
+          aria-label={`${o.name} 税费`}
+          value={o.fee ?? ""}
+          onChange={(e) => updateOrderField(o.key, { fee: e.target.value })}
+          className="mt-1 block ml-auto w-20 text-right text-[10px] bg-surface-container-low border border-outline-variant rounded px-1.5 py-0.5 font-label-mono"
+        />
+      ) : (
+        <div className={`text-[10px] mt-0.5 ${o.executable ? "text-on-surface-variant" : "text-tertiary"}`}>
+          {priceSourceLabel(o.priceSource)} {o.priceTime?.slice(11, 16) || o.priceTime || ""}
+        </div>
+      )}
+    </>
+  );
   const rTone = regimeTone(dash?.regime.regime);
   const evalIc = prod?.latest_eval?.ic_main_board?.icir;
 
@@ -462,6 +559,17 @@ export default function DecisionDesk() {
                 ? ` · 行业库 ${dash.industry_meta.count} 只`
                 : ""}
             </p>
+            {dash && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-on-surface-variant">
+                <span className="font-label-mono" title={dash.release_id || ""}>
+                  信号版本 {shortId(dash.release_id)}
+                </span>
+                <CacheBadge cache={dash.cache} />
+                <button onClick={() => void load(false, true)} className="text-primary hover:underline">
+                  重新计算
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -478,7 +586,9 @@ export default function DecisionDesk() {
                 setEditingPos(null);
                 setPosModalOpen(true);
               }}
-              className="border border-outline-variant bg-surface-container px-3 py-2 rounded-md text-xs text-on-surface hover:bg-surface-container-low flex items-center gap-1"
+              disabled={!initialized}
+              title={initialized ? "" : "请先初始化账户"}
+              className="border border-outline-variant bg-surface-container px-3 py-2 rounded-md text-xs text-on-surface hover:bg-surface-container-low flex items-center gap-1 disabled:opacity-40"
             >
               <span className="material-symbols-outlined text-[15px]">add_circle</span>
               录入持仓
@@ -517,6 +627,26 @@ export default function DecisionDesk() {
           正在加载组合信号、市况仓位与持仓账本…
         </div>
       ) : null}
+
+      {dash && !initialized && (
+        <div className="rounded-lg border border-primary/40 bg-primary/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span>
+            账户尚未初始化，下方清单按 {fmtMoney(dash.config.total_capital)} 预览。初始化后才能录入持仓和记录成交。
+          </span>
+          <button
+            onClick={() => void handleConfigChange({ total_capital: dash.config.total_capital }, "账户已初始化，可在「调整资金」中修改金额")}
+            disabled={savingCfg}
+            className="px-3 py-1.5 rounded bg-primary text-on-primary font-medium disabled:opacity-50"
+          >
+            初始化账户
+          </button>
+        </div>
+      )}
+      {dash && dash.plan.summary.valuation === "reference" && (
+        <div className="rounded-lg border border-tertiary/40 bg-tertiary/10 px-4 py-2 text-xs text-tertiary">
+          {dash.plan.summary.reference_priced.map(code6).join("、")} 暂无可成交报价，总资产为参考估值。
+        </div>
+      )}
 
       {dash && (
         <>
@@ -599,7 +729,7 @@ export default function DecisionDesk() {
                   onClick={() => setEditingCapital((v) => !v)}
                   className="text-[11px] text-primary hover:underline"
                 >
-                  {editingCapital ? "收起" : "调整资金"}
+                  {editingCapital ? "收起" : initialized ? "调整资金" : "自定义并初始化"}
                 </button>
               </div>
 
@@ -665,17 +795,31 @@ export default function DecisionDesk() {
             <div className="terminal-panel p-4 lg:col-span-4 flex flex-col justify-between gap-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] text-on-surface-variant">
-                  策略档位（475 天实证参数）
+                  策略档位（{presetRef && evidence ? "参数模板 · 有周频报告" : "参数模板"}）
                 </span>
-                {presetRef && (
+                {presetRef ? (
                   <span className="text-[11px] font-label-mono text-on-surface-variant">
-                    实证 年化{" "}
-                    <span className="text-gain">{(presetRef.ann * 100).toFixed(1)}%</span> · 回撤{" "}
+                    净年化{" "}
+                    <span className={tone(presetRef.ann)}>{(presetRef.ann * 100).toFixed(1)}%</span> · 回撤{" "}
                     <span className="text-loss">{(presetRef.mdd * 100).toFixed(1)}%</span> · 卡玛{" "}
-                    {presetRef.calmar.toFixed(2)}
+                    {presetRef.calmar?.toFixed(2) ?? "—"}
                   </span>
+                ) : (
+                  <span className="text-[11px] text-on-surface-variant">暂无匹配的周频报告</span>
                 )}
               </div>
+              {presetRef && evidence && (
+                <div className="text-[10px] text-on-surface-variant leading-relaxed" title={evidence.report_id}>
+                  {EVIDENCE_KIND[evidence.kind || ""] || "来源未知"}（前瞻 {evidence.forward_dates ?? "—"} / 回放 {evidence.replay_dates ?? "—"} 日）· {evidence.window[0]} 至 {evidence.window[1]} ·{" "}
+                  {evidence.n_rebalances ?? "—"} 次调仓 · {presetRef.n_filled ?? "—"} 笔成交 · 净收益{" "}
+                  {fmtPct(presetRef.net_return)} · 费用{" "}
+                  {fmtMoney(presetRef.fees)} · 日线代理成交
+                  {evidence.use_inverse_vol != null && evidence.use_inverse_vol !== dash.config.use_inverse_vol
+                    ? " · 报告配权方式与当前不同"
+                    : ""}
+                  <div className="font-label-mono truncate">{evidence.report_id}</div>
+                </div>
+              )}
 
               <div className="grid grid-cols-3 gap-1.5">
                 {dash.presets.map((p) => {
@@ -683,7 +827,7 @@ export default function DecisionDesk() {
                   return (
                     <button
                       key={p.id}
-                      disabled={savingCfg}
+                      disabled={locked}
                       onClick={() =>
                         handleConfigChange(
                           { preset: p.id },
@@ -710,13 +854,13 @@ export default function DecisionDesk() {
                   <input
                     type="checkbox"
                     checked={dash.config.use_market_regime}
-                    disabled={savingCfg}
+                    disabled={locked}
                     onChange={(e) =>
                       handleConfigChange(
                         { use_market_regime: e.target.checked },
                         e.target.checked
-                          ? "已开启市况动态总仓位（回撤腰斩模式）"
-                          : "已切换至 95% 满仓高弹性模式",
+                          ? "已开启市况动态总仓位"
+                          : "已切换至固定仓位",
                       )
                     }
                     className="accent-primary"
@@ -727,7 +871,7 @@ export default function DecisionDesk() {
                   <input
                     type="checkbox"
                     checked={dash.config.use_inverse_vol}
-                    disabled={savingCfg}
+                    disabled={locked}
                     onChange={(e) =>
                       handleConfigChange(
                         { use_inverse_vol: e.target.checked },
@@ -782,10 +926,10 @@ export default function DecisionDesk() {
                 {dash.plan.live_checked ? (
                   <span className="text-gain flex items-center gap-1">
                     <span className="h-1.5 w-1.5 rounded-full bg-gain" />
-                    已通过 14:45 实时涨跌停校验 ({dash.plan.checked_at.slice(11, 19)})
+                    已完成实时盘口校验 ({dash.plan.checked_at.slice(11, 19)})
                   </span>
                 ) : (
-                  <span>静态报价预览 · 下单前请点右上角「14:45 实时涨跌停校验」</span>
+                  <span>报价预览（{dash.plan.checked_at.slice(11, 16)}）· 记录前请先做实时校验</span>
                 )}
               </div>
             </div>
@@ -817,7 +961,7 @@ export default function DecisionDesk() {
                             <th className="px-2.5 py-2">二级行业</th>
                             <th className="px-2.5 py-2">动作</th>
                             <th className="px-2.5 py-2 text-right">卖出股数</th>
-                            <th className="px-2.5 py-2 text-right">参考价</th>
+                            <th className="px-2.5 py-2 text-right">{fillMode === "manual" ? "成交价" : "参考价"}</th>
                             <th className="px-2.5 py-2 text-right">预计回笼</th>
                             <th className="px-2.5 py-2 text-right">持仓盈亏 / 天数</th>
                             <th className="px-2.5 py-2">轮出原因</th>
@@ -863,17 +1007,7 @@ export default function DecisionDesk() {
                                 />
                               </td>
                               <td className="px-2.5 py-2 text-right">
-                                <input
-                                  type="number"
-                                  step="0.01"
-                                  value={o.price}
-                                  onChange={(e) =>
-                                    updateOrderField(o.key, {
-                                      price: Math.max(0.01, Number(e.target.value)),
-                                    })
-                                  }
-                                  className="w-20 text-right bg-surface-container-low border border-outline-variant rounded px-1.5 py-0.5 font-label-mono"
-                                />
+                                {priceInput(o)}
                               </td>
                               <td className="px-2.5 py-2 text-right font-label-mono tabular-nums">
                                 {fmtMoney(o.shares * o.price)}
@@ -989,17 +1123,7 @@ export default function DecisionDesk() {
                                 />
                               </td>
                               <td className="px-2.5 py-2 text-right">
-                                <input
-                                  type="number"
-                                  step="0.01"
-                                  value={o.price}
-                                  onChange={(e) =>
-                                    updateOrderField(o.key, {
-                                      price: Math.max(0.01, Number(e.target.value)),
-                                    })
-                                  }
-                                  className="w-20 text-right bg-surface-container-low border border-outline-variant rounded px-1.5 py-0.5 font-label-mono"
-                                />
+                                {priceInput(o)}
                                 <div className={`text-[10px] font-label-mono mt-0.5 ${tone(o.change)}`}>
                                   {fmtPct(o.change, 2)}
                                 </div>
@@ -1081,6 +1205,38 @@ export default function DecisionDesk() {
 
                 {/* Execution Commit Bar */}
                 {orders.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-3 text-xs">
+                    <span className="text-on-surface-variant">记录方式</span>
+                    {(["simulated", "manual"] as const).map((m) => (
+                      <label key={m} className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="fill-mode"
+                          checked={fillMode === m}
+                          onChange={() => changeFillMode(m)}
+                          className="accent-primary"
+                        />
+                        {m === "simulated" ? "系统模拟成交" : "手动录入真实成交"}
+                      </label>
+                    ))}
+                    {fillMode === "manual" ? (
+                      <label className="inline-flex items-center gap-1.5 text-on-surface-variant">
+                        成交时间
+                        <input
+                          type="datetime-local"
+                          value={filledAt}
+                          onChange={(e) => setFilledAt(e.target.value)}
+                          className="bg-surface-container-low border border-outline-variant rounded px-1.5 py-0.5 text-on-surface"
+                        />
+                      </label>
+                    ) : (
+                      <span className="text-[11px] text-on-surface-variant">
+                        按提交时的实时报价成交，现金不足时整手裁切
+                      </span>
+                    )}
+                  </div>
+                )}
+                {orders.length > 0 && (
                   <div className="rounded-lg border border-primary/35 bg-primary/5 p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
                       <span>
@@ -1121,11 +1277,12 @@ export default function DecisionDesk() {
                     </div>
                     <button
                       onClick={handleExecuteAll}
-                      disabled={executing || selectedOrders.length === 0}
+                      disabled={executing || !initialized || selectedOrders.length === 0 || unpriced.length > 0}
+                      title={!initialized ? "请先初始化账户" : unpriced.length ? "所选订单缺少可成交报价" : ""}
                       className="px-4 py-2 rounded-md bg-gain text-black font-semibold text-xs hover:opacity-90 disabled:opacity-40 flex items-center justify-center gap-1.5 shrink-0"
                     >
                       <span className="material-symbols-outlined text-[16px]">task_alt</span>
-                      {executing ? "正在同步账本…" : "一键确认执行（写入持仓账本）"}
+                      {executing ? "正在同步账本…" : fillMode === "manual" ? "录入手动成交" : "记录模拟成交"}
                     </button>
                   </div>
                 )}
@@ -1163,6 +1320,11 @@ export default function DecisionDesk() {
                             <td className="px-3 py-2 font-medium">
                               <div className="flex items-center gap-1.5">
                                 <span>{h.name}</span>
+                                {h.exit_blocked && h.limit_status !== "LIMIT_DOWN_LOCKED" && (
+                                  <span className="px-1.5 py-0.5 rounded bg-tertiary/20 text-tertiary text-[10px]" title={h.note}>
+                                    暂缓卖出
+                                  </span>
+                                )}
                                 {h.limit_status === "LIMIT_DOWN_LOCKED" && (
                                   <span className="px-1.5 py-0.5 rounded bg-loss/20 text-loss text-[10px]">
                                     跌停锁定
@@ -1178,7 +1340,10 @@ export default function DecisionDesk() {
                               {h.shares}
                             </td>
                             <td className="px-3 py-2 text-right font-label-mono tabular-nums">
-                              <div>{h.price.toFixed(2)}</div>
+                              <div className={h.executable === false ? "text-tertiary" : ""} title={h.price_note || h.price_time || ""}>
+                                {h.price.toFixed(2)}
+                                {h.executable === false ? " 参考" : ""}
+                              </div>
                               <div className="text-[10px] text-on-surface-variant">
                                 成本 {h.avg_cost.toFixed(2)}
                               </div>
@@ -1247,6 +1412,7 @@ export default function DecisionDesk() {
                           <th className="px-3 py-2 text-right">成交价</th>
                           <th className="px-3 py-2 text-right">成交额</th>
                           <th className="px-3 py-2 text-right">税费</th>
+                          <th className="px-3 py-2">来源</th>
                           <th className="px-3 py-2">原因</th>
                         </tr>
                       </thead>
@@ -1282,6 +1448,20 @@ export default function DecisionDesk() {
                             </td>
                             <td className="px-3 py-2 text-right font-label-mono text-on-surface-variant">
                               ¥{tr.commission.toFixed(1)}
+                            </td>
+                            <td
+                              className="px-3 py-2 whitespace-nowrap"
+                              title={[priceSourceLabel(tr.price_source), tr.price_time, tr.dedupe_key, tr.release_id]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            >
+                              <span className={tr.source === "manual" ? "text-primary" : "text-on-surface-variant"}>
+                                {TRADE_SOURCE[tr.source] || TRADE_SOURCE.legacy_unknown}
+                              </span>
+                              <div className="text-[10px] font-label-mono text-on-surface-variant">
+                                {(tr.filled_at || tr.price_time || "").slice(11, 16)}
+                                {tr.fee_source === "estimated" ? " 估算费" : ""}
+                              </div>
                             </td>
                             <td className="px-3 py-2 text-on-surface-variant">{tr.reason}</td>
                           </tr>
@@ -1355,15 +1535,25 @@ export default function DecisionDesk() {
               <div className="flex items-baseline justify-between gap-2">
                 <div>
                   <h4 className="text-sm font-medium text-on-surface">
-                    生产影子组合净值 vs 沪深 300（近 1 年含成本）
+                    生产策略回测净值 vs 沪深 300（近 1 年含成本）
                   </h4>
                   <p className="text-xs text-on-surface-variant mt-0.5">
-                    Dream-5 v3 主板信号持续追踪 · 你的实盘账本快照 {dash.account_nav.length} 期（收盘日更自动落盘）
+                    你的账户快照 {dash.account_nav.length} 期（收盘日更自动落盘）
                   </p>
+                  {dash.shadow.disclosure && (
+                    <p className="text-[11px] text-on-surface-variant mt-0.5">
+                      {EVIDENCE_KIND[dash.shadow.disclosure.kind] || dash.shadow.disclosure.kind} ·{" "}
+                      {dash.shadow.disclosure.n_days} 个交易日 · 毛收益 {fmtPct(dash.shadow.disclosure.gross_return)} ·
+                      净收益 {fmtPct(dash.shadow.disclosure.net_return)} · 累计成本{" "}
+                      {fmtPct(dash.shadow.disclosure.cost_rate_sum, 2, false)} ·{" "}
+                      {dash.shadow.disclosure.deal_price === "close" ? "次日收盘价成交" : "成交假设未知"}
+                    </p>
+                  )}
                 </div>
                 <button
                   onClick={handleRecordSnapshot}
-                  className="text-[11px] px-2.5 py-1 rounded border border-outline-variant text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low shrink-0"
+                  disabled={!initialized}
+                  className="disabled:opacity-40 text-[11px] px-2.5 py-1 rounded border border-outline-variant text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low shrink-0"
                 >
                   记录今日净值
                 </button>
@@ -1432,13 +1622,15 @@ export default function DecisionDesk() {
                 </div>
               ) : (
                 <div className="py-12 text-center text-xs text-on-surface-variant">
-                  影子组合净值曲线暂未生成（下次每日更新后自动出现）
+                  策略回测净值曲线暂未生成
                 </div>
               )}
             </section>
           </div>
         </>
       )}
+
+      <PipelineStatusCard collapsible />
 
       <PositionModal
         key={editingPos?.instrument || (posModalOpen ? "new-open" : "closed")}

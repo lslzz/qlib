@@ -12,6 +12,7 @@ import StatusCards from "./components/StatusCards";
 import DataPathSection from "./components/DataPathSection";
 import DataHealth from "./components/DataHealth";
 import Warnings from "./components/Warnings";
+import PipelineStatusCard from "./components/PipelineStatusCard";
 import { useTranslation } from "./i18n";
 
 const DecisionDesk = lazy(() => import("./components/DecisionDesk"));
@@ -194,6 +195,7 @@ export default function App() {
           {currentPage === "dashboard" ? (
             <>
               <ReadinessBanner ready={ready} />
+              <PipelineStatusCard />
               <StatusCards
                 backendOk={backendOk}
                 pythonVersion={qlibStatus?.python_version ?? ""}
