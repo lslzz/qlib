@@ -24,7 +24,7 @@ label:
   horizon_days: 5
   name: "RET5"
 
-# Capability #2 default dataset; train --dataset Alpha360 to switch
+# Capability #2 default dataset; `production_pipeline.py train Alpha360` switches
 # Item #12 RD-Agent: dig factors → factor_candidates → factor_gate (no auto handler mutate)
 capabilities:
   dataset: Alpha158
@@ -287,6 +287,7 @@ evolution:
       portfolio: {timeout_sec: 5400}
       hyperparam: {timeout_sec: 10800}
       challenger: {timeout_sec: 10800, min_memory_gb: 8}
+      train: {timeout_sec: 10800, min_memory_gb: 8}
       alpha360: {timeout_sec: 10800, min_memory_gb: 8}
       label_ab: {timeout_sec: 10800}
       ddgda: {timeout_sec: 14400, min_memory_gb: 8}

@@ -311,3 +311,73 @@ def test_api_refuses_second_heavy_job(monkeypatch):
     with TestClient(app) as client:
         assert client.post("/api/production/run/portfolio?mode=enhanced").status_code == 200
     assert launched == [("research", "portfolio_enhanced")]
+
+
+def test_training_stage_uses_lane_mlflow_and_imports_its_candidate(cfg, monkeypatch):
+    from app.services.production import candidates
+
+    cfg["paths"]["mlflow_uri"] = f"file:{Path(cfg['paths']['state_dir']).parent / 'prod_mlruns'}"
+    seen = {}
+
+    def effect(conf, stage):
+        m = candidates.stage(conf, _pred(v=2.0), {"asof": "2026-12-25"}, source="train_a158")
+        (Path(conf["paths"]["state_dir"]) / "last_train_a158.json").write_text(json.dumps(m))
+        seen["cid"] = m["candidate_id"]
+
+    inner = _runner(effect)
+
+    def runner(cmd, c, **kw):
+        seen.update(uri=kw["env"]["QLIB_MLFLOW_URI"], cmd=cmd[2:])
+        return inner(cmd, c, **kw)
+
+    out = research.run(cfg, ["train"], runner=runner)
+    assert out["ok"], out
+    lane = f"file:{(root(cfg) / 'mlruns').resolve()}"
+    assert seen["uri"] == lane and seen["cmd"] == ["train", "Alpha158"]
+    assert candidates.open_candidate(cfg, seen["cid"], verify=True)["state"]["status"] == "staged"
+    assert research.workspace(cfg, "again")[1]["paths"]["mlflow_uri"] == lane
+
+
+@pytest.mark.parametrize("argv,stages", [
+    (["portfolio"], ["portfolio"]), (["portfolio", "weekly"], ["weekly_replay"]), (["hyperparam"], ["hyperparam"]),
+    (["apply-hyperparam"], ["apply_hyperparam"]), (["label-ab"], ["label_ab"]), (["interpret"], ["interpret"]),
+    (["official-report"], ["official_report"]), (["dynamic-bench"], ["rolling_baseline", "ddgda"]),
+    (["ddgda"], ["ddgda"]), (["nested", "day"], ["nested"]), (["nested", "hf"], ["nested_hf"])])
+def test_manual_heavy_commands_map_to_stages(cfg, argv, stages):
+    assert research.stages_for(cfg, argv) == stages
+
+
+def test_routed_commands_are_known_to_the_core_lock():
+    assert set(research.ROUTED_COMMANDS) <= set(jobs.RESEARCH_COMMANDS)
+    assert jobs.describe(["python", "scripts/production_pipeline.py", "train"]) == ("train", "research")
+    for s in research.STAGES.values():
+        assert s.args[0] in (*research.ROUTED_COMMANDS, "challenger", "rolling-online")
+
+
+@pytest.mark.parametrize("argv", [["portfolio", "x"], ["interpret", "lightgbm"], ["hyperparam", "--fast"]])
+def test_unknown_heavy_arguments_are_refused(cfg, argv):
+    with pytest.raises(ValueError):
+        research.stages_for(cfg, argv)
+
+
+def test_qlib_records_into_the_configured_mlflow_store(tmp_path):
+    store = tmp_path / "lane_mlruns"
+    provider = tmp_path / "cn"
+    for d in ("calendars", "instruments", "features"):
+        (provider / d).mkdir(parents=True)
+    (provider / "calendars" / "day.txt").write_text("2026-12-25\n")
+    (provider / "instruments" / "all.txt").write_text("")
+    code = f"""
+import qlib
+from app.services.production.common import ensure_qlib
+ensure_qlib({{"paths": {{"provider_uri": {str(provider)!r}, "mlflow_uri": {"file:" + str(store)!r}}}, "research_run": {{"run_id": "r"}}}})
+qlib.init(provider_uri={str(provider)!r}, region="cn")
+from qlib.workflow import R
+print(R.exp_manager.uri)
+"""
+    env = {k: v for k, v in os.environ.items() if k != "QLIB_MLFLOW_URI"}
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True,
+                         timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert f"file:{store}" in out.stdout.splitlines() and not (tmp_path / "mlruns").exists()

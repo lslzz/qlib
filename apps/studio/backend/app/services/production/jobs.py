@@ -16,7 +16,10 @@ from typing import Any
 from app.services.production import alerts, ops_state
 from app.services.production.isolation import _group_members, _signal_group
 
-RESEARCH_COMMANDS = ("capabilities", "research", "research-rolling", "rolling-online", "verify-all")
+RESEARCH_COMMANDS = ("capabilities", "research", "research-rolling", "rolling-online", "verify-all",
+                     "train", "train-alpha360", "alpha360", "portfolio", "dynamic-bench", "ddgda", "nested",
+                     "hyperparam", "optuna", "apply-hyperparam", "apply_hyperparam", "label-ab", "label_ab",
+                     "interpret", "official-report", "report")
 CORE_FAIL_EXIT = 3
 
 

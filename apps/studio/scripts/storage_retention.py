@@ -202,8 +202,11 @@ class Inventory:
                           lambda i: (i.root, _family(Path(i.path).name)))
 
         exps: list[Item] = []
-        if l.mlflow and l.mlflow.is_dir():
-            for d in _children(l.mlflow):
+        lane = l.research / "mlruns"
+        for store in (l.mlflow, lane):
+            if store is None or not store.is_dir():
+                continue
+            for d in _children(store):
                 if not d.name.isdigit():
                     continue
                 meta = self._yaml(d / "meta.yaml")
@@ -211,10 +214,13 @@ class Inventory:
                 if not EXPERIMENT.match(name):
                     continue
                 runs = [r.name for r in _children(d) if r.is_dir()]
-                exps.append(self._add("mlflow_experiment", d, l.mlflow, [name, d.name, *runs]))
-        elif l.cfg["paths"].get("mlflow_uri"):
+                # Experiment ids repeat across stores; the research store is keyed by name and runs.
+                ids = [name, *runs] if store == lane else [name, d.name, *runs]
+                exps.append(self._add("mlflow_experiment", d, store, ids))
+        if not (l.mlflow and l.mlflow.is_dir()) and l.cfg["paths"].get("mlflow_uri"):
             self.blockers.append("mlflow_store_unreadable")
-        self._keep_newest([i for i in exps if not i.ids[0].endswith("_tasks")], lambda i: _family(i.ids[0]))
+        self._keep_newest([i for i in exps if not i.ids[0].endswith("_tasks")],
+                          lambda i: (i.root, _family(i.ids[0])))
 
         runs = []
         for d in _children(l.research / "runs"):
@@ -370,8 +376,10 @@ class Inventory:
         for f in _children(l.storage):
             if f.is_file() and f.suffix in (*TEXT, *LINES):
                 yield f
-        if l.mlflow and l.mlflow.is_dir():
-            for exp in _children(l.mlflow):
+        for store in (l.mlflow, l.research / "mlruns"):
+            if store is None or not store.is_dir():
+                continue
+            for exp in _children(store):
                 for run in _children(exp) if exp.name.isdigit() else ():
                     task = run / "artifacts" / "task"
                     if task.is_file():
@@ -429,9 +437,10 @@ class Inventory:
                     scan(f.read_bytes(), str(f), i)
 
         # An experiment and its task companion are kept or dropped together.
-        by_name = {i.ids[0]: i for i in self.items if i.kind == "mlflow_experiment"}
-        for name, i in by_name.items():
-            other = by_name.get(name.removesuffix("_tasks")) if name.endswith("_tasks") else by_name.get(name + "_tasks")
+        by_name = {(i.root, i.ids[0]): i for i in self.items if i.kind == "mlflow_experiment"}
+        for (store, name), i in by_name.items():
+            mate = name.removesuffix("_tasks") if name.endswith("_tasks") else name + "_tasks"
+            other = by_name.get((store, mate))
             if other is not None:
                 graph.setdefault(id(i), []).append((other, f"companion:{name}"))
 

@@ -189,3 +189,19 @@ def test_cli_inventory_is_read_only(lay, capsys, tmp_path):
     assert sorted(map(str, lay.studio.rglob("*"))) == before
     assert "0 items" in capsys.readouterr().out
     assert sr.main(["--config", str(conf), "--studio", str(lay.studio), "restore", "--batch", "../x"]) == 1
+
+
+def test_research_store_experiments_are_tracked_per_store(lay):
+    lane = lay.research / "mlruns"
+    prod = _exp(lay.mlflow, "1000001", "studio_ddgda_20260101000000", "a" * 32)
+    old = _exp(lane, "1000001", "studio_ddgda_20260102000000", "b" * 32)
+    tasks = _exp(lane, "1000002", "studio_ddgda_20260102000000_tasks", "c" * 32)
+    _exp(lane, "1000003", "studio_ddgda_20260201000000", "d" * 32)
+    os.utime(lane / "1000003", (OLD + 10, OLD + 10))
+    plan, rows = _plan(lay)
+    assert plan["blockers"] == []
+    assert rows[str(prod)]["retain"] == "newest_of_family"
+    assert rows[str(old)]["retain"] is None and rows[str(tasks)]["retain"] is None
+    _file(lay.research / "rolling" / "manager.pkl", pickle.dumps({"rid": "c" * 32}))
+    _, rows = _plan(lay)
+    assert rows[str(tasks)]["retain"] == rows[str(old)]["retain"] == "referenced"

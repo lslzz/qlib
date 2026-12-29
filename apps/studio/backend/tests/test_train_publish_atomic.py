@@ -128,14 +128,34 @@ def _live(signals: Path) -> dict:
     }
 
 
-def test_failed_member_does_not_touch_live_models_or_signal(env):
+def test_direct_publish_is_refused_before_training(env):
     signals, state, make_cfg = env
     before = _live(signals)
-    with pytest.raises(RuntimeError, match="partial ensemble"):
-        te.train_and_publish(make_cfg("Good", "Bad"))
+    for kw in ({}, {"model_names": ["a"]}):
+        with pytest.raises(ValueError, match="only stages candidates"):
+            te.train_and_publish(make_cfg("Good", "Good"), publish=True, **kw)
     assert _live(signals) == before
-    assert not any((signals / ".staging").iterdir())
+    assert not (signals / ".staging").exists() and not (signals / "candidates").exists()
     assert not (state / "last_train.json").exists()
+
+
+def test_incomplete_or_fallback_ensembles_cannot_enter_shadow(env):
+    from app.services.production import candidates
+
+    signals, _, make_cfg = env
+    cfg = make_cfg("Good", "Bad")
+    meta = te.train_and_publish(cfg)
+    assert not any((signals / ".staging").iterdir())
+    out = candidates.offer(cfg, meta["candidate_id"], {"promote": True, "reason": "ok"}, {},
+                           base_bundle=None, base_release=None)
+    assert out["status"] == "rejected" and out["reason"].startswith("incomplete_ensemble")
+    cfg = make_cfg("Good", "Good")
+    cfg["ensemble"]["weight_mode"] = "valid_icir"
+    meta = te.train_and_publish(cfg)
+    assert meta["ensemble_weight_fallback"]
+    out = candidates.offer(cfg, meta["candidate_id"], {"promote": True, "reason": "ok"}, {},
+                           base_bundle=None, base_release=None)
+    assert out["status"] == "rejected" and candidates.active(cfg) is None
 
 
 def test_no_trained_model_raises_without_touching_live(env):
@@ -146,26 +166,19 @@ def test_no_trained_model_raises_without_touching_live(env):
     assert _live(signals) == before
 
 
-def test_successful_publish_swaps_models_and_keeps_backup(env):
-    signals, state, make_cfg = env
-    meta = te.train_and_publish(make_cfg("Good", "Good"))
-    live = _live(signals)
-    assert live["models"] == ["a.pkl", "b.pkl"]
-    assert isinstance(live["model_a"], _Good)
-    official = pickle.loads(live["pred"])
-    assert sorted({str(d.date()) for d in official.index.get_level_values("datetime")}) == [
-        "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"]
-    assert live["meta"]["run_id"] == "run-test"
-    assert live["meta"]["producer"] == "train_publish" and live["meta"]["parent_release_id"]
-    assert live["meta"]["official"]["new_dates"] == 2
-    from app.services.production import publication as pub
+def test_default_training_stages_a_candidate_and_leaves_live(env):
+    from app.services.production import candidates
 
-    manifest = json.loads((signals / "models" / "manifest.json").read_text())
-    ref = pub.open_current(make_cfg("Good", "Good")).manifest["models"]
-    assert ref["members_digest"] == manifest["members_digest"]
-    backup = Path(meta["model_backup_dir"])
-    assert pickle.loads((backup / "a.pkl").read_bytes()) == {"old": "a"}
-    assert json.loads((state / "last_train.json").read_text())["trained_models"] == ["a", "b"]
+    signals, state, make_cfg = env
+    before = _live(signals)
+    cfg = make_cfg("Good", "Good")
+    meta = te.train_and_publish(cfg)
+    assert _live(signals) == before
+    c = candidates.open_candidate(cfg, meta["candidate_id"], verify=True)
+    assert c["state"]["status"] == "staged" and c["meta"]["run_id"] == "run-test"
+    models = Path(meta["model_dir"])
+    assert isinstance(pickle.loads((models / "a.pkl").read_bytes()), _Good)
+    assert json.loads((state / "last_train_a158.json").read_text())["trained_models"] == ["a", "b"]
     assert not list(signals.glob(".*.tmp-*"))
 
 
@@ -180,27 +193,19 @@ def test_challenger_mode_never_touches_live(env):
     assert (state / "last_train_a158.json").exists()
 
 
-def test_full_publish_writes_pinned_manifest(env):
+def test_full_training_writes_pinned_manifest(env):
     from app.services.production import fitted_state as fs
 
-    signals, _, make_cfg = env
+    _, _, make_cfg = env
     meta = te.train_and_publish(make_cfg("Good", "Good"))
-    manifest = fs.read_manifest(signals / "models")
+    models = Path(meta["model_dir"])
+    manifest = fs.read_manifest(models)
     assert sorted(manifest["members"]) == ["a", "b"]
     assert manifest["feature_schema"]["names"] == ["f0"]
     assert manifest["label"]["expression"] == "x"
-    assert (signals / "models" / fs.FITTED_DATASET).exists()
+    assert (models / fs.FITTED_DATASET).exists()
     assert meta["fitted_state"]["mode"] == "pinned"
-    assert set(fs.load_members(signals / "models", manifest)) == {"a", "b"}
-
-
-def test_subset_publish_is_refused_before_training(env):
-    signals, _, make_cfg = env
-    before = _live(signals)
-    with pytest.raises(ValueError, match="refuse partial publish"):
-        te.train_and_publish(make_cfg("Good", "Good"), model_names=["a"])
-    assert _live(signals) == before
-    assert not (signals / ".staging").exists() or not any((signals / ".staging").iterdir())
+    assert set(fs.load_members(models, manifest)) == {"a", "b"}
 
 
 def test_subset_challenger_gets_its_own_consistent_candidate(env):
@@ -225,7 +230,7 @@ class _NoValid(_Good):
     pass
 
 
-def test_missing_valid_prediction_refuses_publish_and_challenger_falls_back(env, monkeypatch):
+def test_missing_valid_prediction_falls_back_with_reason(env, monkeypatch):
     signals, state, make_cfg = env
     base_pred = te.predict_to_frame
 
@@ -239,16 +244,13 @@ def test_missing_valid_prediction_refuses_publish_and_challenger_falls_back(env,
     cfg = make_cfg("Good", "NoValid")
     cfg["ensemble"]["weight_mode"] = "valid_icir"
     before = _live(signals)
-    with pytest.raises(RuntimeError, match="no valid predictions for \\['b'\\]"):
-        te.train_and_publish(cfg)
+    meta = te.train_and_publish(cfg)
     assert _live(signals) == before
-
-    meta = te.train_and_publish(cfg, publish=False)
     assert meta["ensemble_weights"] is None
     assert meta["ensemble_weight_fallback"].startswith("equal_weights:no_valid_pred")
 
 
-def test_untrustworthy_valid_weights_refuse_publish_and_challenger_records_reason(env, monkeypatch):
+def test_untrustworthy_valid_weights_record_reason(env, monkeypatch):
     from app.services.production.evaluation_contract import InsufficientSample
 
     signals, _, make_cfg = env
@@ -260,11 +262,8 @@ def test_untrustworthy_valid_weights_refuse_publish_and_challenger_records_reaso
     cfg = make_cfg("Good", "Good")
     cfg["ensemble"]["weight_mode"] = "valid_icir"
     before = _live(signals)
-    with pytest.raises(RuntimeError, match="refuse to publish without valid weights"):
-        te.train_and_publish(cfg)
+    meta = te.train_and_publish(cfg)
     assert _live(signals) == before
-
-    meta = te.train_and_publish(cfg, publish=False)
     assert meta["ensemble_weights"] is None
     assert meta["ensemble_weight_fallback"] == "equal_weights:a: only 3 valid days with >=20 labeled names"
 
@@ -287,7 +286,7 @@ def test_stale_staging_from_dead_process_is_swept(env, monkeypatch):
     assert not dead.exists()
 
 
-def test_late_full_train_cannot_overwrite_a_newer_release(env, monkeypatch):
+def test_training_finishing_after_a_newer_release_leaves_it_current(env, monkeypatch):
     from app.services.production import publication as pub
 
     signals, _, make_cfg = env
@@ -304,8 +303,8 @@ def test_late_full_train_cannot_overwrite_a_newer_release(env, monkeypatch):
         return out
 
     monkeypatch.setattr(te, "build_handler_dataset", _build_while_someone_publishes)
-    with pytest.raises(pub.StaleBase):
-        te.train_and_publish(cfg)
+    meta = te.train_and_publish(cfg)
+    assert meta["candidate_id"]
     assert pub.current_release_id(cfg) == newer["id"]
     assert pickle.loads((signals / "models" / "a.pkl").read_bytes()) == {"old": "a"}
     assert pub.publication_status(cfg)["ok"]

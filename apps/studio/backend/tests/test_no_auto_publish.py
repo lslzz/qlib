@@ -62,42 +62,52 @@ def _load_cli():
     return mod
 
 
-@pytest.mark.parametrize(
-    "argv,dataset,publish",
-    [
-        (["train"], None, False),
-        (["train", "Alpha158"], "Alpha158", False),
-        (["train", "Alpha158", "--publish"], "Alpha158", True),
-        (["train", "--publish"], None, True),
-    ],
-)
-def test_cli_train_publishes_only_on_explicit_flag(monkeypatch, argv, dataset, publish):
+@pytest.fixture()
+def lane(monkeypatch):
+    from app.services.production import research
+
+    calls = []
+    monkeypatch.setattr(research, "run", lambda cfg, stages, **kw: calls.append(stages) or {"ok": True})
+    return calls
+
+
+@pytest.mark.parametrize("argv,stage", [(["train"], "train"), (["train", "Alpha158"], "train"),
+                                        (["train", "alpha360"], "alpha360"), (["train-alpha360"], "alpha360"),
+                                        (["train-alpha360", "--no-publish"], "alpha360")])
+def test_cli_train_runs_on_the_research_lane(monkeypatch, lane, argv, stage):
     cli = _load_cli()
-    seen = {}
-    monkeypatch.setattr(cli, "train_and_publish", lambda cfg, **kw: seen.update(kw) or {})
     monkeypatch.setattr(cli, "_print", lambda obj: None)
-    assert cli.main(argv) == 0
-    assert seen == {"dataset_kind": dataset, "publish": publish}
+    monkeypatch.setattr(cli, "train_and_publish", lambda *a, **k: pytest.fail("trained outside the lane"))
+    assert cli.main(argv) == 0 and lane == [[stage]]
 
 
-@pytest.mark.parametrize("argv,publish", [(["train-alpha360"], False), (["train-alpha360", "--no-publish"], False),
-                                          (["train-alpha360", "--publish"], True)])
-def test_cli_alpha360_publish_flag(monkeypatch, argv, publish):
+@pytest.mark.parametrize("argv", [["train", "--publish"], ["train-alpha360", "--publish"], ["train", "Alpha999"]])
+def test_cli_refuses_direct_publish(lane, argv, capsys):
+    assert _load_cli().main(argv) == 2 and lane == []
+    assert capsys.readouterr().err
+
+
+def test_research_workspace_trains_a_candidate(monkeypatch):
     cli = _load_cli()
-    seen = {}
-    monkeypatch.setattr(cli, "train_alpha360", lambda cfg, **kw: seen.update(kw) or {})
+    seen = []
+    monkeypatch.setattr(cli, "load_pipeline_config", lambda: {"research_run": {"run_id": "r"}})
     monkeypatch.setattr(cli, "_print", lambda obj: None)
-    assert cli.main(argv) == 0
-    assert seen == {"publish": publish}
+    monkeypatch.setattr(cli, "train_and_publish", lambda cfg, **kw: seen.append(kw) or {})
+    monkeypatch.setattr(cli, "train_alpha360", lambda cfg, **kw: seen.append(kw) or {})
+    assert cli.main(["train", "Alpha158"]) == 0 and cli.main(["train-alpha360", "--no-publish"]) == 0
+    assert seen == [{"dataset_kind": "Alpha158", "publish": False}, {"publish": False}]
 
 
-@pytest.mark.parametrize("query,publish", [("", False), ("&publish=true", True)])
-def test_api_train_defaults_to_candidate(monkeypatch, query, publish):
+def test_api_train_only_launches_candidates_on_the_lane(monkeypatch):
     from app.main import app
+    from app.services.production import research
 
-    seen = {}
-    monkeypatch.setattr(te, "train_and_publish", lambda cfg, **kw: seen.update(kw) or {"ok": True})
+    launched = []
+    monkeypatch.setattr(research, "launch_detached", lambda c, argv: launched.append(argv) or {"ok": True})
+    monkeypatch.setattr(te, "train_and_publish", lambda *a, **k: pytest.fail("trained inside the API"))
     with TestClient(app) as client:
-        r = client.post(f"/api/production/run/train?async_mode=false{query}")
-    assert r.status_code == 200, r.text
-    assert seen["publish"] is publish
+        assert client.post("/api/production/run/train?async_mode=false").status_code == 200
+        assert client.post("/api/production/run/train?dataset=Alpha360").status_code == 200
+        assert client.post("/api/production/run/train?publish=true").status_code == 400
+        assert client.post("/api/production/run/train?dataset=x").status_code == 400
+    assert launched == [("research", "train"), ("research", "alpha360")]

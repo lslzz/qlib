@@ -67,6 +67,7 @@ STAGES: dict[str, Stage] = {
                              ("official_report", "portfolio_soft_topk"), inputs=("portfolio_soft_topk",)),
     "nested": Stage(("nested", "day"), "last_nested.json", reports=("nested_day",)),
     "nested_hf": Stage(("nested", "hf"), "last_nested.json", ("last_nested_hf.json",), ("nested_hf",)),
+    "train": Stage(("train", "Alpha158"), "last_train_a158.json", candidates=True),
     "alpha360": Stage(("train-alpha360", "--no-publish"), "last_train_a360.json", candidates=True),
     "rolling_baseline": Stage(("dynamic-bench", "rolling"), "last_rolling_baseline.json",
                               ("last_dynamic_bench.json",), ("dynamic_bench",), ("pred_rolling_lgb.pkl",),
@@ -171,6 +172,8 @@ def workspace(cfg: dict[str, Any], run_id: str) -> tuple[Path, dict[str, Any]]:
     conf = copy.deepcopy(cfg)
     conf["paths"].update({k: str(v) for k, v in dst.items()})
     conf["paths"]["research_root"] = str(root(cfg))
+    # Persistent so a resumed rolling manager still finds its experiments.
+    conf["paths"]["mlflow_uri"] = f"file:{(root(cfg) / 'mlruns').resolve()}"
     cache = root(cfg) / "cache"
     caps = conf.setdefault("capabilities", {})
     port = caps.setdefault("portfolio", {})
@@ -356,7 +359,7 @@ def run_stage(cfg: dict[str, Any], conf: dict[str, Any], wd: Path, name: str, *,
                QLIB_SCRATCH_ROOT=str(wd / "scratch"))
     env.setdefault("STUDIO_QLIB_KERNELS", str(max(1, (os.cpu_count() or 4) - 2)))
     if w.get("mlflow_uri"):
-        env["MLFLOW_TRACKING_URI"] = str(w["mlflow_uri"])
+        env["MLFLOW_TRACKING_URI"] = env["QLIB_MLFLOW_URI"] = str(w["mlflow_uri"])
     stale = data_version(cfg) != conf["research_run"]["data_version"]
     if stale:
         rec = {"stage": name, "run_id": run_id, "started_at": ops_state.now_s(), "finished_at": ops_state.now_s(),
@@ -458,6 +461,63 @@ def run(cfg: dict[str, Any], stages: list[str], *, runner: Callable[..., dict[st
                           reason=",".join(failed) or None)
         alerts.resolve(state, "research")
         return out
+
+
+PORTFOLIO_STAGES = {"all": "portfolio", "topk_dropout": "portfolio_topk", "topk": "portfolio_topk",
+                    "official": "portfolio_topk", "soft_topk": "portfolio_soft", "enhanced": "portfolio_enhanced",
+                    "enhanced_indexing": "portfolio_enhanced", "riskdata": "riskdata", "weekly": "weekly_replay",
+                    "weekly_replay": "weekly_replay"}
+BENCH_STAGES = {"all": ["rolling_baseline", "ddgda"], "rolling": ["rolling_baseline"],
+                "baseline": ["rolling_baseline"], "ddgda": ["ddgda"]}
+TRAIN_STAGES = {"alpha158": "train", "158": "train", "alpha360": "alpha360", "360": "alpha360"}
+COMMAND_STAGES = {"hyperparam": "hyperparam", "optuna": "hyperparam", "apply-hyperparam": "apply_hyperparam",
+                  "apply_hyperparam": "apply_hyperparam", "label-ab": "label_ab", "label_ab": "label_ab",
+                  "interpret": "interpret", "official-report": "official_report", "report": "official_report"}
+ROUTED_COMMANDS = ("train", "train-alpha360", "alpha360", "portfolio", "dynamic-bench", "ddgda", "nested",
+                   *COMMAND_STAGES)
+
+
+def stages_for(cfg: dict[str, Any], argv: list[str]) -> list[str]:
+    """Research stages behind a manual heavy command; unknown arguments are refused."""
+    cmd, rest = argv[0], argv[1:]
+    flags = [a for a in rest if a.startswith("-")]
+    pos = [a for a in rest if not a.startswith("-")]
+    allowed = ("--no-publish",) if cmd in ("train", "train-alpha360", "alpha360") else ()
+    if cmd in ("train", "train-alpha360", "alpha360") and "--publish" in flags:
+        from app.services.production.train_ensemble import DIRECT_PUBLISH_REFUSED
+
+        raise ValueError(DIRECT_PUBLISH_REFUSED)
+    if any(f not in allowed for f in flags) or len(pos) > 1:
+        raise ValueError(f"unsupported arguments for {cmd}: {' '.join(rest)}")
+    arg = pos[0].lower() if pos else None
+    if cmd in COMMAND_STAGES:
+        if arg is not None:
+            raise ValueError(f"{cmd} takes no arguments")
+        return [COMMAND_STAGES[cmd]]
+    if cmd in ("train-alpha360", "alpha360"):
+        if arg is not None:
+            raise ValueError(f"{cmd} takes no arguments")
+        return ["alpha360"]
+    if cmd == "train":
+        arg = arg or str((cfg.get("capabilities") or {}).get("dataset") or "Alpha158").lower()
+        table: dict[str, Any] = TRAIN_STAGES
+    elif cmd == "portfolio":
+        arg, table = arg or "all", PORTFOLIO_STAGES
+    elif cmd in ("dynamic-bench", "ddgda"):
+        arg, table = arg or ("ddgda" if cmd == "ddgda" else "all"), BENCH_STAGES
+    elif cmd == "nested":
+        arg = arg or "auto"
+        if arg == "auto":
+            from app.services.production.nested_day import _hf_provider
+
+            arg = "hf" if _hf_provider(cfg) is not None else "day"
+        table = {"day": "nested", "hf": "nested_hf"}
+    else:
+        raise ValueError(f"{cmd} is not a research command")
+    if arg not in table:
+        raise ValueError(f"unknown {cmd} option: {arg}; expected one of {', '.join(table)}")
+    hit = table[arg]
+    return list(hit) if isinstance(hit, list) else [hit]
 
 
 def drain(cfg: dict[str, Any], *, runner: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:

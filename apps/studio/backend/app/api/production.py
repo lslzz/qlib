@@ -144,41 +144,26 @@ def production_run_rolling_online(mode: str = Query("auto", pattern="^(auto|firs
 
 @router.post("/production/run/train", response_model=ProductionRunResponse)
 def production_run_train(
-    background: BackgroundTasks,
     dataset: str = Query("Alpha158"),
-    async_mode: bool = Query(True),
+    async_mode: bool = Query(True, description="训练固定在研究通道后台运行，只生成候选"),
     publish: bool = Query(False),
 ):
-    from app.services.production.train_ensemble import train_and_publish
+    from app.services.production.research import TRAIN_STAGES
+    from app.services.production.train_ensemble import DIRECT_PUBLISH_REFUSED
 
-    cfg = load_pipeline_config()
-    if not publish and dataset.lower() == "alpha360":
-        return _research("research", "alpha360")
-
-    def _job():
-        return train_and_publish(cfg, dataset_kind=dataset, publish=publish)
-
-    if async_mode:
-        background.add_task(_job)
-        return ProductionRunResponse(
-            ok=True,
-            result={"started": True, "dataset": dataset, "mode": "background", "publish": publish},
-        )
-    try:
-        return ProductionRunResponse(ok=True, result=_job())
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
-
-
-_PORTFOLIO_STAGES = {"all": "portfolio", "topk_dropout": "portfolio_topk", "topk": "portfolio_topk",
-                     "soft_topk": "portfolio_soft", "enhanced": "portfolio_enhanced",
-                     "enhanced_indexing": "portfolio_enhanced", "riskdata": "riskdata", "weekly": "weekly_replay",
-                     "weekly_replay": "weekly_replay"}
+    if publish:
+        raise HTTPException(status_code=400, detail=DIRECT_PUBLISH_REFUSED)
+    stage = TRAIN_STAGES.get(dataset.strip().lower())
+    if stage is None:
+        raise HTTPException(status_code=400, detail=f"unknown dataset: {dataset}")
+    return _research("research", stage)
 
 
 @router.post("/production/run/portfolio", response_model=ProductionRunResponse)
 def production_run_portfolio(mode: str = Query("all")):
-    stage = _PORTFOLIO_STAGES.get(mode)
+    from app.services.production.research import PORTFOLIO_STAGES
+
+    stage = PORTFOLIO_STAGES.get(mode.lower())
     if stage is None:
         raise HTTPException(status_code=400, detail=f"unknown portfolio mode: {mode}")
     return _research("research", stage)
@@ -203,7 +188,9 @@ def production_run_official_report():
 
 @router.post("/production/run/dynamic-bench", response_model=ProductionRunResponse)
 def production_run_dynamic_bench(mode: str = Query("all"), async_mode: bool = Query(True)):
-    stages = {"all": ("rolling_baseline", "ddgda"), "rolling": ("rolling_baseline",), "ddgda": ("ddgda",)}.get(mode)
+    from app.services.production.research import BENCH_STAGES
+
+    stages = BENCH_STAGES.get(mode.lower())
     if stages is None:
         raise HTTPException(status_code=400, detail=f"unknown bench mode: {mode}")
     return _research("research", *stages)
@@ -211,7 +198,9 @@ def production_run_dynamic_bench(mode: str = Query("all"), async_mode: bool = Qu
 
 @router.post("/production/run/nested", response_model=ProductionRunResponse)
 def production_run_nested(mode: str = Query("day", pattern="^(auto|day|hf)$")):
-    return _research("research", "nested_hf" if mode == "hf" else "nested")
+    from app.services.production.research import stages_for
+
+    return _research("research", *stages_for(load_pipeline_config(), ["nested", mode]))
 
 
 @router.post("/production/run/rdagent-import", response_model=ProductionRunResponse)

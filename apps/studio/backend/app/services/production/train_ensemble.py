@@ -284,45 +284,23 @@ def _model_staging_dir(signal_dir: Path, kind: str) -> Path:
     return p
 
 
-def _promote_model_dir(staging: Path, final: Path) -> Path | None:
-    """Swap the whole ``staging`` dir in as ``final``; return the backup dir.
-
-    The previous ``final`` is kept as one backup under ``<signal_dir>/.model_backups``
-    so a bad publish can be rolled back by hand. Members are never merged across
-    runs: a directory always holds one training run with one manifest.
-    """
-    final.parent.mkdir(parents=True, exist_ok=True)
-    backup_root = staging.parent.parent / ".model_backups"
-    backup_root.mkdir(parents=True, exist_ok=True)
-    backup = backup_root / final.relative_to(staging.parent.parent).as_posix().replace("/", "__")
-    if backup.exists():
-        shutil.rmtree(backup)
-    if final.exists():
-        os.replace(final, backup)
-    os.replace(staging, final)
-    return backup if backup.exists() else None
-
-
-def _restore_model_dir(final: Path, backup: Path | None) -> None:
-    """Undo ``_promote_model_dir`` when the release could not be made current."""
-    failed = final.with_name(f".{final.name}.failed-{os.getpid()}")
-    if final.exists():
-        os.replace(final, failed)
-    if backup is not None and backup.exists():
-        os.replace(backup, final)
-    shutil.rmtree(failed, ignore_errors=True)
+DIRECT_PUBLISH_REFUSED = ("training only stages candidates; use `candidates submit <id>` and, after "
+                          "forward validation, `candidates approve <id> <approver>`")
 
 
 def train_and_publish(
     cfg: dict[str, Any] | None = None,
     *,
     dataset_kind: str | None = None,
-    publish: bool = True,
+    publish: bool = False,
     model_names: list[str] | None = None,
     instruments: str | None = None,
     label: dict[str, Any] | None = None,
     source: str = "train",
 ) -> dict[str, Any]:
+    """Train one ensemble and freeze it as a candidate; the live signal is never touched."""
+    if publish:
+        raise ValueError(DIRECT_PUBLISH_REFUSED)
     cfg = dict(cfg or load_pipeline_config())
     if label:
         cfg = {**cfg, "label": {**(cfg.get("label") or {}), **label}}
@@ -330,19 +308,13 @@ def train_and_publish(
     kind = dataset_kind or caps.get("dataset") or "Alpha158"
     applied = load_applied_lgb_kwargs(cfg)
     want = {n.lower() for n in model_names} if model_names else None
-    if publish and want is not None:
-        raise ValueError("refuse partial publish: live models must come from one full training run")
     research = want is not None or bool(label)
 
     from qlib.workflow import R
 
-    from app.services.production.publication import current_release_id
-
-    base = current_release_id(cfg) if publish else None
     ensure_qlib(cfg)
     built = build_handler_dataset(cfg, dataset_kind=kind, instruments=instruments)
     signal_dir = Path(cfg["paths"]["signal_dir"])
-    final_model_dir = signal_dir / "models"
     model_dir = _model_staging_dir(signal_dir, kind)
     try:
         meta = _train_into_staging(
@@ -352,10 +324,7 @@ def train_and_publish(
             kind=kind,
             applied=applied,
             want=want,
-            publish=publish,
             model_dir=model_dir,
-            final_model_dir=final_model_dir,
-            base=base,
             source=source,
             research=research,
         )
@@ -373,10 +342,7 @@ def _train_into_staging(
     kind: str,
     applied: dict[str, Any] | None,
     want: set[str] | None,
-    publish: bool,
     model_dir: Path,
-    final_model_dir: Path,
-    base: str | None = None,
     source: str = "train",
     research: bool = False,
 ) -> dict[str, Any]:
@@ -473,11 +439,6 @@ def _train_into_staging(
 
         if not trained:
             raise RuntimeError(f"no model trained; live models left untouched: {skipped}")
-        fit_errors = [s for s in skipped if ":fit_error:" in s]
-        if publish and fit_errors:
-            raise RuntimeError(
-                f"refuse to publish a partial ensemble; live models left untouched: {fit_errors}"
-            )
 
         norm, ema_span, weight_mode, w_temp, min_w, max_w = _ensemble_blend_params(cfg)
         ens_weights: dict[str, float] | None = None
@@ -485,8 +446,6 @@ def _train_into_staging(
         weight_fallback = None
         missing_valid = sorted(set(trained) - set(valid_pred_map))
         if weight_mode == "valid_icir" and len(trained) >= 2 and missing_valid:
-            if publish:
-                raise RuntimeError(f"refuse to publish: no valid predictions for {missing_valid}")
             weight_fallback = f"equal_weights:no_valid_pred:{missing_valid}"
         elif weight_mode == "valid_icir" and len(valid_pred_map) >= 2:
             try:
@@ -500,8 +459,6 @@ def _train_into_staging(
                     valid_segment=(built.get("segments") or {}).get("valid"),
                 )
             except ValueError as e:
-                if publish:
-                    raise RuntimeError(f"refuse to publish without valid weights: {e}") from e
                 weight_fallback = f"equal_weights:{e}"
         ens = combine_ensemble(pred_map, weights=ens_weights, norm=norm, ema_span=ema_span)
         ens_tradeable = filter_pred_tradeable(ens, cfg)
@@ -544,7 +501,7 @@ def _train_into_staging(
         "label": cfg["label"],
         "segments": built.get("segments"),
         "time_contract": built.get("time_contract"),
-        "publish": publish,
+        "publish": False,
         "lgb_kwargs_applied": applied or None,
         "trained_models": trained,
         "skipped_models": skipped,
@@ -557,9 +514,9 @@ def _train_into_staging(
         "valid_model_metrics": valid_metrics or None,
         "experiment_name": exp_name,
         "run_id": run_id,
+        "mlflow_uri": (cfg.get("paths") or {}).get("mlflow_uri"),
         "n_rows": int(len(ens)),
         "n_tradeable_rows": int(len(ens_tradeable)),
-        "model_dir": str(final_model_dir),
         "fitted_state": {
             "mode": "pinned",
             "fingerprint": manifest["fitted_fingerprint"],
@@ -574,25 +531,11 @@ def _train_into_staging(
         if str(kind).lower() in {"alpha360", "360"}
         else 158 + len(meta["extra_features"])
     )
-    swapped: dict[str, Path | None] = {}
-    if publish:
-        from app.services.production.publication import publish_release
+    from app.services.production.candidates import stage
 
-        def _swap_models():
-            swapped["backup"] = _promote_model_dir(model_dir, final_model_dir)
-            return lambda: _restore_model_dir(final_model_dir, swapped["backup"])
-
-        meta["gate_report"] = {"verdict": "manual_override", "detail": "explicit train --publish"}
-        meta = publish_release(cfg, ens, meta, producer="train_publish", base=base, pre_commit=_swap_models,
-                                 model_dir=model_dir)
-        meta["model_backup_dir"] = str(swapped["backup"]) if swapped.get("backup") else None
-    else:
-        from app.services.production.candidates import stage
-
-        meta = stage(cfg, ens, meta, source=f"{source}_{tag}", models=model_dir, move_models=True,
-                     research=research)
+    meta = stage(cfg, ens, meta, source=f"{source}_{tag}", models=model_dir, move_models=True, research=research)
     text = json.dumps(meta, ensure_ascii=False, indent=2)
-    name = "last_train.json" if publish else f"last_train_{tag}{'_research' if research else ''}.json"
+    name = f"last_train_{tag}{'_research' if research else ''}.json"
     _atomic_text(Path(cfg["paths"]["state_dir"]) / name, text)
     return meta
 

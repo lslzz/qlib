@@ -242,7 +242,7 @@ def run_online_step(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     rolling_error = "rolling_isolated" if (cfg.get("online") or {}).get("prefer_rolling_online") else None
 
     # The daily path never trains into live: a wanted retrain is only reported, and
-    # candidates go through the evolve challenger gate or an explicit `train --publish`.
+    # candidates go live only through validation and approval in candidates.py.
     retrain, reason = need_retrain(cfg)
     decision = {
         "retrain": False,

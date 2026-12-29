@@ -16,8 +16,8 @@ Examples:
   python production_pipeline.py candidates rollback <candidate_id> <who> [note]
   python production_pipeline.py focus-record <who>   # log today's focus events once
   python production_pipeline.py factor-gates
-  python production_pipeline.py train [Alpha158] [--publish]   # candidate only unless --publish
-  python production_pipeline.py train-alpha360 [--publish]
+  python production_pipeline.py train [Alpha158]          # research lane; stages a candidate
+  python production_pipeline.py train-alpha360
   python production_pipeline.py rolling-online [auto|routine|first|restore]
   python production_pipeline.py research [drain|queue|<stage>...]   # isolated research lane
   python production_pipeline.py portfolio [all|topk_dropout|soft_topk|enhanced|weekly]
@@ -36,6 +36,9 @@ Examples:
   python production_pipeline.py rdagent-fin-factor
   python production_pipeline.py factor-promote --all
   python production_pipeline.py factor-promote neg_turn_z
+
+Heavy commands (train, portfolio, hyperparam, label-ab, interpret, official-report,
+dynamic-bench, nested) run on the isolated research lane and write to research/results.
 """
 
 from __future__ import annotations
@@ -64,10 +67,6 @@ def _print(obj) -> None:
     print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
 
 
-def _wants_publish(argv: list[str]) -> bool:
-    return "--publish" in argv[1:]
-
-
 def _report(cfg, task: str, result: dict, *, daily: bool) -> int:
     from app.services.production.jobs import report_result
 
@@ -84,6 +83,19 @@ def main(argv: list[str] | None = None) -> int:
         print(__doc__)
         return 0
     cmd = argv[0]
+    from app.services.production import research
+
+    if cmd in research.ROUTED_COMMANDS:
+        cfg = load_pipeline_config()
+        if not cfg.get("research_run"):
+            try:
+                stages = research.stages_for(cfg, argv)
+            except ValueError as e:
+                print(e, file=sys.stderr)
+                return 2
+            out = research.run(cfg, stages, task=cmd)
+            _print(out)
+            return 75 if out.get("status") == "busy" else 0 if out.get("ok") else 1
     if cmd == "research-rolling":
         from app.services.production import research
 
@@ -196,9 +208,9 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == "train":
         positional = [a for a in argv[1:] if not a.startswith("-")]
         dataset = positional[0] if positional else None
-        _print(train_and_publish(cfg, dataset_kind=dataset, publish=_wants_publish(argv)))
+        _print(train_and_publish(cfg, dataset_kind=dataset, publish=False))
     elif cmd in {"train-alpha360", "alpha360"}:
-        _print(train_alpha360(cfg, publish=_wants_publish(argv)))
+        _print(train_alpha360(cfg, publish=False))
     elif cmd == "online":
         _print(run_online_step(cfg))
     elif cmd in {"rolling-online", "rolling"}:
