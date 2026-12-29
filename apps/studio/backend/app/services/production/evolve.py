@@ -158,27 +158,44 @@ def _swap_in_copy(src: Path, dst: Path) -> Callable[[], None]:
     return _undo
 
 
+def _drop_swapped_out(dst: Path) -> None:
+    import os
+
+    shutil.rmtree(dst.with_name(f".{dst.name}.old-{os.getpid()}"), ignore_errors=True)
+
+
 def snapshot_champion(cfg: dict[str, Any]) -> dict[str, Any]:
     """Record the current release as the gated champion and freeze its models."""
-    from app.services.production.publication import ensure_bootstrapped, pin_release
+    from app.services.production.publication import (
+        _bootstrap_legacy,
+        current_release_id,
+        pin_release,
+        publish_lock,
+    )
 
-    signal_dir = Path(cfg["paths"]["signal_dir"])
-    snap = _champion_dir(cfg)
-    release_id = ensure_bootstrapped(cfg)
-    models_src = signal_dir / "models"
-    models_dst = snap / "models"
-    if models_src.exists():
-        _replace_dir_copy(models_src, models_dst)
-    elif models_dst.exists():
-        shutil.rmtree(models_dst)
-    if release_id:
-        pin_release(cfg, release_id, role="champion")
-    meta = {
-        "snapshotted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "release_id": release_id,
-        "n_models": len(list(models_dst.glob("*.pkl"))) if models_dst.exists() else 0,
-    }
-    dump_json(snap / "snapshot_meta.json", meta)
+    with publish_lock(cfg):
+        signal_dir = Path(cfg["paths"]["signal_dir"])
+        snap = _champion_dir(cfg)
+        release_id = current_release_id(cfg) or _bootstrap_legacy(cfg)
+        models_src = signal_dir / "models"
+        models_dst = snap / "models"
+        meta_p = snap / "snapshot_meta.json"
+        # Invalidate first so a crash mid-copy never pairs a release with other models.
+        meta_p.unlink(missing_ok=True)
+        for name in ("pred_latest.pkl", "pred_tradeable.pkl", "pred_latest.meta.json"):
+            (snap / name).unlink(missing_ok=True)
+        if models_src.exists():
+            _replace_dir_copy(models_src, models_dst)
+        elif models_dst.exists():
+            shutil.rmtree(models_dst)
+        if release_id:
+            pin_release(cfg, release_id, role="champion")
+        meta = {
+            "snapshotted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "release_id": release_id,
+            "n_models": len(list(models_dst.glob("*.pkl"))) if models_dst.exists() else 0,
+        }
+        dump_json(meta_p, meta)
     return meta
 
 
@@ -206,6 +223,9 @@ def _live_replay_pred(cfg: dict[str, Any]) -> pd.DataFrame | None:
 
 def keep_stronger_champion(cfg: dict[str, Any]) -> dict[str, Any]:
     """If the live release is weaker than the last gated champion, republish the champion."""
+    from app.services.production.publication import current_release_id
+
+    base = current_release_id(cfg)
     champ = _champion_pred(cfg)
     live = _live_replay_pred(cfg)
     if champ is None or live is None:
@@ -234,7 +254,10 @@ def keep_stronger_champion(cfg: dict[str, Any]) -> dict[str, Any]:
         out.update({"ok": True, "decision": "keep_live", "reason": keep_reason})
         return out
 
-    restored = restore_champion(cfg)
+    restored = restore_champion(cfg, base=base)
+    if not restored.get("ok"):
+        out.update({"ok": False, "decision": "keep_live", "reason": keep_reason, "restored": restored})
+        return out
     refresh = None
     refresh_error = None
     try:
@@ -256,13 +279,15 @@ def keep_stronger_champion(cfg: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def restore_champion(cfg: dict[str, Any]) -> dict[str, Any]:
+def restore_champion(cfg: dict[str, Any], *, base: str | None = None) -> dict[str, Any]:
     """Republish the champion's models and scores as a new release.
 
     Dates already published keep their official scores; the champion only
     supplies later dates.
     """
-    from app.services.production.publication import publish_release, republish
+    from app.services.production.publication import current_release_id, publish_release, republish
+
+    base = base or current_release_id(cfg)
 
     signal_dir = Path(cfg["paths"]["signal_dir"])
     snap = _champion_dir(cfg)
@@ -272,13 +297,15 @@ def restore_champion(cfg: dict[str, Any]) -> dict[str, Any]:
     swap = lambda: _swap_in_copy(models_src, signal_dir / "models")  # noqa: E731
     rid = _champion_release_id(cfg)
     if rid:
-        rel = republish(cfg, rid, producer="restore_champion", pre_commit=swap)
+        rel = republish(cfg, rid, producer="restore_champion", base=base, pre_commit=swap, model_dir=models_src)
     else:
         pred = _champion_pred(cfg)
         if pred is None:
             return {"ok": False, "error": "no champion snapshot"}
         legacy_meta = _read_json(snap / "pred_latest.meta.json") or {}
-        rel = publish_release(cfg, pred, legacy_meta, producer="restore_champion", pre_commit=swap)
+        rel = publish_release(cfg, pred, legacy_meta, producer="restore_champion", base=base,
+                              pre_commit=swap, model_dir=models_src)
+    _drop_swapped_out(signal_dir / "models")
     return {"ok": True, "release_id": rel["release_id"], "from_release": rid}
 
 
@@ -304,8 +331,9 @@ def _promote_challenger_artifacts(
     meta["model_dir"] = str(dst_models)
     rel = publish_release(
         cfg, _load_pred_any(pred_path), meta, producer="challenger_retrain", base=base,
-        pre_commit=lambda: _swap_in_copy(src_models, dst_models),
+        pre_commit=lambda: _swap_in_copy(src_models, dst_models), model_dir=src_models,
     )
+    _drop_swapped_out(dst_models)
     (Path(cfg["paths"]["state_dir"]) / "last_train.json").write_text(
         json.dumps(rel, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
     )

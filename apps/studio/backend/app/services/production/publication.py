@@ -376,9 +376,17 @@ def ensure_bootstrapped(cfg: dict[str, Any]) -> str | None:
         return current_release_id(cfg) or _bootstrap_legacy(cfg)
 
 
-def _models_ref(cfg: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
-    man = _signal_dir(cfg) / "models" / "manifest.json"
+def _models_ref(cfg: dict[str, Any], meta: dict[str, Any], model_dir: Path | None = None) -> dict[str, Any]:
+    mdir = Path(model_dir) if model_dir is not None else _signal_dir(cfg) / "models"
+    man = mdir / "manifest.json"
+    fitted = meta.get("fitted_state") or {}
+    digest = None
+    if man.is_file():
+        digest = (json.loads(man.read_text(encoding="utf-8")) or {}).get("members_digest")
+    if fitted.get("mode") == "pinned" and digest != fitted.get("members_digest"):
+        raise PublishError(f"signal models {fitted.get('members_digest')} do not match {mdir} ({digest})")
     return {"fitted_state": meta.get("fitted_state"),
+            "members_digest": digest,
             "models_manifest_sha256": _sha256(man) if man.is_file() else None}
 
 
@@ -390,13 +398,15 @@ def publish_release(
     producer: str,
     base: Any = ANY_BASE,
     pre_commit: Callable[[], Callable[[], None] | None] | None = None,
+    model_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Write a release and make it current; the only way to change the live signal.
 
     ``base`` is the release id the job started from; if another release became
     current meanwhile the publish is refused. ``pre_commit`` runs under the lock
     after that check (e.g. swapping the model dir) and may return an undo used if
-    the pointer switch then fails.
+    the pointer switch then fails. ``model_dir`` is the directory ``pre_commit``
+    is about to swap in, so the manifest references the models behind this signal.
     """
     from app.services.production.universe import filter_pred_tradeable
 
@@ -436,14 +446,20 @@ def publish_release(
             ledger=ledger, meta=rel_meta,
             manifest_extra={"producer": producer, "parent": cur, "created_at": now,
                             "replay_range": [replay_dates[0], replay_dates[-1]], "official": rel_meta["official"],
-                            "models": _models_ref(cfg, meta)},
+                            "models": _models_ref(cfg, meta, model_dir)},
         )
-        undo = pre_commit() if pre_commit else None
+        try:
+            undo = pre_commit() if pre_commit else None
+        except BaseException:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
         try:
             _set_current(cfg, rid, cur, producer)
         except BaseException:
-            if undo:
-                undo()
+            if current_release_id(cfg) != rid:
+                if undo:
+                    undo()
+                shutil.rmtree(path, ignore_errors=True)
             raise
         release = open_release(cfg, rid)
         mirror_error = None

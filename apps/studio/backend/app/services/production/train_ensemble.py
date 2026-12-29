@@ -574,7 +574,8 @@ def _train_into_staging(
             swapped["backup"] = _promote_model_dir(model_dir, final_model_dir)
             return lambda: _restore_model_dir(final_model_dir, swapped["backup"])
 
-        meta = publish_release(cfg, ens, meta, producer="train_publish", base=base, pre_commit=_swap_models)
+        meta = publish_release(cfg, ens, meta, producer="train_publish", base=base, pre_commit=_swap_models,
+                                 model_dir=model_dir)
     else:
         swapped["backup"] = _promote_model_dir(model_dir, final_model_dir)
         meta["signal_path"] = str(signal_dir / f"pred_{tag}.pkl")

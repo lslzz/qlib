@@ -158,6 +158,11 @@ def test_successful_publish_swaps_models_and_keeps_backup(env):
     assert live["meta"]["run_id"] == "run-test"
     assert live["meta"]["producer"] == "train_publish" and live["meta"]["parent_release_id"]
     assert live["meta"]["official"]["new_dates"] == 2
+    from app.services.production import publication as pub
+
+    manifest = json.loads((signals / "models" / "manifest.json").read_text())
+    ref = pub.open_current(make_cfg("Good", "Good")).manifest["models"]
+    assert ref["members_digest"] == manifest["members_digest"]
     backup = Path(meta["model_backup_dir"])
     assert pickle.loads((backup / "a.pkl").read_bytes()) == {"old": "a"}
     assert json.loads((state / "last_train.json").read_text())["trained_models"] == ["a", "b"]

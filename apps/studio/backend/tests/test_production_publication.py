@@ -246,3 +246,26 @@ def test_champion_snapshot_pins_release_and_restore_republishes(cfg, monkeypatch
     pd.testing.assert_frame_equal(cur.load(), official_before)
     assert (sd / "models" / "m.pkl").read_bytes() == b"champion-model"
     pd.testing.assert_frame_equal(evolve._champion_pred(cfg), _pred(["2026-12-21", "2026-12-22"], seed=6))
+    assert not list(sd.glob(".models.old-*"))
+
+
+def test_signal_from_other_models_is_refused(cfg):
+    sd = _sd(cfg)
+    (sd / "models").mkdir()
+    (sd / "models" / "manifest.json").write_text(json.dumps({"members_digest": "A"}))
+    meta = {"fitted_state": {"mode": "pinned", "members_digest": "B"}}
+    with pytest.raises(pub.PublishError, match="do not match"):
+        pub.publish_release(cfg, _pred(["2026-12-22"]), meta, producer="online_update")
+    assert pub.current_release_id(cfg) is None
+
+
+def test_failed_model_swap_leaves_no_orphan_release(cfg):
+    pub.publish_release(cfg, _pred(["2026-12-22"]), {}, producer="online_update")
+    before = sorted(p.name for p in pub.releases_root(cfg).iterdir())
+
+    def _boom():
+        raise RuntimeError("swap")
+
+    with pytest.raises(RuntimeError):
+        pub.publish_release(cfg, _pred(["2026-12-23"]), {}, producer="train_publish", pre_commit=_boom)
+    assert sorted(p.name for p in pub.releases_root(cfg).iterdir()) == before
