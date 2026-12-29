@@ -37,17 +37,41 @@ class WatchlistTagCount(BaseModel):
     count: int
 
 
-class HorizonBlock(BaseModel):
-    direction: str = "flat"
-    direction_label: str = "震荡"
-    direction_probability: float = 0.5
+class EventBlock(BaseModel):
+    """One prediction event with its own target window and probability."""
+
+    event_id: str | None = None
+    horizon: int | None = None
+    window: str | None = None
+    title: str | None = None
+    outcome_field: str | None = None
+    asof: str | None = None
+    generated_at: str | None = None
+    engine_version: str | None = None
+    raw_p_up: float | None = None
+    calibrated_p_up: float | None = None
+    p_up: float | None = None
+    p_not_up: float | None = None
+    calibration_version: str | None = None
+    n_samples: int = 0
+    n_dates: int = 0
+    data_quality: str | None = None
+    direction: str = "unknown"
+    direction_label: str = "缺证据"
+    direction_probability: float | None = None
     headline: str = ""
-    up_probability: float | None = None
-    down_probability: float | None = None
-    flat_probability: float | None = None
-    calibration_method: str = "heuristic_v1+qlib"
-    confidence: str = "low"
+    kind: str | None = None
+    model_version: str | None = None
+    percentile: float | None = None
     note: str = ""
+
+
+class HorizonBlock(EventBlock):
+    pass
+
+
+class CalibrationBlock(EventBlock):
+    pass
 
 
 class EnsembleBlock(BaseModel):
@@ -79,16 +103,6 @@ class MoneyFlowBlock(BaseModel):
     latest_main_net: float | None = None
     five_day_main_net: float | None = None
     label: str | None = None
-
-
-class CalibrationBlock(BaseModel):
-    up_probability: float | None = None
-    down_probability: float | None = None
-    flat_probability: float | None = None
-    calibration_method: str | None = None
-    calibration_samples: int | None = 0
-    confidence: str | None = "low"
-    note: str | None = None
 
 
 class WindowStat(BaseModel):
@@ -129,6 +143,47 @@ class MarketStateBlock(BaseModel):
     as_of: str | None = None
 
 
+class CacheInfo(BaseModel):
+    """``state`` is computed, fresh or stale; only fresh counts as a cache hit."""
+
+    state: str = "computed"
+    computed_at: str | None = None
+    age_sec: float | None = None
+    error: str | None = None
+
+
+class StrategyRank(BaseModel):
+    status: str = "unknown"  # ranked | out_of_pool | no_signal | unknown
+    pool: str = ""
+    release_id: str | None = None
+    asof: str | None = None
+    rank: int | None = None
+    percentile: float | None = None
+    size: int = 0
+
+
+class AccountIntent(BaseModel):
+    status: str = "no_context"
+    label: str = "无账户上下文"
+    reason: str = ""
+    action: str | None = None
+    order_shares: int = 0
+    held_shares: int = 0
+    target_shares: int | None = None
+    price: float | None = None
+    executable: bool = False
+    tag: str | None = None
+
+
+class AccountContext(BaseModel):
+    state: str = "no_context"
+    release_id: str | None = None
+    signal_asof: str | None = None
+    checked_at: str | None = None
+    schedule: dict | None = None
+    cache: CacheInfo | None = None
+
+
 class FocusItem(BaseModel):
     instrument: str
     name: str
@@ -142,11 +197,16 @@ class FocusItem(BaseModel):
     tradeable: bool = True
     close: float | None = None
     change: float | None = None
+    price_source: str | None = None
+    price_time: str | None = None
     model_score: float | None = None
     percentile: float | None = None
     qlib_bias: str = "missing"
     qlib_bias_label: str = "无模型分"
     stance: str = "HOLD"
+    diagnosis: str = "诊断未知"
+    strategy: StrategyRank = Field(default_factory=StrategyRank)
+    account_intent: AccountIntent = Field(default_factory=AccountIntent)
     gate: str | None = None
     gate_detail: str | None = None
     horizon: HorizonBlock = Field(default_factory=HorizonBlock)
@@ -154,6 +214,7 @@ class FocusItem(BaseModel):
     relative_strength: RelativeStrengthBlock = Field(default_factory=RelativeStrengthBlock)
     money_flow: MoneyFlowBlock = Field(default_factory=MoneyFlowBlock)
     calibration: CalibrationBlock = Field(default_factory=CalibrationBlock)
+    events: dict[str, EventBlock] = Field(default_factory=dict)
     retrospective: RetroBlock = Field(default_factory=RetroBlock)
     rule_health: RuleHealthBlock = Field(default_factory=RuleHealthBlock)
     constraints: ConstraintBlock = Field(default_factory=ConstraintBlock)
@@ -194,6 +255,7 @@ class LearningBlock(BaseModel):
 class FocusBoardResponse(BaseModel):
     asof: str | None = None
     run_id: str | None = None
+    release_id: str | None = None
     universe: str = "自选特别关注"
     note: str = ""
     market_state: MarketStateBlock = Field(default_factory=MarketStateBlock)
@@ -204,3 +266,7 @@ class FocusBoardResponse(BaseModel):
     summary: FocusSummary = Field(default_factory=FocusSummary)
     learning: LearningBlock = Field(default_factory=LearningBlock)
     warnings: list[str] = Field(default_factory=list)
+    cached: bool = False
+    stale: bool = False
+    cache: CacheInfo = Field(default_factory=CacheInfo)
+    account_context: AccountContext = Field(default_factory=AccountContext)

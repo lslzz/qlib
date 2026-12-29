@@ -33,10 +33,10 @@ def _merge_row(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, 
     merged = dict(existing)
     if incoming.get("source") == "leader":
         merged["source"] = "leader"
-    for field in ("name", "model_score", "percentile", "stance", "direction", "direction_probability", "quality_score"):
-        if merged.get(field) is None and incoming.get(field) is not None:
-            merged[field] = incoming[field]
-    for ret_field in ("actual_return_1d", "actual_return_5d", "actual_return_t1_t5", "filled_at"):
+    if merged.get("name") is None and incoming.get("name") is not None:
+        merged["name"] = incoming["name"]
+    for ret_field in ("actual_return_1d", "actual_return_5d", "actual_return_t1_t5", "filled_at",
+                      "actual_return_1d_end", "actual_return_5d_end"):
         if merged.get(ret_field) is None and incoming.get(ret_field) is not None:
             merged[ret_field] = incoming[ret_field]
     return merged
@@ -133,6 +133,13 @@ def _write_all(rows: list[dict[str, Any]]) -> None:
     tmp.replace(_PATH)
 
 
+def _close_after(s: pd.Series, k: int, n: int) -> float | None:
+    """Close exactly ``n`` sessions ahead; a suspended session stays unsettled."""
+    if k + n >= len(s) or pd.isna(s.iloc[k + n]):
+        return None
+    return float(s.iloc[k + n])
+
+
 def backfill_prediction_outcomes(
     max_rows: int = 500,
     *,
@@ -187,40 +194,36 @@ def backfill_prediction_outcomes(
                 s = g.droplevel(0)["$close"].sort_index()
                 closes[str(inst)] = s
 
+        sessions = pd.DatetimeIndex(sorted(df.index.get_level_values(1).unique())) if closes else pd.DatetimeIndex([])
+        cal_fn = getattr(D, "calendar", None)
+        if closes and cal_fn is not None:
+            sessions = pd.DatetimeIndex(cal_fn(start_time=start, end_time=end))
         updated = 0
-        for r in rows:
-            if not _needs_fill(r):
-                continue
+        for r in pending:
             inst = str(r.get("instrument") or "")
             asof = r.get("asof")
             if not inst or not asof or inst not in closes:
                 continue
-            s = closes[inst].dropna()
-            if s.empty:
+            s = closes[inst].reindex(sessions)
+            k = sessions.searchsorted(pd.Timestamp(asof))
+            if k >= len(sessions) or sessions[k] != pd.Timestamp(asof) or pd.isna(s.iloc[k]) or not s.iloc[k]:
                 continue
-            t0 = pd.Timestamp(asof)
-            # 用 asof 当日或之前最近收盘作基准
-            base_idx = s.index[s.index <= t0]
-            if len(base_idx) == 0:
-                continue
-            base = float(s.loc[base_idx[-1]])
-            fut = s[s.index > base_idx[-1]]
-            row_changed = False
-            if len(fut) >= 1 and base:
-                val_1d = round(float(fut.iloc[0]) / base - 1.0, 6)
-                if r.get("actual_return_1d") != val_1d:
-                    r["actual_return_1d"] = val_1d
-                    row_changed = True
-            if len(fut) >= 5 and base:
-                val_5d = round(float(fut.iloc[4]) / base - 1.0, 6)
-                c1 = float(fut.iloc[0])
-                val_t1_t5 = round(float(fut.iloc[4]) / c1 - 1.0, 6) if c1 else None
-                if r.get("actual_return_5d") != val_5d or r.get("actual_return_t1_t5") != val_t1_t5:
-                    r["actual_return_5d"] = val_5d
-                    if val_t1_t5 is not None:
-                        r["actual_return_t1_t5"] = val_t1_t5
+            base = float(s.iloc[k])
+            c1, c5 = (_close_after(s, k, n) for n in (1, 5))
+            vals = {}
+            if c1:
+                vals.update(actual_return_1d=round(c1 / base - 1.0, 6),
+                            actual_return_1d_end=str(sessions[k + 1].date()))
+            if c5:
+                vals.update(actual_return_5d=round(c5 / base - 1.0, 6),
+                            actual_return_5d_end=str(sessions[k + 5].date()))
+                if c1:
+                    vals["actual_return_t1_t5"] = round(c5 / c1 - 1.0, 6)
+            row_changed = any(r.get(f) != v for f, v in vals.items())
+            if row_changed:
+                r.update(vals)
+                if c5:
                     r["filled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    row_changed = True
             if row_changed:
                 updated += 1
 

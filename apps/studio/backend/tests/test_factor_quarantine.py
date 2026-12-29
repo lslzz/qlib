@@ -16,7 +16,7 @@ from app.services.production.factor_promote import (
 FACTORS = [
     {"name": "neg_turn_z", "expression": "0-($volume-Mean($volume, 20))/(Std($volume, 20)+1e-12)"},
     {"name": "amt_turn_z_20", "expression": "0-($amount-Mean($amount, 20))/(Std($amount, 20)+1e-12)"},
-    {"name": "amountish", "expression": "Mean($amountx, 5)"},
+    {"name": "amountish", "expression": "Mean($vwap, 5)"},
 ]
 
 
@@ -33,10 +33,10 @@ def _cfg(tmp_path: Path, **caps) -> dict:
     }
 
 
-def test_without_quarantine_config_behaviour_is_unchanged(tmp_path):
+def test_parked_factor_stays_out_of_new_training(tmp_path):
     cfg = _cfg(tmp_path)
-    assert [f["name"] for f in load_extra_features(cfg)] == ["neg_turn_z", "amt_turn_z_20", "amountish"]
-    assert quarantined_factors(cfg) == []
+    assert [f["name"] for f in load_extra_features(cfg)] == ["neg_turn_z", "amountish"]
+    assert [q["reason"] for q in quarantined_factors(cfg)] == ["parked"]
 
 
 def test_field_quarantine_excludes_new_training_even_if_also_parked(tmp_path):
@@ -49,7 +49,7 @@ def test_field_quarantine_excludes_new_training_even_if_also_parked(tmp_path):
 
 def test_name_quarantine(tmp_path):
     cfg = _cfg(tmp_path, quarantine_names=["neg_turn_z"])
-    assert [f["name"] for f in load_extra_features(cfg)] == ["amt_turn_z_20", "amountish"]
+    assert [f["name"] for f in load_extra_features(cfg)] == ["amountish"]
 
 
 def test_field_match_is_token_exact():

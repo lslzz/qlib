@@ -60,43 +60,35 @@ def test_combine_ensemble_ema_is_strictly_causal():
         np.testing.assert_allclose(s_a.to_numpy(), s_b.to_numpy(), atol=1e-12)
 
 
-def test_gate_promote_short_window_and_multi_horizon_rules():
-    from app.services.production.evolve import gate_promote
+def test_gate_promote_requires_short_lift_and_long_stability():
+    from app.services.production.evolve import gate_criteria, gate_promote
 
     evo = {
         "promote_min_ic_lift": 0.001,
         "promote_min_icir_lift": -0.02,
-        "promote_long_icir_lift": 0.02,
+        "promote_long_max_icir_drop": 0.02,
         "promote_long_max_ic_drop": 0.003,
     }
     ev = lambda ic, ir: {"ic_main_board": {"ic_mean": ic, "icir": ir}}
+    steady = dict(champion_long_ev=ev(0.05, 0.30), challenger_long_ev=ev(0.05, 0.29))
 
-    # 1) Direct short-window win
-    ok, reason = gate_promote(ev(0.050, 0.30), ev(0.055, 0.31), evo)
-    assert ok is True
-    assert "ic_lift=" in reason
+    ok, reason = gate_promote(ev(0.050, 0.30), ev(0.055, 0.29), evo, **steady)
+    assert ok is True and "ic_lift=" in reason
+    crit = {c["name"]: c for c in gate_criteria(ev(0.050, 0.30), ev(0.055, 0.29), evo, **steady)}
+    assert crit["icir_lift"]["kind"] == "noninferiority" and crit["ic_lift"]["kind"] == "improvement"
+    assert crit["ic_lift"]["result"] == "pass" and crit["ic_lift"]["threshold"] == 0.001
 
-    # 2) Short-window IC slightly behind, but wins BOTH 40d and 252d ICIR decisively without losing long IC
-    ok_mh, reason_mh = gate_promote(
-        ev(0.080, 0.35),
-        ev(0.079, 0.40),
-        evo,
-        champion_long_ev=ev(0.065, 0.38),
-        challenger_long_ev=ev(0.064, 0.43),
-    )
-    assert ok_mh is True
-    assert reason_mh.startswith("multi_horizon_icir_win")
+    # Short win with a broken long window is rejected.
+    ok, reason = gate_promote(ev(0.050, 0.30), ev(0.060, 0.40), evo,
+                              champion_long_ev=ev(0.068, 0.42), challenger_long_ev=ev(0.050, 0.30))
+    assert ok is False and reason.startswith("reject:long_ic_lift,long_icir_lift")
 
-    # 3) Weaker challenger rejected cleanly
-    ok_rej, reason_rej = gate_promote(
-        ev(0.074, 0.40),
-        ev(0.043, 0.19),
-        evo,
-        champion_long_ev=ev(0.068, 0.42),
-        challenger_long_ev=ev(0.050, 0.30),
-    )
-    assert ok_rej is False
-    assert reason_rej.startswith("reject:")
+    # A strong long window is no alternate pass for a weak short window.
+    ok, reason = gate_promote(ev(0.080, 0.35), ev(0.079, 0.40), evo,
+                              champion_long_ev=ev(0.065, 0.38), challenger_long_ev=ev(0.064, 0.43))
+    assert ok is False and reason.startswith("reject:ic_lift")
+
+    assert gate_promote(ev(0.050, 0.30), ev(0.055, 0.31), evo) == (False, "pending:long_window_missing")
 
 
 def test_factor_promote_skips_parked_and_lookahead(tmp_path: Path):

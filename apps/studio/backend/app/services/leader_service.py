@@ -10,13 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from app.services.board_cache import (
-    cache_begin_refresh,
-    cache_end_refresh,
-    cache_get,
-    cache_set,
-)
-import threading
+from app.services.board_cache import cache_get, cache_set, refresh_in_background, release_key
 from app.services.decision_service import get_decision_overview
 
 _NAME_CACHE: dict[str, str] = {}
@@ -117,7 +111,16 @@ def _parse_sina_payload(payload: str) -> dict[str, Any]:
     change = None
     if prev and price and prev != 0:
         change = price / prev - 1.0
-    return {"name": name, "close": price, "change": change, "prev": prev}
+    out = {"name": name, "close": price, "change": change, "prev": prev}
+    if len(parts) > 31 and parts[30]:
+        out["quote_time"] = f"{parts[30]} {parts[31]}".strip()
+    return out
+
+
+def forget_quotes(instruments: list[str]) -> None:
+    """Make the next fetch go to the quote source."""
+    for inst in instruments:
+        _QUOTE_CACHE.pop(inst, None)
 
 
 def _fetch_sina_quotes_many(instruments: list[str]) -> dict[str, dict[str, Any]]:
@@ -530,8 +533,12 @@ def _fetch_etf_board(theme_hint: str = "") -> list[dict[str, Any]]:
     return rows[:8]
 
 
+def leader_key(tracking_uri: str, topk: int = 2) -> str:
+    return f"leaders:{tracking_uri}:{topk}:{release_key()}"
+
+
 def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) -> dict[str, Any]:
-    cache_key = f"leaders:{tracking_uri}:{topk}"
+    cache_key = leader_key(tracking_uri, topk)
     if not refresh:
         fresh = cache_get(cache_key, allow_stale=False)
         if fresh is not None:
@@ -545,14 +552,8 @@ def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) ->
             return out
         stale = cache_get(cache_key, allow_stale=True)
         if stale is not None:
-            if cache_begin_refresh(cache_key):
-                def _bg() -> None:
-                    try:
-                        get_leader_board(tracking_uri, topk=topk, refresh=True)
-                    finally:
-                        cache_end_refresh(cache_key)
-
-                threading.Thread(target=_bg, daemon=True, name="leaders-swr").start()
+            refresh_in_background(cache_key, lambda: get_leader_board(tracking_uri, topk=topk, refresh=True),
+                                  "leaders-swr")
             out = dict(stale)
             warnings = list(out.get("warnings") or [])
             if "stale-cached" not in warnings:
@@ -836,5 +837,6 @@ def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) ->
         "warnings": warnings,
         "cached": False,
     }
-    cache_set(cache_key, result)
+    if cache_key == leader_key(tracking_uri, topk):
+        cache_set(cache_key, result)
     return result

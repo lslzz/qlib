@@ -325,6 +325,25 @@ def test_weekly_replay_writes_both_exposure_modes(tmp_path, provider, quiet):
     assert set(res["runs"]["frozen"]["exposure_path"].values()) == {0.95}
     ledger = json.loads((Path(res["report_dir"]) / "ledger_dynamic.json").read_text())
     assert ledger and all(e["signal_asof"] < e["date"] for e in ledger)
+    d = res["runs"]["dynamic"]
+    stress = d["cost_stress"]
+    assert d["total_return"] > stress["x1.5"] > stress["x2"]
+    first_eq = float(pd.read_csv(Path(res["report_dir"]) / "nav_dynamic.csv").iloc[0, 1])
+    assert stress["x2"] == pytest.approx((d["final_equity"] - d["total_fees"]) / first_eq - 1, abs=1e-4)
+    assert 0 < d["turnover"]["avg_per_rebalance"] < 1.5
+    assert d["net_excess_return"] == pytest.approx(d["total_return"] - d["benchmark_return"], abs=2e-4)
+    assert d["unfilled_rate"] == pytest.approx(1 - d["n_filled"] / d["n_orders"], abs=1e-4)
+    assert 0 < d["quote_coverage"]["min"] <= d["quote_coverage"]["avg"] <= 1
+    paired = res["dynamic_minus_frozen"]
+    assert sum(g["n_weeks"] for g in paired["by_regime"].values()) == len(paired["weeks"])
+    assert set(paired["cost_stress_gain"]) == {"x1.5", "x2"}
+
+
+def test_block_interval_needs_enough_weeks_and_is_reproducible():
+    assert wr.block_interval(pd.Series([0.01] * 7))["status"] == "insufficient_weeks"
+    x = pd.Series(np.random.default_rng(1).normal(0.002, 0.01, 40))
+    a = wr.block_interval(x)
+    assert a == wr.block_interval(x) and a["low"] < x.mean() < a["high"]
 
 
 def test_compare_signals_shares_exposure_path():
@@ -334,6 +353,9 @@ def test_compare_signals_shares_exposure_path():
     fx = out["frozen_exposure"]
     assert fx["base"]["exposure_path"] == fx["other"]["exposure_path"] == out["dynamic_exposure"]["base"]["exposure_path"]
     assert fx["base"]["final_equity"] != fx["other"]["final_equity"]
+    weeks = fx["paired"]["weeks"]
+    assert weeks and "frozen" not in fx["paired"]["by_regime"]
+    assert all(w["diff"] == pytest.approx(w["other"] - w["base"], abs=2e-5) for w in weeks)
 
 
 def test_old_protocol_report_is_refreshed(tmp_path, monkeypatch):

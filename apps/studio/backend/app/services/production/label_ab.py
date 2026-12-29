@@ -65,7 +65,7 @@ def run_label_ab(
                 label=spec,
                 instruments=instruments,
             )
-            pred_path = Path(cfg["paths"]["signal_dir"]) / "pred_a158.pkl"
+            pred_path = Path(meta["signal_path"])
             with pred_path.open("rb") as f:
                 pred = pickle.load(f)
             if hasattr(pred, "to_frame") and not hasattr(pred, "columns"):

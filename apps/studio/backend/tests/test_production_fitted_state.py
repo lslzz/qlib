@@ -294,7 +294,7 @@ def _adapt_env(tmp_path, provider, monkeypatch, *, fail_eval_for: int | None = N
     _train_dir(signals / "models", names=("linear", "ridge"))
     monkeypatch.setattr(universe, "filter_pred_tradeable", lambda pred, cfg: pred)
     monkeypatch.setattr(evolve, "ensure_qlib", lambda cfg: None)
-    monkeypatch.setattr(evolve, "gate_promote", lambda *a, **k: (True, "test"))
+    monkeypatch.setattr(evolve, "_verdict", lambda *a, **k: (True, "test"))
     calls = {"n": 0, "windows": []}
 
     def _eval(cfg, pred, start=None, end=None, **_k):
@@ -316,13 +316,20 @@ def _adapt_env(tmp_path, provider, monkeypatch, *, fail_eval_for: int | None = N
 def test_adapted_weights_cover_all_members_and_survive_next_online_update(provider, tmp_path, monkeypatch):
     evolve, cfg, signals = _adapt_env(tmp_path, provider, monkeypatch)
     out = evolve.adapt_ensemble_weights(cfg)
-    assert out["decision"] == "published_weighted"
+    assert out["decision"] == "shadowed" and out["promote"] is False
     sel, val = out["selection_window"], out["validation_window"]
-    assert sel["end"] < val["start"]
+    assert sel["end"] < val["start"] and out["purge_sessions"] >= 2
     assert all(end <= sel["end"] for _, end in cfg["calls"]["windows"][:2])
     assert all(start >= val["start"] for start, _ in cfg["calls"]["windows"][2:])
     adapted = out["weights"]
     assert set(adapted) == {"linear", "ridge"} and adapted["linear"] > adapted["ridge"]
+    from app.services.production import candidates, publication
+
+    assert publication.read_current_meta(cfg)["ensemble_weights"] != adapted
+    c = candidates.active(cfg)
+    candidates._json(c["path"] / "acceptance.json", {"verdict": "awaiting_approval"})
+    candidates._set_state(c, "awaiting_approval", acceptance_sha256=publication._sha256(c["path"] / "acceptance.json"))
+    candidates.approve(cfg, c["candidate_id"], approver="tester")
     meta = json.loads((signals / "pred_latest.meta.json").read_text())
     assert meta["fitted_state"]["mode"] == "pinned" and meta["ensemble_weights"] == adapted
 

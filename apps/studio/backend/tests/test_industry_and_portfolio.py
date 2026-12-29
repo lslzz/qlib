@@ -265,6 +265,10 @@ def portfolio_client(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(rs, "load_latest_signal_rankings", lambda: ("2026-12-17", ranked_mock))
     monkeypatch.setattr(rs, "load_industry_map", lambda auto_refresh=True: (ind_mock, {"count": 5, "source": "mock", "updated_at": "2026-12-18"}))
+    for q in quotes_mock.values():
+        q["quote_time"] = "2026-12-18 15:00:00"
+    monkeypatch.setattr(rs, "_now", lambda: __import__("datetime").datetime(2026, 12, 18, 15, 30))
+    monkeypatch.setattr(rs, "_session_days", lambda: ["2026-12-17", "2026-12-18"])
     monkeypatch.setattr(rs, "_fetch_sina_quotes_many", lambda insts: {i: quotes_mock.get(i, {}) for i in insts})
     monkeypatch.setattr(rs, "load_vol_20d", lambda insts, asof: {i: 0.025 for i in insts})
     monkeypatch.setattr(
@@ -519,9 +523,11 @@ def test_industry_relative_factors_and_dual_window_gate():
     factors = compute_industry_relative_frame(panel, ind_map)
     assert {"ind_rel_ret_5d", "ind_rel_rev_5d", "ind_mom_20d", "ind_rel_neg_vol_z_20d"} <= set(factors.keys())
 
-    # Synthetic perfect-signal label must pass dual-window gate
+    # A perfectly constant IC has no defined ICIR; a strong noisy label must pass
     f = factors["ind_rel_rev_5d"].dropna()
-    ev = evaluate_factor_dual_window(f, f * 0.5 + 0.01, short_days=20, long_days=60)
+    assert evaluate_factor_dual_window(f, f * 0.5 + 0.01, short_days=20, long_days=60)["reason"] == "icir_undefined"
+    noisy = f * 0.5 + 0.01 + rng.normal(0, 1e-5, size=len(f))
+    ev = evaluate_factor_dual_window(f, noisy, short_days=20, long_days=60)
     assert ev["passed"] is True
     assert ev["long_252d"]["ic_mean"] > 0.99
 

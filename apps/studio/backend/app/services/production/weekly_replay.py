@@ -18,12 +18,11 @@ import numpy as np
 import pandas as pd
 
 from app.services.production.backtest_contract import BacktestBlocked, BacktestSignal
+from app.services.order_rules import BUY_FEE_RATE, MIN_FEE, SELL_FEE_RATE, affordable_shares
 from app.services.rebalance_service import (
-    BUY_FEE_RATE,
     LIMIT_DOWN_THRESHOLD,
     LIMIT_UP_THRESHOLD,
     REGIME_BREADTH_SAMPLE,
-    SELL_FEE_RATE,
     STRATEGY_PRESETS,
     build_rebalance_plan,
     classify_regime_exposure,
@@ -33,7 +32,8 @@ from app.services.rebalance_service import (
 
 PLAN_TIME = "14:45:00"
 REVIEW_TIME = "14:50:00"
-PROTOCOL = "weekly_desk_replay_v1"
+PROTOCOL = "weekly_desk_replay_v2"
+COST_STRESS = (1.5, 2.0)
 
 Quotes = dict[str, dict[str, Any]]
 
@@ -244,22 +244,21 @@ def execute(acct: Account, orders: list[dict[str, Any]], quotes: Quotes, m: Mark
                 o["fill_reason"] = "nothing_held"
                 continue
             amt = shares * px
-            fee = max(5.0, amt * SELL_FEE_RATE)
+            fee = max(MIN_FEE, amt * SELL_FEE_RATE)
             acct.cash += amt - fee
             acct.flows[i] = acct.flows.get(i, 0.0) + amt - fee
             h.shares -= shares
             if h.shares == 0:
                 del acct.holdings[i]
         else:
-            while shares >= 100 and shares * px + max(5.0, shares * px * BUY_FEE_RATE) > acct.cash + 1e-9:
-                shares -= 100
+            shares = affordable_shares(px, acct.cash, shares)
             if shares < 100:
                 o["fill_reason"] = "insufficient_cash"
                 continue
             if shares < o["planned_shares"]:
                 o["fill_reason"] = "clipped_by_cash"
             amt = shares * px
-            fee = max(5.0, amt * BUY_FEE_RATE)
+            fee = max(MIN_FEE, amt * BUY_FEE_RATE)
             acct.cash -= amt + fee
             acct.flows[i] = acct.flows.get(i, 0.0) - amt - fee
             h = acct.holdings.get(i)
@@ -269,6 +268,52 @@ def execute(acct: Account, orders: list[dict[str, Any]], quotes: Quotes, m: Mark
             else:
                 acct.holdings[i] = Holding(shares, float(m.f.at[day, i]), px, day)
         o.update(filled_shares=shares, fill_price=round(px, 4), fee=round(fee, 2))
+
+
+def _stressed_return(nav: pd.Series, ledger: list[dict[str, Any]], k: float) -> float:
+    """Total return had every fill cost ``k`` times its fee, holding the trades fixed."""
+    fees = sum(o["fee"] for e in ledger for o in e["orders"])
+    return float((nav.iloc[-1] - (k - 1) * fees) / nav.iloc[0] - 1)
+
+
+def weekly_returns(nav: pd.Series) -> pd.Series:
+    return nav.resample("W-FRI").last().dropna().pct_change().dropna()
+
+
+def block_interval(diff: pd.Series, *, block: int = 4, draws: int = 2000, seed: int = 0) -> dict[str, Any]:
+    """95% interval of the mean weekly difference from resampled runs of consecutive weeks."""
+    x = diff.to_numpy(dtype=float)
+    out = {"method": "moving_block_bootstrap", "block_weeks": block, "n_weeks": int(len(x)), "low": None,
+           "high": None}
+    if len(x) < 2 * block:
+        return {**out, "status": "insufficient_weeks"}
+    rng = np.random.default_rng(seed)
+    n_blocks = math.ceil(len(x) / block)
+    starts = rng.integers(0, len(x) - block + 1, size=(draws, n_blocks))
+    idx = (starts[:, :, None] + np.arange(block)).reshape(draws, -1)[:, :len(x)]
+    lo, hi = np.percentile(x[idx].mean(axis=1), [2.5, 97.5])
+    return {**out, "status": "ok", "low": round(float(lo), 5), "high": round(float(hi), 5)}
+
+
+def paired_weeks(base: dict[str, Any], other: dict[str, Any], regimes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Week-by-week net return difference, grouped by the regime held going into each week."""
+    a, b = weekly_returns(base["nav"]), weekly_returns(other["nav"])
+    diff = (b - a).dropna()
+    marks = [(pd.Timestamp(e["date"]), e["regime"]) for e in regimes]
+    rows = []
+    for end, d in diff.items():
+        prior = [r for t, r in marks if t <= end - pd.Timedelta(days=7)]
+        regime = prior[-1] if prior else "cash"
+        rows.append({"week_end": str(end.date()), "base": round(float(a[end]), 5), "other": round(float(b[end]), 5),
+                     "diff": round(float(d), 5), "regime": regime})
+    groups: dict[str, list[float]] = {}
+    for r in rows:
+        groups.setdefault(r["regime"], []).append(r["diff"])
+    return {"weeks": rows, "interval_95": block_interval(diff),
+            "by_regime": {k: {"n_weeks": len(v), "mean_diff": round(float(np.mean(v)), 5)} for k, v in groups.items()},
+            "cost_stress_gain": {f"x{k:g}": round(_stressed_return(other["nav"], other["ledger"], k)
+                                                  - _stressed_return(base["nav"], base["ledger"], k), 4)
+                                 for k in COST_STRESS}}
 
 
 QuoteSource = Callable[[str, str, list[str]], Quotes]
@@ -320,7 +365,8 @@ def replay(signal: BacktestSignal, m: Market, *, industry: dict, params: dict[st
                 if exposure is None:
                     raise BacktestBlocked("frozen_exposure_missing", {"date": day})
                 regime = "frozen"
-            plan = plan_decision(m, acct, s, asof=asof, day=day, quotes=stage_quotes(day, "plan", pool),
+            pq = stage_quotes(day, "plan", pool)
+            plan = plan_decision(m, acct, s, asof=asof, day=day, quotes=pq,
                                  exposure=exposure, industry=industry, params=params, ranked=ranked)
             involved = sorted({o["instrument"] for o in plan["sells"] + plan["buys"]})
             rq = stage_quotes(day, "review", involved) if involved else {}
@@ -355,6 +401,8 @@ def replay(signal: BacktestSignal, m: Market, *, industry: dict, params: dict[st
                 "holdings": {i: h.shares for i, h in acct.holdings.items()},
                 "cash": round(acct.cash, 2), "equity": round(eq, 2),
                 "top_l2": {"l2": top_l2[0], "weight": round(top_l2[1], 4)}, "holding_corr_20d": c,
+                "quote_coverage": round(sum(float((pq.get(i) or {}).get("close") or 0) > 0 for i in pool) / len(pool),
+                                        4) if pool else None,
             })
         nav[day] = acct.cash + acct.mark(m, day)
     if not ledger:
@@ -377,15 +425,29 @@ def replay(signal: BacktestSignal, m: Market, *, industry: dict, params: dict[st
         name = get_industry(i, industry)["l2"]
         by_l2[name] = by_l2.get(name, 0.0) + v
     fills = [o for e in ledger for o in e["orders"]]
+    total = float(series.iloc[-1] / base_eq - 1)
+    bench_ret = float(bench.iloc[-1] / bench.iloc[0] - 1) if bench.notna().all() else None
+    turn = [sum(o["filled_shares"] * (o["fill_price"] or 0.0) for o in e["orders"]) / 2 / e["equity"]
+            for e in ledger if e["equity"] > 0]
+    n_filled = sum(o["filled_shares"] > 0 for o in fills)
+    covs = [e["quote_coverage"] for e in ledger if e["quote_coverage"] is not None]
     return {
         "start": days[0], "end": last, "n_rebalances": len(ledger),
         "final_equity": round(float(series.iloc[-1]), 2),
-        "total_return": round(float(series.iloc[-1] / base_eq - 1), 4),
+        "total_return": round(total, 4),
         "annualized_return": round(float((series.iloc[-1] / base_eq) ** (1 / years) - 1), 4),
-        "benchmark_return": round(float(bench.iloc[-1] / bench.iloc[0] - 1), 4) if bench.notna().all() else None,
+        "benchmark_return": round(bench_ret, 4) if bench_ret is not None else None,
+        "net_excess_return": round(total - bench_ret, 4) if bench_ret is not None else None,
         "max_drawdown": round(float((series / series.cummax() - 1).min()), 4),
         "total_fees": round(sum(o["fee"] for o in fills), 2),
-        "n_orders": len(fills), "n_filled": sum(o["filled_shares"] > 0 for o in fills),
+        "turnover": {"method": "one_sided_traded_value_over_equity",
+                     "avg_per_rebalance": round(float(np.mean(turn)), 4) if turn else None,
+                     "annualized": round(float(sum(turn)) / years, 4) if turn else None},
+        "cost_stress": {"method": "same_fills_extra_fees", **{
+            f"x{k:g}": round(_stressed_return(series, ledger, k), 4) for k in COST_STRESS}},
+        "unfilled_rate": round(1 - n_filled / len(fills), 4) if fills else None,
+        "quote_coverage": {"avg": round(float(np.mean(covs)), 4), "min": min(covs)} if covs else None,
+        "n_orders": len(fills), "n_filled": n_filled,
         "n_review_cancelled": sum(o["review"] == "cancelled" for o in fills),
         "avg_exposure": round(float(np.mean(exposures)), 4),
         "worst_week": {"week_end": str(weekly.idxmin().date()), "return": round(float(weekly.min()), 4)}
@@ -429,9 +491,10 @@ def compare_signals(base: BacktestSignal, other: BacktestSignal, m: Market, *, i
     path = dyn_a["exposure_path"]
     fix_a = replay(a, m, exposure_path=path, **kw)
     fix_b = replay(b, m, exposure_path=path, **kw)
+    regimes = dyn_a["ledger"]
     return {"signal_window": [common[0], common[-1]],
-            "frozen_exposure": {"base": fix_a, "other": fix_b},
-            "dynamic_exposure": {"base": dyn_a, "other": dyn_b}}
+            "frozen_exposure": {"base": fix_a, "other": fix_b, "paired": paired_weeks(fix_a, fix_b, regimes)},
+            "dynamic_exposure": {"base": dyn_a, "other": dyn_b, "paired": paired_weeks(dyn_a, dyn_b, regimes)}}
 
 
 def load_market(codes: list[str], start: str, end: str, bench: str) -> Market:
@@ -493,7 +556,7 @@ def run_weekly_replay(cfg: dict[str, Any] | None = None, *, pred: pd.DataFrame |
             "kind": "daily_bar_proxy",
             "plan": "14:45 intent priced at the rebalance day's open",
             "review_and_fill": "14:50 review and fill use the rebalance day's close",
-            "fees": {"buy": BUY_FEE_RATE, "sell": SELL_FEE_RATE, "min": 5.0},
+            "fees": {"buy": BUY_FEE_RATE, "sell": SELL_FEE_RATE, "min": MIN_FEE},
             "limitations": ["no timestamped historical intraday quotes", "no point-in-time ST status; ST filter off",
                             "industry from the current snapshot", "dividends reinvested through $factor",
                             "holidays on the rebalance weekday skip that week", "not sufficient alone for promotion"],
@@ -508,6 +571,7 @@ def run_weekly_replay(cfg: dict[str, Any] | None = None, *, pred: pd.DataFrame |
         m = load_market(codes, cal[i0], cal[i1], cfg["market"]["benchmark"])
         runs = compare_exposure_modes(signal, m, industry=industry, params=params, cash=cash,
                                       frozen=float(conf.get("frozen_exposure", 0.95)))
+        result["dynamic_minus_frozen"] = paired_weeks(runs["frozen"], runs["dynamic"], runs["dynamic"]["ledger"])
         for mode, r in runs.items():
             r.pop("nav").to_csv(out_dir / f"nav_{mode}.csv")
             dump_json(out_dir / f"ledger_{mode}.json", r.pop("ledger"))

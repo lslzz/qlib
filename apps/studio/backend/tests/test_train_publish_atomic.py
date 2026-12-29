@@ -175,7 +175,8 @@ def test_challenger_mode_never_touches_live(env):
     meta = te.train_and_publish(make_cfg("Good", "Bad"), publish=False)
     assert _live(signals) == before
     assert meta["skipped_models"][0].startswith("b:fit_error:")
-    assert sorted(p.name for p in (signals / "models_challenger" / "alpha158").glob("*.pkl")) == ["a.pkl"]
+    assert sorted(p.name for p in Path(meta["model_dir"]).glob("*.pkl")) == ["a.pkl"]
+    assert Path(meta["signal_path"]).is_file() and not (signals / "pred_a158.pkl").exists()
     assert (state / "last_train_a158.json").exists()
 
 
@@ -202,13 +203,18 @@ def test_subset_publish_is_refused_before_training(env):
     assert not (signals / ".staging").exists() or not any((signals / ".staging").iterdir())
 
 
-def test_subset_challenger_replaces_whole_dir_with_one_consistent_manifest(env):
+def test_subset_challenger_gets_its_own_consistent_candidate(env):
+    from app.services.production import candidates
     from app.services.production import fitted_state as fs
 
     signals, _, make_cfg = env
-    te.train_and_publish(make_cfg("Good", "Good"), publish=False)
-    te.train_and_publish(make_cfg("Good", "Good"), publish=False, model_names=["a"], label={"expression": "y"})
-    ch = signals / "models_challenger" / "alpha158"
+    cfg = make_cfg("Good", "Good")
+    full = te.train_and_publish(cfg, publish=False)
+    part = te.train_and_publish(cfg, publish=False, model_names=["a"], label={"expression": "y"})
+    assert candidates.open_candidate(cfg, full["candidate_id"], verify=True)["state"]["status"] == "staged"
+    assert candidates.open_candidate(cfg, part["candidate_id"], verify=True)["state"]["status"] == "research_only"
+    assert candidates.latest_pred_path(cfg, "a158") == Path(full["signal_path"])
+    ch = Path(part["model_dir"])
     assert sorted(p.name for p in ch.glob("*.pkl")) == ["a.pkl"]
     manifest = fs.read_manifest(ch)
     assert sorted(manifest["members"]) == ["a"] and manifest["label"]["expression"] == "y"

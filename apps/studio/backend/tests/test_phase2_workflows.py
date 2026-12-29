@@ -115,10 +115,14 @@ def test_missing_qrun_fails_gracefully(client, workflow_name, monkeypatch, tmp_p
     assert "qrun' command not found" in logs
 
 
-def test_mlflow_tracking_uri_is_normalized_and_reported(client, tmp_path):
+def test_mlflow_tracking_uri_is_normalized_and_reported(client, tmp_path, monkeypatch):
+    # Opening a file store creates it; keep the relative base inside the test directory.
+    from app.services import settings_store
+
+    monkeypatch.setattr(settings_store, "PROJECT_ROOT", tmp_path)
     cases = [
-        ("file:./mlruns", (PROJECT_ROOT / "mlruns").resolve()),
-        ("./mlruns", (PROJECT_ROOT / "mlruns").resolve()),
+        ("file:./mlruns", (tmp_path / "mlruns").resolve()),
+        ("./mlruns", (tmp_path / "mlruns").resolve()),
         (str(tmp_path / "absolute_mlruns"), (tmp_path / "absolute_mlruns").resolve()),
     ]
 
@@ -151,7 +155,7 @@ def test_mlflow_tracking_uri_is_normalized_and_reported(client, tmp_path):
         )
 
 
-def test_remote_mlflow_status_is_not_treated_as_a_local_path(client):
+def test_remote_mlflow_status_is_not_treated_as_a_local_path(client, tmp_path):
     from unittest.mock import patch
 
     remote_uri = "https://mlflow.example.test"
@@ -173,7 +177,7 @@ def test_remote_mlflow_status_is_not_treated_as_a_local_path(client):
     finally:
         client.post(
             "/api/settings/mlflow-tracking-uri",
-            json={"mlflow_tracking_uri": "file:./mlruns"},
+            json={"mlflow_tracking_uri": str(tmp_path / "mlruns")},
         )
 
 

@@ -8,10 +8,18 @@ Examples:
   python production_pipeline.py weekly
   python production_pipeline.py status
   python production_pipeline.py publication [status|verify|bootstrap]   # versioned live releases
+  python production_pipeline.py publication snapshot            # export a JSON snapshot for lslzz
+  python production_pipeline.py candidates [list|advance]
+  python production_pipeline.py candidates submit <candidate_id>
+  python production_pipeline.py candidates approve <candidate_id> <approver> [note]
+  python production_pipeline.py candidates dismiss <candidate_id> <who> [note]
+  python production_pipeline.py candidates rollback <candidate_id> <who> [note]
+  python production_pipeline.py focus-record <who>   # log today's focus events once
   python production_pipeline.py factor-gates
   python production_pipeline.py train [Alpha158] [--publish]   # candidate only unless --publish
   python production_pipeline.py train-alpha360 [--publish]
-  python production_pipeline.py rolling-online
+  python production_pipeline.py rolling-online [auto|routine|first|restore]
+  python production_pipeline.py research [drain|queue|<stage>...]   # isolated research lane
   python production_pipeline.py portfolio [all|topk_dropout|soft_topk|enhanced|weekly]
   python production_pipeline.py accuracy-report
   python production_pipeline.py hyperparam
@@ -23,7 +31,7 @@ Examples:
   python production_pipeline.py dynamic-bench
   python production_pipeline.py nested
   python production_pipeline.py capabilities
-  python production_pipeline.py verify-all
+  python production_pipeline.py verify-all   # run every research stage in isolation
   python production_pipeline.py rdagent-import [--seed]
   python production_pipeline.py rdagent-fin-factor
   python production_pipeline.py factor-promote --all
@@ -60,22 +68,43 @@ def _wants_publish(argv: list[str]) -> bool:
     return "--publish" in argv[1:]
 
 
+def _report(cfg, task: str, result: dict, *, daily: bool) -> int:
+    from app.services.production.jobs import report_result
+
+    try:
+        return report_result(cfg, task, result, daily=daily)
+    except Exception as e:
+        print(f"ops report failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return 3 if daily else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(argv or sys.argv[1:])
     if not argv or argv[0] in {"-h", "--help"}:
         print(__doc__)
         return 0
     cmd = argv[0]
+    if cmd == "research-rolling":
+        from app.services.production import research
+
+        out = research.run(load_pipeline_config(), ["rolling_online"], task="rolling-online",
+                           args={"rolling_online": ("rolling-online", argv[1] if len(argv) > 1 else "auto")})
+        _print(out)
+        return 0 if out.get("ok") else 1
     cfg = load_pipeline_config()
 
     if cmd == "daily":
-        _print(run_daily(cfg))
+        out = run_daily(cfg)
+        _print(out)
+        return _report(cfg, "daily", out, daily=True)
     elif cmd in {"evolve-daily", "evolve_daily"}:
         from app.services.production.evolve import run_evolve_daily
 
         skip = any(a in {"--skip-challenger", "--skip_challenger"} for a in argv[1:])
         force = any(a in {"--force-challenger", "--force_challenger"} for a in argv[1:])
-        _print(run_evolve_daily(cfg, skip_challenger=skip, force_challenger=force))
+        out = run_evolve_daily(cfg, skip_challenger=skip, force_challenger=force)
+        _print(out)
+        return _report(cfg, "daily", out, daily=True)
     elif cmd in {"evolve", "evolution"}:
         from app.services.production.evolve import evolution_status, run_evolve_steps
 
@@ -84,9 +113,34 @@ def main(argv: list[str] | None = None) -> int:
         else:
             skip = any(a in {"--skip-challenger", "--skip_challenger"} for a in argv[1:])
             force = any(a in {"--force-challenger", "--force_challenger"} for a in argv[1:])
-            _print(run_evolve_steps(cfg, skip_challenger=skip, force_challenger=force))
+            out = run_evolve_steps(cfg, skip_challenger=skip, force_challenger=force)
+            _print(out)
+            return _report(cfg, "evolve", {"evolve": out, "started_at": out.get("started_at")}, daily=False)
     elif cmd == "weekly":
-        _print(run_weekly_report(cfg))
+        out = run_weekly_report(cfg)
+        _print(out)
+        return _report(cfg, "weekly", out, daily=False)
+    elif cmd == "research":
+        from app.services.production import research
+
+        sub = argv[1:] or ["queue"]
+        if sub == ["queue"]:
+            _print(research.queued(cfg))
+            return 0
+        out = research.drain(cfg) if sub == ["drain"] else research.run(cfg, sub)
+        _print(out)
+        return 0 if out.get("ok") else 1
+    elif cmd == "challenger":
+        # Only meaningful inside a research workspace; production passes the offer on later.
+        if not cfg.get("research_run"):
+            print("challenger runs only inside the research lane: research challenger", file=sys.stderr)
+            return 2
+        from app.services.production.evolve import run_challenger_retrain
+        from app.services.production.ops_state import write
+
+        out = run_challenger_retrain(cfg, force=True, defer_offer=True)
+        write(Path(cfg["paths"]["state_dir"]) / "last_challenger.json", out)
+        _print(out)
     elif cmd == "status":
         _print(get_production_status(cfg))
     elif cmd in {"publication", "releases"}:
@@ -97,9 +151,40 @@ def main(argv: list[str] | None = None) -> int:
             _print({"release_id": pub.ensure_bootstrapped(cfg)})
         elif sub in {"status", "verify"}:
             _print(pub.publication_status(cfg, verify=sub == "verify"))
+        elif sub == "snapshot":
+            from app.services.production.snapshot_export import export_snapshot
+
+            _print(export_snapshot(cfg))
         else:
-            print("usage: publication [status|verify|bootstrap]")
+            print("usage: publication [status|verify|bootstrap|snapshot]")
             return 2
+    elif cmd == "candidates":
+        from app.services.production import candidates as cand
+
+        sub = argv[1] if len(argv) > 1 else "list"
+        if sub == "list":
+            _print(cand.list_candidates(cfg))
+        elif sub == "advance":
+            _print(cand.advance(cfg))
+        elif sub == "submit" and len(argv) > 2:
+            _print(cand.submit(cfg, argv[2]))
+        elif sub == "approve" and len(argv) > 3:
+            _print(cand.approve(cfg, argv[2], approver=argv[3], note=" ".join(argv[4:])))
+        elif sub == "dismiss" and len(argv) > 3:
+            _print(cand.dismiss(cfg, argv[2], by=argv[3], note=" ".join(argv[4:])))
+        elif sub == "rollback" and len(argv) > 3:
+            _print(cand.rollback(cfg, argv[2], by=argv[3], note=" ".join(argv[4:])))
+        else:
+            print("usage: candidates [list|advance|submit <id>|approve <id> <approver>|dismiss <id> <who>"
+                  "|rollback <id> <who>]")
+            return 2
+    elif cmd == "focus-record":
+        from app.services.focus_service import record_daily_focus
+
+        if len(argv) < 2:
+            print("usage: focus-record <who>")
+            return 2
+        _print(record_daily_focus(job=argv[1]))
     elif cmd in {"factor-gates", "factors"}:
         _print(run_factor_gates(cfg))
     elif cmd in {"factor-promote", "promote"}:
@@ -117,10 +202,19 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == "online":
         _print(run_online_step(cfg))
     elif cmd in {"rolling-online", "rolling"}:
-        from app.services.production.rolling_online import run_rolling_online
+        from app.services.production import research
+        from app.services.production.rolling_online import restore_previous_manager, run_rolling_online
 
         mode = argv[1] if len(argv) > 1 else "auto"
-        _print(run_rolling_online(cfg, mode=mode))
+        if mode == "restore":
+            _print(restore_previous_manager(cfg))
+        elif cfg.get("research_run"):
+            _print(run_rolling_online(cfg, mode=mode))
+        else:
+            out = research.run(cfg, ["rolling_online"], args={"rolling_online": ("rolling-online", mode)},
+                               task="rolling-online")
+            _print(out)
+            return 0 if out.get("ok") else 1
     elif cmd == "portfolio":
         from app.services.production.portfolio_run import run_portfolio
 
@@ -166,7 +260,11 @@ def main(argv: list[str] | None = None) -> int:
         mode = argv[1] if len(argv) > 1 else "auto"
         _print(run_nested(cfg, mode=mode))
     elif cmd == "capabilities":
-        _print(run_capabilities_bundle(cfg))
+        out = run_capabilities_bundle(cfg)
+        _print(out)
+        if out.get("status") == "busy":
+            return 75
+        return 0 if out.get("ok") else 1
     elif cmd in {"rdagent-import", "rdagent_import"}:
         from app.services.production.rdagent_import import import_rdagent_factors
 
@@ -188,43 +286,12 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             db.close()
     elif cmd == "verify-all":
-        # Sequential smoke of capabilities 1-9 (may take long).
-        results: dict = {"started": True}
-        steps = [
-            ("1_rolling_online", lambda: __import__(
-                "app.services.production.rolling_online", fromlist=["run_rolling_online"]
-            ).run_rolling_online(cfg, mode="auto")),
-            ("2_alpha360", lambda: train_alpha360(cfg, publish=False)),
-            ("3_portfolio", lambda: __import__(
-                "app.services.production.portfolio_run", fromlist=["run_portfolio"]
-            ).run_portfolio(cfg, mode="all")),
-            ("4_hyperparam", lambda: __import__(
-                "app.services.production.hyperparam", fromlist=["run_hyperparam"]
-            ).run_hyperparam(cfg)),
-            ("5_interpret", lambda: __import__(
-                "app.services.production.interpret", fromlist=["run_interpret"]
-            ).run_interpret(cfg)),
-            ("6_multimodel_train", lambda: train_and_publish(cfg, publish=False)),
-            ("7_official_report", lambda: __import__(
-                "app.services.production.official_report", fromlist=["run_official_report"]
-            ).run_official_report(cfg)),
-            ("8_dynamic_bench", lambda: __import__(
-                "app.services.production.dynamic_bench", fromlist=["run_dynamic_bench"]
-            ).run_dynamic_bench(cfg, mode="all")),
-            ("9_nested", lambda: __import__(
-                "app.services.production.nested_day", fromlist=["run_nested"]
-            ).run_nested(cfg, mode="day")),
-        ]
-        for name, fn in steps:
-            try:
-                results[name] = {"ok": True, "result": fn()}
-            except Exception as e:
-                results[name] = {"ok": False, "error": str(e)}
-        Path(cfg["paths"]["state_dir"]).joinpath("last_verify_all.json").write_text(
-            json.dumps(results, ensure_ascii=False, indent=2, default=str),
-            encoding="utf-8",
-        )
-        _print(results)
+        from app.services.production import research
+
+        out = research.run(cfg, ["rolling_online", "alpha360", "portfolio", "hyperparam", "interpret",
+                                 "official_report", "rolling_baseline", "ddgda", "nested"], task="verify-all")
+        _print(out)
+        return 0 if out.get("ok") else 1
     else:
         print(f"unknown command: {cmd}", file=sys.stderr)
         return 2

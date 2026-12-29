@@ -5,6 +5,7 @@ Does NOT mutate Alpha158 / training handlers. Promotion stays manual.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import datetime
@@ -15,7 +16,9 @@ import yaml
 
 from app.services.production.common import dump_json, report_subdir, state_path
 from app.services.production.config import load_pipeline_config
+from app.services.production.factor_contract import FactorRejected, validate_factor
 from app.services.production.factor_gate import run_factor_gates
+from app.services.production.factor_promote import quarantine_reason
 
 _EXPR_HINT = re.compile(
     r"(\$close|\$open|\$high|\$low|\$volume|\$amount|Ref\(|Mean\(|Std\(|Sum\(|Max\(|Min\(|Abs\()",
@@ -76,7 +79,7 @@ def _as_factor(obj: dict[str, Any], *, source: str) -> dict[str, Any] | None:
     if not isinstance(expr, str) or not _looks_like_expr(expr):
         return None
     if not isinstance(name, str) or not name.strip():
-        name = f"rd_{abs(hash(expr)) % 10_000_000}"
+        name = f"rd_{hashlib.sha256(expr.encode()).hexdigest()[:10]}"
     out = {
         "name": _norm_name(name),
         "expression": expr.strip(),
@@ -149,6 +152,10 @@ def harvest_factors_from_dir(root: Path, *, source_tag: str = "rdagent") -> list
     return list(uniq.values())
 
 
+def _write_candidates(path: Path, data: dict[str, Any]) -> None:
+    path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+
 def merge_into_candidates(
     factors: list[dict[str, Any]],
     cfg: dict[str, Any] | None = None,
@@ -162,46 +169,55 @@ def merge_into_candidates(
     if not isinstance(existing.get("factors"), list):
         existing["factors"] = []
 
-    by_expr = {
-        str(f.get("expression")): f
-        for f in existing["factors"]
-        if isinstance(f, dict) and f.get("expression")
-    }
-    by_name = {
-        str(f.get("name")): f
-        for f in existing["factors"]
-        if isinstance(f, dict) and f.get("name")
-    }
+    by_id: set[str] = set()
+    by_name: set[str] = set()
+    for f in existing["factors"]:
+        if not isinstance(f, dict):
+            continue
+        by_name.add(str(f.get("name") or ""))
+        try:
+            by_id.add(validate_factor(str(f.get("expression") or "")).factor_id)
+        except FactorRejected:
+            pass
     added: list[str] = []
     skipped: list[str] = []
+    rejected: list[dict[str, str]] = []
     for fac in factors:
-        if fac["expression"] in by_expr:
+        try:
+            spec = validate_factor(fac["expression"])
+        except FactorRejected as e:
+            rejected.append({"name": fac["name"], "expression": fac["expression"], "reason": str(e)})
+            continue
+        held = quarantine_reason(cfg, fac["name"], spec.expression)
+        if held:
+            rejected.append({"name": fac["name"], "expression": spec.expression, "reason": held})
+            continue
+        if spec.factor_id in by_id:
             skipped.append(fac["name"])
             continue
         name = fac["name"]
         if name in by_name:
-            name = f"{name}_{abs(hash(fac['expression'])) % 1000}"
-            fac = {**fac, "name": name}
+            name = f"{name}_{spec.factor_id[-8:]}"
         existing["factors"].append(
             {
-                "name": fac["name"],
-                "expression": fac["expression"],
+                "name": name,
+                "expression": spec.expression,
+                "factor_id": spec.factor_id,
                 "description": fac.get("description") or "",
                 "source": fac.get("source") or "rdagent",
             }
         )
-        by_expr[fac["expression"]] = fac
-        by_name[fac["name"]] = fac
-        added.append(fac["name"])
+        by_id.add(spec.factor_id)
+        by_name.add(name)
+        added.append(name)
 
-    path.write_text(
-        yaml.safe_dump(existing, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
+    if added:
+        _write_candidates(path, existing)
     return {
         "candidates_path": str(path),
         "added": added,
         "skipped_existing": skipped,
+        "rejected": rejected,
         "n_total": len(existing["factors"]),
     }
 
@@ -223,7 +239,7 @@ def write_seed_bundle(cfg: dict[str, Any] | None = None) -> Path:
         "factors": [
             {
                 "name": "rd_mom_10",
-                "expression": "Ref($close, -1) / Ref($close, 10) - 1",
+                "expression": "$close / Ref($close, 10) - 1",
                 "description": "10日动量",
             },
             {
@@ -287,8 +303,13 @@ def import_rdagent_factors(
         result["gates"] = run_factor_gates(cfg)
         gated = result["gates"].get("factors") if isinstance(result["gates"], dict) else None
         if isinstance(gated, list):
-            rd_names = {f["name"] for f in factors}
-            result["rdagent_gate_rows"] = [r for r in gated if r.get("name") in rd_names]
+            rd_ids = set()
+            for f in factors:
+                try:
+                    rd_ids.add(validate_factor(f["expression"]).factor_id)
+                except FactorRejected:
+                    continue
+            result["rdagent_gate_rows"] = [r for r in gated if r.get("factor_id") in rd_ids]
 
     out_dir = report_subdir(cfg, "rdagent_import")
     dump_json(out_dir / "last_import.json", result)

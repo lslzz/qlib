@@ -206,7 +206,8 @@ def load_latest_day_scores(tracking_uri: str) -> dict[str, Any]:
         from app.services.production.publication import current_signal_paths
         import pickle
 
-        cur = current_signal_paths(load_pipeline_config())
+        cfg = load_pipeline_config()
+        cur = current_signal_paths(cfg)
         sp = cur["pred"]
         if sp.exists():
             with sp.open("rb") as f:
@@ -225,6 +226,15 @@ def load_latest_day_scores(tracking_uri: str) -> dict[str, Any]:
             if out.get("scores"):
                 if meta.get("asof") and not out.get("asof"):
                     out["asof"] = meta["asof"]
+                out["release_id"] = cur.get("release_id")
+                src = meta
+                if cur.get("release_id") and out.get("asof"):
+                    from app.services.production.publication import day_owner, open_release
+
+                    src = day_owner(cfg, open_release(cfg, cur["release_id"]), str(out["asof"])).meta
+                out["scores_release_id"] = src.get("release_id")
+                out["model_version"] = src.get("model_version")
+                out["published_at"] = src.get("published_at")
                 return out
     except Exception as e:
         warnings.append(f"production signal skipped: {e}")
@@ -258,12 +268,13 @@ def load_latest_day_scores(tracking_uri: str) -> dict[str, Any]:
 def _load_production_portfolio_fallback() -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
     """Load summary + NAV curves from production TopkDropout report if available."""
     import json
-    from pathlib import Path
 
     from app.services.production.config import load_pipeline_config
+    from app.services.production.research_store import locate
 
     cfg = load_pipeline_config()
-    rdir = Path(cfg["paths"]["report_dir"]) / "portfolio_topk_dropout"
+
+    rdir = locate(cfg, "report_dir", "portfolio_topk_dropout")
     summary: dict[str, Any] = {}
     curves: list[dict[str, Any]] = []
     sources: list[str] = []

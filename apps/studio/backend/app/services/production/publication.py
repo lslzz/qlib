@@ -147,6 +147,12 @@ def open_current(cfg: dict[str, Any]) -> Release | None:
     return open_release(cfg, rid) if rid else None
 
 
+def day_owner(cfg: dict[str, Any], rel: Release, day: str) -> Release:
+    """The release that first published ``day``'s cross-section."""
+    owner = rel.ledger().get(_day(day))
+    return rel if owner in (None, rel.release_id) else open_release(cfg, owner)
+
+
 def current_signal_paths(cfg: dict[str, Any]) -> dict[str, Any]:
     """Resolve the pointer once so a reader's files all come from one release."""
     rel = open_current(cfg)
@@ -376,18 +382,113 @@ def ensure_bootstrapped(cfg: dict[str, Any]) -> str | None:
         return current_release_id(cfg) or _bootstrap_legacy(cfg)
 
 
+def data_version(cfg: dict[str, Any]) -> str | None:
+    """Release tag and calendar end of the provider in use."""
+    paths = cfg.get("paths") or {}
+    uri = paths.get("provider_uri")
+    if not uri:
+        return None
+    try:
+        days = (Path(uri) / "calendars" / "day.txt").read_text(encoding="utf-8").split()
+    except OSError:
+        return None
+    if not days:
+        return None
+    end, tag = days[-1], "untagged"
+    status = Path(paths.get("qlib_root") or "/data/ai/qlib") / ".qlib" / "update_state" / "data_update_status.json"
+    try:
+        st = json.loads(status.read_text(encoding="utf-8"))
+        if st.get("calendar_end") == end and st.get("tag"):
+            tag = str(st["tag"])
+    except (OSError, ValueError, AttributeError):
+        pass
+    return f"{tag}@{end}"
+
+
+def label_id(label: dict[str, Any] | None) -> str | None:
+    expr = str((label or {}).get("expression") or "")
+    if not expr:
+        return None
+    digest = hashlib.sha256("".join(expr.split()).encode("utf-8")).hexdigest()[:12]
+    return f"{(label or {}).get('name') or 'label'}:{digest}"
+
+
+def effective_from(cfg: dict[str, Any], published_at: str, signal_cutoff: str) -> str:
+    """First session after the signal cutoff whose open is still ahead of publication."""
+    from datetime import timedelta
+
+    days: list[str] = []
+    uri = (cfg.get("paths") or {}).get("provider_uri")
+    if uri:
+        for name in ("day.txt", "day_future.txt"):
+            f = Path(uri) / "calendars" / name
+            if f.is_file():
+                days.extend(f.read_text(encoding="utf-8").split())
+    now = datetime.strptime(published_at, "%Y-%m-%d %H:%M:%S")
+    floor = max(signal_cutoff, (now - timedelta(days=1)).strftime("%Y-%m-%d"))
+    for d in sorted(set(days)):
+        if d > signal_cutoff and f"{d} 09:30:00" > published_at:
+            return f"{d} 09:30:00"
+    d = datetime.strptime(max([floor, *days[-1:]]), "%Y-%m-%d") + timedelta(days=1)
+    while d.weekday() >= 5 or f"{d:%Y-%m-%d} 09:30:00" <= published_at:
+        d += timedelta(days=1)
+    return f"{d:%Y-%m-%d} 09:30:00"
+
+
+def history_classes(cfg: dict[str, Any], rel: Release) -> dict[str, int]:
+    """Count official dates by the evidence behind them."""
+    uri = (cfg.get("paths") or {}).get("provider_uri")
+    cal = Path(uri) / "calendars" / "day.txt" if uri else None
+    days = cal.read_text(encoding="utf-8").split() if cal is not None and cal.is_file() else []
+    nxt = dict(zip(days[:-1], days[1:]))
+    owners: dict[str, dict[str, Any]] = {}
+    out = {"forward_published": 0, "legacy_unverified": 0, "research_replay": 0}
+    for d, owner in rel.ledger().items():
+        if owner not in owners:
+            try:
+                owners[owner] = json.loads((releases_root(cfg) / owner / MANIFEST).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                owners[owner] = {}
+        m = owners[owner]
+        ts = m.get("created_at")
+        if not ts or m.get("legacy_replay") or not m.get("parent"):
+            out["legacy_unverified"] += 1
+        elif d in nxt and ts > f"{nxt[d]} 15:00:00":
+            out["research_replay"] += 1
+        else:
+            out["forward_published"] += 1
+    return out
+
+
+def model_version(model_dir: Path) -> str | None:
+    """Identity of the fitted members and processors, independent of weights or day."""
+    mdir = Path(model_dir)
+    man = mdir / "manifest.json"
+    if man.is_file():
+        m = json.loads(man.read_text(encoding="utf-8")) or {}
+        body = f"{m.get('members_digest')}|{m.get('fitted_fingerprint')}"
+    else:
+        members = sorted(mdir.glob("*.pkl")) if mdir.is_dir() else []
+        if not members:
+            return None
+        body = "|".join(f"{x.name}:{_sha256(x)}" for x in members)
+    return "m1-" + hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+
 def _models_ref(cfg: dict[str, Any], meta: dict[str, Any], model_dir: Path | None = None) -> dict[str, Any]:
     mdir = Path(model_dir) if model_dir is not None else _signal_dir(cfg) / "models"
     man = mdir / "manifest.json"
     fitted = meta.get("fitted_state") or {}
-    digest = None
-    if man.is_file():
-        digest = (json.loads(man.read_text(encoding="utf-8")) or {}).get("members_digest")
+    m = (json.loads(man.read_text(encoding="utf-8")) or {}) if man.is_file() else {}
+    digest = m.get("members_digest")
     if fitted.get("mode") == "pinned" and digest != fitted.get("members_digest"):
         raise PublishError(f"signal models {fitted.get('members_digest')} do not match {mdir} ({digest})")
     return {"fitted_state": meta.get("fitted_state"),
             "members_digest": digest,
-            "models_manifest_sha256": _sha256(man) if man.is_file() else None}
+            "models_manifest_sha256": _sha256(man) if man.is_file() else None,
+            "model_version": model_version(mdir),
+            "trained_at": m.get("created_at") or meta.get("trained_at"),
+            "model_data_cutoff": m.get("model_data_cutoff") or meta.get("model_data_cutoff")}
 
 
 def publish_release(
@@ -426,8 +527,23 @@ def publish_release(
         tradeable = filter_pred_tradeable(official, cfg)
         replay_dates = _dates(pred)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        models = _models_ref(cfg, meta, model_dir)
+        contract = {
+            "model_version": models["model_version"],
+            "data_version": data_version(cfg),
+            "label_id": label_id(meta.get("label") or cfg.get("label")),
+            "trained_at": models["trained_at"],
+            "model_data_cutoff": models["model_data_cutoff"],
+            "signal_data_cutoff": replay_dates[-1],
+            "generated_at": str(meta.get("generated_at") or now),
+            "effective_from": effective_from(cfg, now, max(ledger)),
+            "gate_report": meta.get("gate_report"),
+        }
+        if contract["generated_at"] > now:
+            raise PublishError(f"signal generated_at {contract['generated_at']} is after publication {now}")
         rel_meta = {
             **meta,
+            **contract,
             "release_id": rid,
             "parent_release_id": cur,
             "producer": producer,
@@ -446,7 +562,7 @@ def publish_release(
             ledger=ledger, meta=rel_meta,
             manifest_extra={"producer": producer, "parent": cur, "created_at": now,
                             "replay_range": [replay_dates[0], replay_dates[-1]], "official": rel_meta["official"],
-                            "models": _models_ref(cfg, meta, model_dir)},
+                            "models": models, **contract},
         )
         try:
             undo = pre_commit() if pre_commit else None
@@ -494,7 +610,8 @@ def pinned_ids(cfg: dict[str, Any]) -> set[str]:
     return set((json.loads(p.read_text(encoding="utf-8")) or {}).values()) if p.is_file() else set()
 
 
-def republish(cfg: dict[str, Any], release_id: str, *, producer: str, base: Any = ANY_BASE, **kw) -> dict[str, Any]:
+def republish(cfg: dict[str, Any], release_id: str, *, producer: str, base: Any = ANY_BASE,
+              extra: dict[str, Any] | None = None, **kw) -> dict[str, Any]:
     """Make an older release's model output current again as a *new* release.
 
     Already published dates keep their official scores; the old release only
@@ -503,7 +620,8 @@ def republish(cfg: dict[str, Any], release_id: str, *, producer: str, base: Any 
     old = open_release(cfg, release_id, verify=True)
     keep = {k: v for k, v in old.meta.items()
             if k not in {"release_id", "parent_release_id", "producer", "published_at", "official",
-                         "release_asof", "n_rows", "n_tradeable_rows", "signal_path"}}
+                         "release_asof", "n_rows", "n_tradeable_rows", "signal_path", "generated_at"}}
+    keep.update(extra or {})
     keep["republished_from"] = release_id
     return publish_release(cfg, old.load(PRED), keep, producer=producer, base=base, **kw)
 
@@ -544,7 +662,9 @@ def publication_status(cfg: dict[str, Any], *, verify: bool = True) -> dict[str,
     if rel is None:
         return {"ok": False, "release_id": None, "reason": "no_current_release"}
     out: dict[str, Any] = {"release_id": rel.release_id, "producer": rel.manifest.get("producer"),
-                           "official": rel.meta.get("official"), "asof": rel.meta.get("asof")}
+                           "official": rel.meta.get("official"), "asof": rel.meta.get("asof"),
+                           **{k: rel.meta.get(k) for k in ("model_version", "data_version", "label_id",
+                                                            "published_at", "effective_from")}}
     try:
         if verify:
             rel.verify()

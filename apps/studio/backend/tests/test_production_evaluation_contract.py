@@ -73,8 +73,8 @@ def test_explicit_zero_threshold_is_kept():
     *_, min_w, max_w = _ensemble_blend_params({"ensemble": {"min_model_weight": 0, "max_model_weight": 0.6}})
     assert (min_w, max_w) == (0.0, 0.6)
     ev = lambda ic, ir: {"ic_main_board": {"ic_mean": ic, "icir": ir}}
-    assert gate_promote(ev(0.05, 0.3), ev(0.05, 0.3), {"promote_min_ic_lift": 0, "promote_min_icir_lift": 0})[0]
-    assert not gate_promote(ev(0.05, 0.3), ev(0.05, 0.3), {"promote_min_ic_lift": 0.001})[0]
+    assert gate_promote(ev(0.05, 0.3), ev(0.05, 0.3), {"promote_min_ic_lift": 0, "promote_min_icir_lift": 0}, require_long=False)[0]
+    assert not gate_promote(ev(0.05, 0.3), ev(0.05, 0.3), {"promote_min_ic_lift": 0.001}, require_long=False)[0]
 
 
 def test_missing_evidence_is_pending_not_accept():
@@ -181,3 +181,45 @@ def test_valid_icir_weights_refuse_short_or_missing_evidence(monkeypatch):
     assert set(weights) == set(maps) and sum(weights.values()) == pytest.approx(1.0, abs=1e-6)
     assert weights["good"] == pytest.approx(0.6, abs=1e-6) and min(weights.values()) >= 0.05 - 1e-6
     assert all(m["n_days"] == 30 for m in metrics.values())
+
+
+def test_icir_uses_sample_standard_deviation():
+    insts = [f"S{i}" for i in range(20)]
+    pred = _pred(CAL[:5], insts, seed=8)
+    label = pred["score"] + np.random.default_rng(9).normal(size=len(pred))
+    ics = pd.Series([pred.loc[d, "score"].corr(label.loc[d]) for d in pd.to_datetime(CAL[:5])])
+    assert compute_ic_metrics(pred, label)["icir"] == pytest.approx(ics.mean() / ics.std(ddof=1), abs=1e-6)
+
+
+def test_topk_selects_before_settling_labels(monkeypatch):
+    from app.services.production import evaluate
+
+    monkeypatch.setattr(evaluate, "filter_pred_tradeable", lambda pred, cfg: pred)
+    insts = ["C", "B", "A", "D"]
+    idx = pd.MultiIndex.from_product([pd.to_datetime(CAL[:3]), insts], names=["datetime", "instrument"])
+    pred = pd.DataFrame({"score": [4.0, 2.0, 2.0, 0.0] * 3}, index=idx)
+    label = pd.Series([-1.0, 5.0, 2.0, 9.0] * 3, index=idx)
+    label.loc[(pd.Timestamp(CAL[1]), "C")] = np.nan
+    out = evaluate.topk_hit_rate(pred, label.swaplevel(), {}, topk=2)
+    assert out["days"] == 2 and out["hit_days"] == 2
+    assert out["incomplete_dates"] == [CAL[1]] and out["missing_label_rate"] == pytest.approx(1 / 6, abs=1e-4)
+    label.loc[(pd.Timestamp(CAL[2]), "A")] = -5.0
+    assert evaluate.topk_hit_rate(pred, label, {}, topk=2)["hit_rate"] == 0.5
+
+
+def test_selection_and_validation_are_purged(tmp_path):
+    cfg = _cfg(tmp_path)
+    _, sel_end, _ = ec.mature_window(cfg, CAL, lookback_days=20, skip_last=ec.selection_skip(cfg, 10))
+    val_start, _, _ = ec.mature_window(cfg, CAL, lookback_days=10)
+    assert ec.assert_purged(cfg, sel_end, val_start) == 5
+    with pytest.raises(ValueError, match="purge gap"):
+        ec.assert_purged(cfg, CAL[CAL.index(val_start) - 1], val_start)
+
+
+def test_index_normalization_and_future_dates(tmp_path):
+    cfg = _cfg(tmp_path)
+    p = _pred(CAL, ["SH600000", "SH600001"])
+    odd = p.swaplevel()
+    assert ec.normalize_index(odd).equals(p)
+    late = _pred(CAL + ["2027-01-04"], ["SH600000"])
+    assert ec.compare_on_common_sample(cfg, p, late, lookback_days=20)["reason"].startswith("future_dates")

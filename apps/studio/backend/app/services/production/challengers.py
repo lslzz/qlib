@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pickle
-import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -21,16 +20,18 @@ from app.services.production.publication import current_signal_paths
 
 
 def _candidate_paths(cfg: dict[str, Any]) -> dict[str, Path]:
-    signal_dir = Path(cfg["paths"]["signal_dir"])
-    report_dir = Path(cfg["paths"]["report_dir"])
-    return {
-        "rolling_online": signal_dir / "pred_rolling.pkl"
-        if (signal_dir / "pred_rolling.pkl").exists()
-        else report_dir / "rolling_online" / "signals.pkl",
-        "alpha360": signal_dir / "pred_a360.pkl",
-        "rolling_lgb": signal_dir / "pred_rolling_lgb.pkl",
-        "ddgda": signal_dir / "pred_ddgda.pkl",
+    from app.services.production.candidates import latest_pred_path
+    from app.services.production.research_store import locate
+    from app.services.production.rolling_online import signal_path as rolling_signal
+
+    out = {
+        "alpha360": latest_pred_path(cfg, "a360"),
+        "rolling_lgb": locate(cfg, "signal_dir", "pred_rolling_lgb.pkl"),
+        "ddgda": locate(cfg, "signal_dir", "pred_ddgda.pkl"),
     }
+    if ((cfg.get("capabilities") or {}).get("rolling_online") or {}).get("enabled", True):
+        out = {"rolling_online": rolling_signal(cfg), **out}
+    return out
 
 
 def _load_pred(path: Path) -> pd.DataFrame:
@@ -52,20 +53,6 @@ def _pred_asof(pred: pd.DataFrame) -> str | None:
     return None
 
 
-def seed_rolling_candidate(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Copy last rolling signals into pred_rolling.pkl when daily routine has not yet rewritten it."""
-    cfg = cfg or load_pipeline_config()
-    signal_dir = Path(cfg["paths"]["signal_dir"])
-    dest = signal_dir / "pred_rolling.pkl"
-    src = Path(cfg["paths"]["report_dir"]) / "rolling_online" / "signals.pkl"
-    if dest.exists():
-        return {"ok": True, "skipped": True, "reason": "already_present", "path": str(dest)}
-    if not src.exists():
-        return {"ok": False, "skipped": True, "reason": "no_rolling_signals"}
-    shutil.copy2(src, dest)
-    return {"ok": True, "copied_from": str(src), "path": str(dest)}
-
-
 def run_signal_challengers(
     cfg: dict[str, Any] | None = None,
     *,
@@ -80,10 +67,9 @@ def run_signal_challengers(
     """
     cfg = cfg or load_pipeline_config()
     evo = _evo_cfg(cfg)
-    seed = seed_rolling_candidate(cfg)
+    state_name = "last_signal_challengers.json" if promote else "last_signal_challengers_readonly.json"
     out: dict[str, Any] = {
         "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "seed_rolling": seed,
         "candidates": {},
     }
     try:
@@ -92,7 +78,7 @@ def run_signal_challengers(
         out["champion_asof"] = champ_asof
     except Exception as e:
         out.update({"ok": False, "error": f"champion_eval_failed:{e}"})
-        dump_json(state_path(cfg, "last_signal_challengers.json"), out)
+        dump_json(state_path(cfg, state_name), out)
         return out
 
     wanted = set(names) if names else None
@@ -123,7 +109,7 @@ def run_signal_challengers(
             promote_ok, reason = g["promote"], g["reason"]
             ic = _ic_mean(ev)
             row.update({"eval": ev, "champion_eval": short.get("champion"), "promote": promote_ok,
-                        "gate_reason": reason, "ic": ic,
+                        "gate_reason": reason, "ic": ic, "criteria": g.get("criteria"),
                         "comparison": {k: short.get(k) for k in ("status", "range", "coverage")}})
             n_compared += 1
             if promote_ok and ic is not None:
@@ -133,7 +119,10 @@ def run_signal_challengers(
         out["candidates"][name] = row
 
     out["n_compared"] = n_compared
-    if promote and ranked and n_compared > 1:
+    if promote and ranked and n_compared == 1 and ranked[0][0] == "rolling_online":
+        out.update(decision="research_only", research_winner="rolling_online",
+                   gate_reason="rolling_online_is_research_candidate")
+    elif promote and ranked and n_compared > 1:
         # Picking the best of several candidates on one window is selection, not validation.
         out["decision"] = "research_only"
         out["research_winner"] = max(ranked, key=lambda x: x[1])[0]
@@ -147,10 +136,10 @@ def run_signal_challengers(
         out["candidate_path"] = out["candidates"][winner]["path"]
         out["gate_reason"] = reason
         out["candidate_eval"] = ev
-        out["note"] = "bare signal without restorable models; needs manual approval to go live"
+        out["note"] = "screening evidence only; activation goes through a shadow candidate and manual approval"
     else:
         out["decision"] = "kept_champion"
     out["ok"] = True
     out["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    dump_json(state_path(cfg, "last_signal_challengers.json"), out)
+    dump_json(state_path(cfg, state_name), out)
     return out

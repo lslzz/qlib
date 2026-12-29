@@ -3,9 +3,12 @@ from sqlalchemy.orm import Session
 
 from app.db.database import get_db
 from app.schemas.watchlist import (
+    AccountContext,
+    CacheInfo,
     CalibrationBlock,
     ConstraintBlock,
     EnsembleBlock,
+    EventBlock,
     FocusBoardResponse,
     FocusItem,
     FocusSummary,
@@ -98,7 +101,7 @@ def decision_focus(
     db: Session = Depends(get_db),
 ):
     tracking_uri = get_mlflow_tracking_uri(db)
-    result = get_focus_board(tracking_uri, tag=tag, refresh=refresh)
+    result = get_focus_board(tracking_uri, tag=tag, refresh=refresh, db=db)
     def _item(raw: dict) -> FocusItem:
         retro = raw.get("retrospective") or {}
         health = raw.get("rule_health") or {}
@@ -111,6 +114,7 @@ def decision_focus(
             "relative_strength",
             "money_flow",
             "calibration",
+            "events",
             "retrospective",
             "rule_health",
             "constraints",
@@ -126,6 +130,7 @@ def decision_focus(
             relative_strength=_sub(RelativeStrengthBlock, raw.get("relative_strength") or {}),
             money_flow=_sub(MoneyFlowBlock, raw.get("money_flow") or {}),
             calibration=_sub(CalibrationBlock, raw.get("calibration") or {}),
+            events={k: _sub(EventBlock, v) for k, v in (raw.get("events") or {}).items() if isinstance(v, dict)},
             retrospective=RetroBlock(
                 status=retro.get("status") or "missing",
                 label=retro.get("label") or "",
@@ -145,6 +150,7 @@ def decision_focus(
     return FocusBoardResponse(
         asof=result.get("asof"),
         run_id=result.get("run_id"),
+        release_id=result.get("release_id"),
         universe=result.get("universe") or "自选特别关注",
         note=result.get("note") or "",
         market_state=_sub(MarketStateBlock, result.get("market_state") or {}),
@@ -157,4 +163,8 @@ def decision_focus(
         else FocusSummary(),
         learning=_sub(LearningBlock, result.get("learning") or {}),
         warnings=result.get("warnings") or [],
+        cached=bool(result.get("cached")),
+        stale=bool(result.get("stale")),
+        cache=CacheInfo(**(result.get("cache") or {})),
+        account_context=AccountContext(**(result.get("account_context") or {})),
     )

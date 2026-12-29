@@ -220,7 +220,7 @@ def test_rolling_output_never_goes_live(cfg, tmp_path, monkeypatch):
     out = ro._publish_signals(cfg, _pred(["2026-12-22"])["score"], source="test")
     assert out["published_live"] is False
     assert not (_sd(cfg) / "pred_latest.pkl").exists() and pub.current_release_id(cfg) is None
-    assert (_sd(cfg) / "pred_rolling.pkl").exists()
+    assert ro.signal_path(cfg).exists() and not (_sd(cfg) / "pred_rolling.pkl").exists()
 
 
 def test_champion_snapshot_pins_release_and_restore_republishes(cfg, monkeypatch):

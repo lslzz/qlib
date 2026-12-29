@@ -118,7 +118,12 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "ensemble_weights": weights,
         "valid_model_metrics": prev.get("valid_model_metrics"),
         "fitted_state": fitted,
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+    for k in ("trained_at", "model_data_cutoff", "segments", "time_contract", "candidate_id", "approved_by",
+              "approved_at", "gate_report", "extra_feature_ids", "trained_models"):
+        if k in prev:
+            meta[k] = prev[k]
     return publish_release(cfg, ens, meta, producer="online_update", base=base)
 
 
@@ -189,6 +194,7 @@ def _predict_live_members(
             "extra_features": manifest.get("extra_features"),
             "handler_class": manifest.get("handler_class"),
             "instruments": manifest.get("instruments"),
+            "extra_feature_ids": manifest.get("extra_feature_ids"),
         }
     else:
         if _live_meta_fitted_mode(cfg) == "pinned":
@@ -204,6 +210,9 @@ def _predict_live_members(
                 "retrain into a candidate instead of re-fitting"
             )
         schema = fs.feature_schema(dataset.handler)
+        prev_schema = (read_current_meta(cfg).get("fitted_state") or {}).get("feature_schema_sha256")
+        if prev_schema and prev_schema != schema["sha256"]:
+            raise fs.FittedStateError("legacy model feature schema changed; refuse to re-infer")
         members = {}
         for path in sorted(model_dir.glob("*.pkl")):
             with path.open("rb") as f:
@@ -229,30 +238,8 @@ def _predict_live_members(
 
 def run_online_step(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg = cfg or load_pipeline_config()
-    # Capability #1: if Rolling OnlineManager already bootstrapped, prefer routine.
-    # first_train is heavy — only via CLI `rolling-online first` / verify-all.
-    rolling_error = None
-    if (cfg.get("online") or {}).get("prefer_rolling_online") and (
-        (cfg.get("capabilities") or {}).get("rolling_online") or {}
-    ).get("enabled", True):
-        try:
-            from app.services.production.rolling_online import _manager_path, routine
-
-            if _manager_path(cfg).exists():
-                meta = routine(cfg)
-                meta["online_decision"] = {"retrain": False, "reason": "rolling_online_routine"}
-                # Rolling output is only a candidate; the live release still advances
-                # from the pinned production models.
-                try:
-                    end = calendar_end(cfg["paths"]["provider_uri"])
-                    live_asof = read_current_meta(cfg).get("asof")
-                    if not live_asof or str(live_asof) < str(end):
-                        meta["champion_online_update"] = update_online_pred(cfg)
-                except Exception as ue:
-                    meta["champion_online_update_error"] = str(ue)
-                return meta
-        except Exception as e:
-            rolling_error = str(e)
+    # Rolling is a research candidate and never part of the daily update.
+    rolling_error = "rolling_isolated" if (cfg.get("online") or {}).get("prefer_rolling_online") else None
 
     # The daily path never trains into live: a wanted retrain is only reported, and
     # candidates go through the evolve challenger gate or an explicit `train --publish`.

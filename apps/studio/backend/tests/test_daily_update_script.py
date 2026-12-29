@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 import shutil
 import subprocess
@@ -12,6 +14,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+import yaml
 from test_data_audit import _make_provider
 
 STUDIO = Path(__file__).resolve().parents[2]
@@ -19,16 +22,14 @@ SCRIPT = STUDIO / "scripts" / "daily_cn_data_update.sh"
 TAG = "2026-12-27"
 
 FAKE_CURL = r"""#!/usr/bin/env bash
-out=""; prev=""; body=""
+out=""; prev=""
 for a in "$@"; do
   [[ "$prev" == "-o" ]] && out="$a"
-  [[ "$prev" == "-d" ]] && body="$a"
   prev="$a"
 done
 url="${@: -1}"
 echo "$url" >> "$FAKE_CURL_LOG"
 case "$url" in
-  *fake-hook*) printf '%s\n' "$body" >> "$FAKE_HOOK_LOG"; exit 0 ;;
   *api.github.com*)
     [[ "$FAKE_API" == "fail" ]] && exit 22
     printf '{"tag_name":"%s","assets":[{"name":"qlib_bin.tar.gz","browser_download_url":"https://github.com/x/releases/download/%s/qlib_bin.tar.gz"}]}' \
@@ -73,6 +74,28 @@ def sandbox(tmp_path):
     state.mkdir(parents=True)
     (state / "last_release_tag").write_text("2026-12-14\n", encoding="utf-8")
 
+    conf = yaml.safe_load(Path(os.environ["QLIB_STUDIO_PIPELINE_CONFIG"]).read_text())
+    prod = root / "apps/studio/storage/production"
+    conf["paths"].update(signal_dir=str(prod / "signals"), report_dir=str(prod / "reports"),
+                         state_dir=str(prod / "state"), qlib_root=str(root), provider_uri=str(live))
+    conf.pop("ops", None)
+    conf_path = tmp_path / "pipeline.yaml"
+    conf_path.write_text(yaml.safe_dump(conf))
+    hooks: list[str] = []
+
+    class Hook(BaseHTTPRequestHandler):
+        def do_POST(self):
+            hooks.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Hook)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
     stub = tmp_path / "stub"
     stub.mkdir()
     (stub / "curl").write_text(FAKE_CURL, encoding="utf-8")
@@ -87,13 +110,14 @@ def sandbox(tmp_path):
             "QLIB_VENV": str(Path(sys.executable).parents[1]),
             "PATH": f"{stub}:{os.environ['PATH']}",
             "QLIB_RELEASE_MIN_CODES": "1",
-            "QLIB_DATA_ALERT_WEBHOOK_URL": "http://fake-hook/x",
+            "QLIB_DATA_ALERT_WEBHOOK_URL": f"http://127.0.0.1:{server.server_port}/feishu.cn",
+            "QLIB_STUDIO_PIPELINE_CONFIG": str(conf_path),
+            "MAX_WAIT_SEC": "5", "POLL_SEC": "0.2",
             "FAKE_TAG": TAG,
             "FAKE_TAR": str(release or ""),
             "FAKE_MODE": mode,
             "FAKE_API": api,
             "FAKE_CURL_LOG": str(tmp_path / "curl.log"),
-            "FAKE_HOOK_LOG": str(tmp_path / "hook.log"),
         }
         return subprocess.run(
             ["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=300
@@ -107,8 +131,9 @@ def sandbox(tmp_path):
             t.add(src, arcname="qlib_bin")
         return tar, end
 
-    return {"root": root, "live": live, "live_end": live_end, "state": state, "yamls": yamls,
-            "run": run, "make_release": make_release, "tmp": tmp_path}
+    yield {"hooks": hooks, "prod": prod, "root": root, "live": live, "live_end": live_end, "state": state, "yamls": yamls,
+           "run": run, "make_release": make_release, "tmp": tmp_path}
+    server.shutdown()
 
 
 def _cal_end(root: Path) -> str:
@@ -135,7 +160,7 @@ def test_good_release_is_installed_without_sina_patch(sandbox):
     assert "patch_cn_data_today_scaled" not in p.stdout and "sina scaled patch" not in p.stdout
     if WEEKDAY:
         assert _status(sandbox)["status"] == "stale"
-        hook = (sandbox["tmp"] / "hook.log").read_text()
+        hook = "".join(sandbox["hooks"])
         assert "数据停更" in hook and "msg_type" in hook
 
 
@@ -181,3 +206,26 @@ def test_contract_violating_release_is_rejected(sandbox):
     assert (sandbox["live"] / "LIVE_MARKER").exists()
     assert (sandbox["state"] / "last_release_tag").read_text().strip() == "2026-12-14"
     assert not list(sandbox["live"].parent.glob("cn_data.incoming_*"))
+
+
+def test_publish_failure_keeps_exit_code_and_alerts(sandbox, tmp_path):
+    studio = sandbox["root"] / "apps/studio"
+    (studio / "scripts").unlink()
+    (studio / "scripts").mkdir()
+    for f in (STUDIO / "scripts").iterdir():
+        if f.name != "production_pipeline.py":
+            (studio / "scripts" / f.name).symlink_to(f)
+    (studio / "scripts/production_pipeline.py").write_text("raise SystemExit(3)\n")
+    script = studio / "scripts/daily_cn_data_update.sh"
+    script.unlink()
+    shutil.copy(SCRIPT, script)
+    p = sandbox["run"]("--skip-github")
+    assert p.returncode == 3, p.stdout
+    assert "==== failed (evolve-daily exit 3)" in p.stdout and "==== done" not in p.stdout
+    assert any("日更未发布新信号" in h for h in sandbox["hooks"])
+    job = json.loads((sandbox["prod"] / "state/ops/job_core.json").read_text())
+    assert job["task"] == "daily" and job["exit_code"] == 3
+    from app.services.production.ops_state import lock_held
+
+    assert not lock_held(sandbox["prod"] / "state/.pipeline_cron.lock")
+    assert len(list((studio / "logs").glob("daily_cn_data_update_*.log"))) == 1

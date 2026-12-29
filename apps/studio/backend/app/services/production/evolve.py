@@ -1,15 +1,12 @@
-"""Champion/challenger evolution loop (Online Serving–style).
+"""Champion/challenger evolution loop.
 
 Daily path:
-  1) sync instruments → online routine/update → backfill/eval
-  2) append IC trajectory
-  3) adapt ensemble weights by recent per-model IC (light daily evolve)
-  4) when due: full challenger retrain gated by recent-window IC lift
-  5) auto-promote newly accepted factors (optional)
+  1) sync instruments and refresh scores from the live models
+  2) advance the one shadow candidate on sessions after its freeze
+  3) when idle: stage adapted weights or a retrained challenger as a candidate
+  4) evaluate the release that is actually live
 
-Promotion never happens blindly — challenger must beat champion on the
-same recent labeled window (official OnlineManager promotes new rolling
-models; we add an explicit accuracy gate on top).
+Nothing here replaces the live models; that takes ``candidates.approve``.
 """
 
 from __future__ import annotations
@@ -37,7 +34,9 @@ from app.services.production.evaluation_contract import (
     compare_on_common_sample,
     mature_window,
     pred_dates,
+    selection_skip,
     threshold,
+    assert_purged,
 )
 
 
@@ -49,7 +48,8 @@ def _evo_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
         "long_lookback_days": 252,
         "promote_min_ic_lift": 0.001,
         "promote_min_icir_lift": -0.02,
-        "promote_long_icir_lift": 0.02,
+        "promote_long_max_icir_drop": 0.02,
+        "adapt_every_n_days": 5,
         "promote_long_max_ic_drop": 0.003,
         "force_challenger_on_ic_drop": 0.008,
         "auto_factor_promote": True,
@@ -73,6 +73,7 @@ def ic_history_path(cfg: dict[str, Any]) -> Path:
 
 
 def append_ic_history(cfg: dict[str, Any], eval_row: dict[str, Any]) -> None:
+    """One observation per evaluated date; reruns of the same date add nothing."""
     evo = _evo_cfg(cfg)
     if not evo.get("record_ic_history", True):
         return
@@ -80,9 +81,15 @@ def append_ic_history(cfg: dict[str, Any], eval_row: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     ic_mb = (eval_row or {}).get("ic_main_board") or {}
     topk = (eval_row or {}).get("topk_main_board") or {}
+    ident = (eval_row or {}).get("identity") or {}
+    asof = ((eval_row or {}).get("range") or {}).get("end")
+    if asof and any(r.get("asof") == asof for r in _read_ic_history(cfg, n=20)):
+        return
     rec = {
         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "asof": ((eval_row or {}).get("range") or {}).get("end"),
+        "asof": asof,
+        "release_id": ident.get("release_id"),
+        "model_version": ident.get("model_version"),
         "ic_mean": ic_mb.get("ic_mean"),
         "icir": ic_mb.get("icir"),
         "rank_ic_mean": ic_mb.get("rank_ic_mean"),
@@ -98,14 +105,21 @@ def _read_ic_history(cfg: dict[str, Any], n: int = 60) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
         try:
-            rows.append(json.loads(line))
+            row = json.loads(line)
         except Exception:
             continue
+        key = row.get("asof")
+        if key in seen:
+            continue
+        if key:
+            seen.add(key)
+        rows.append(row)
     return rows[-n:]
 
 
@@ -222,64 +236,33 @@ def _live_replay_pred(cfg: dict[str, Any]) -> pd.DataFrame | None:
 
 
 def keep_stronger_champion(cfg: dict[str, Any]) -> dict[str, Any]:
-    """If the live release is weaker than the last gated champion, republish the champion."""
-    from app.services.production.publication import current_release_id
-
-    base = current_release_id(cfg)
+    """Compare live with the last snapshot for inspection; rollback is a manual choice."""
     champ = _champion_pred(cfg)
     live = _live_replay_pred(cfg)
     if champ is None or live is None:
         return {"ok": True, "skipped": True, "reason": "no_snapshot_or_signal"}
 
     evo = _evo_cfg(cfg)
-    # Keep live if equal/better (0 lift tolerance for identical champion) or beats via multi-horizon gate.
     keep_evo = dict(evo)
     keep_evo["promote_min_ic_lift"] = 0.0
     keep_evo["promote_min_icir_lift"] = -0.005
     g = gate_pair(cfg, champ, live, keep_evo)
     short = g["short"]
-    out: dict[str, Any] = {
+    return {
+        "ok": True,
+        "decision": "keep_live",
+        "reason": g["reason"],
+        "live_at_least_as_good": bool(g["promote"]),
         "comparison": {k: short.get(k) for k in ("status", "reason", "range", "coverage")},
         "live_eval": {"ic_main_board": (short.get("challenger") or {}).get("ic_main_board")},
         "champion_eval": {"ic_main_board": (short.get("champion") or {}).get("ic_main_board")},
         "live_ic": _ic_mean(short.get("challenger") or {}),
         "champion_ic": _ic_mean(short.get("champion") or {}),
     }
-    ok_keep, keep_reason = g["promote"], g["reason"]
-    if not ok_keep and keep_reason.startswith("pending:"):
-        out.update({"ok": True, "decision": "keep_live", "reason": keep_reason})
-        return out
-    if ok_keep:
-        snapshot_champion(cfg)  # live became the new champion
-        out.update({"ok": True, "decision": "keep_live", "reason": keep_reason})
-        return out
-
-    restored = restore_champion(cfg, base=base)
-    if not restored.get("ok"):
-        out.update({"ok": False, "decision": "keep_live", "reason": keep_reason, "restored": restored})
-        return out
-    refresh = None
-    refresh_error = None
-    try:
-        from app.services.production.online import update_online_pred
-
-        refresh = update_online_pred(cfg)
-    except Exception as e:
-        refresh_error = str(e)
-    out.update(
-        {
-            "ok": True,
-            "decision": "restored_champion",
-            "reason": keep_reason,
-            "restored": restored,
-            "refresh": refresh,
-            "refresh_error": refresh_error,
-        }
-    )
-    return out
 
 
-def restore_champion(cfg: dict[str, Any], *, base: str | None = None) -> dict[str, Any]:
+def restore_champion(cfg: dict[str, Any], *, base: str | None = None,
+                     extra: dict[str, Any] | None = None) -> dict[str, Any]:
     """Republish the champion's models and scores as a new release.
 
     Dates already published keep their official scores; the champion only
@@ -297,47 +280,17 @@ def restore_champion(cfg: dict[str, Any], *, base: str | None = None) -> dict[st
     swap = lambda: _swap_in_copy(models_src, signal_dir / "models")  # noqa: E731
     rid = _champion_release_id(cfg)
     if rid:
-        rel = republish(cfg, rid, producer="restore_champion", base=base, pre_commit=swap, model_dir=models_src)
+        rel = republish(cfg, rid, producer="restore_champion", base=base, pre_commit=swap, model_dir=models_src,
+                        extra=extra)
     else:
         pred = _champion_pred(cfg)
         if pred is None:
             return {"ok": False, "error": "no champion snapshot"}
-        legacy_meta = _read_json(snap / "pred_latest.meta.json") or {}
+        legacy_meta = {**(_read_json(snap / "pred_latest.meta.json") or {}), **(extra or {})}
         rel = publish_release(cfg, pred, legacy_meta, producer="restore_champion", base=base,
                               pre_commit=swap, model_dir=models_src)
     _drop_swapped_out(signal_dir / "models")
     return {"ok": True, "release_id": rel["release_id"], "from_release": rid}
-
-
-def _promote_challenger_artifacts(
-    cfg: dict[str, Any],
-    *,
-    kind: str,
-    pred_path: Path,
-    train_meta: dict[str, Any],
-    base: str | None,
-) -> dict[str, Any]:
-    """Publish the gated challenger's models and scores as one release."""
-    from app.services.production.publication import publish_release
-
-    signal_dir = Path(cfg["paths"]["signal_dir"])
-    src_models = signal_dir / "models_challenger" / kind.lower()
-    if not src_models.is_dir() or not (src_models / "manifest.json").is_file():
-        raise RuntimeError(f"challenger models missing or unpinned: {src_models}")
-    dst_models = signal_dir / "models"
-    meta = dict(train_meta)
-    meta["publish"] = True
-    meta["promoted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    meta["model_dir"] = str(dst_models)
-    rel = publish_release(
-        cfg, _load_pred_any(pred_path), meta, producer="challenger_retrain", base=base,
-        pre_commit=lambda: _swap_in_copy(src_models, dst_models), model_dir=src_models,
-    )
-    _drop_swapped_out(dst_models)
-    (Path(cfg["paths"]["state_dir"]) / "last_train.json").write_text(
-        json.dumps(rel, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
-    )
-    return {"ok": True, "models": str(dst_models), "release_id": rel["release_id"]}
 
 
 def _load_pred_any(path: Path) -> pd.DataFrame:
@@ -388,17 +341,20 @@ def gate_pair(
     min_cov = threshold(evo, "min_common_coverage", 0.9)
     short = compare_on_common_sample(cfg, champion, challenger, lookback_days=lb, min_coverage=min_cov)
     if short["status"] != "ok":
-        return {"promote": False, "reason": f"pending:{short['reason']}", "short": short, "long": None}
+        return {"promote": False, "reason": f"pending:{short['reason']}", "short": short, "long": None,
+                "criteria": []}
     long = compare_on_common_sample(cfg, champion, challenger, lookback_days=long_lb, min_coverage=min_cov)
     long_ok = long["status"] == "ok"
-    promote, reason = gate_promote(
+    criteria = gate_criteria(
         short["champion"],
         short["challenger"],
         evo,
         champion_long_ev=long["champion"] if long_ok else None,
         challenger_long_ev=long["challenger"] if long_ok else None,
     )
-    return {"promote": promote, "reason": reason, "short": short, "long": long}
+    promote, reason = _verdict(criteria)
+    return {"promote": promote, "reason": reason, "short": short, "long": long, "criteria": criteria,
+            "window_note": "the short window is a subset of the long window"}
 
 
 def _ic_mean(ev: dict[str, Any]) -> float | None:
@@ -415,8 +371,12 @@ def should_run_challenger(cfg: dict[str, Any], *, force: bool = False) -> tuple[
         return True, "force"
     if not evo.get("enabled", True):
         return False, "evolution_disabled"
+    from app.services.production.research_store import locate
+
     last = _read_json(state_path(cfg, "last_evolve.json")) or {}
-    last_chal = last.get("last_challenger_at") or last.get("challenger", {}).get("finished_at")
+    last_chal = max(filter(None, (last.get("last_challenger_at") or (last.get("challenger") or {}).get("finished_at"),
+                                  (_read_json(locate(cfg, "state_dir", "last_challenger.json")) or {}).get(
+                                      "last_challenger_at"))), default=None)
     every = max(1, int(evo.get("challenger_every_n_days") or 5))
     if last_chal:
         try:
@@ -442,6 +402,57 @@ def should_run_challenger(cfg: dict[str, Any], *, force: bool = False) -> tuple[
     return True, f"due_every_{every}d"
 
 
+def gate_criteria(
+    champion_ev: dict[str, Any],
+    challenger_ev: dict[str, Any],
+    evo: dict[str, Any],
+    *,
+    champion_long_ev: dict[str, Any] | None = None,
+    challenger_long_ev: dict[str, Any] | None = None,
+    require_long: bool = True,
+) -> list[dict[str, Any]]:
+    """Every ranking criterion with its value and limit; none short-circuits another."""
+
+    def crit(name, limit, base_v, new_v, missing):
+        if new_v is None or base_v is None:
+            which = missing[1] if new_v is None else missing[0]
+            return {"name": name, "value": None, "threshold": limit, "direction": ">=", "result": "missing",
+                    "detail": which, "kind": "noninferiority" if limit < 0 else "improvement"}
+        delta = round(new_v - base_v, 9)
+        return {"name": name, "value": delta, "threshold": limit, "direction": ">=",
+                "result": "pass" if delta >= limit else "fail",
+                "kind": "noninferiority" if limit < 0 else "improvement"}
+
+    ir_names = ("icir_undefined", "icir_undefined")
+    out = [
+        crit("ic_lift", threshold(evo, "promote_min_ic_lift", 0.0), _ic_mean(champion_ev), _ic_mean(challenger_ev),
+             ("champion_ic_missing", "challenger_ic_missing")),
+        crit("icir_lift", threshold(evo, "promote_min_icir_lift", -1.0), _icir(champion_ev), _icir(challenger_ev),
+             ir_names),
+    ]
+    if require_long:
+        cl, nl = champion_long_ev or {}, challenger_long_ev or {}
+        names = ("long_window_missing", "long_window_missing")
+        out += [
+            crit("long_ic_lift", -abs(threshold(evo, "promote_long_max_ic_drop", 0.003)), _ic_mean(cl), _ic_mean(nl),
+                 names),
+            crit("long_icir_lift", -abs(threshold(evo, "promote_long_max_icir_drop", 0.02)), _icir(cl), _icir(nl),
+                 names),
+        ]
+    return out
+
+
+def _verdict(criteria: list[dict[str, Any]]) -> tuple[bool, str]:
+    missing = [c for c in criteria if c["result"] == "missing"]
+    if missing:
+        return False, f"pending:{missing[0]['detail']}"
+    detail = ";".join(f"{c['name']}={c['value']:.6f}" for c in criteria)
+    failed = [c["name"] for c in criteria if c["result"] == "fail"]
+    if failed:
+        return False, f"reject:{','.join(failed)};{detail}"
+    return True, detail
+
+
 def gate_promote(
     champion_ev: dict[str, Any],
     challenger_ev: dict[str, Any],
@@ -449,46 +460,16 @@ def gate_promote(
     *,
     champion_long_ev: dict[str, Any] | None = None,
     challenger_long_ev: dict[str, Any] | None = None,
+    require_long: bool = True,
 ) -> tuple[bool, str]:
-    c_ic, n_ic = _ic_mean(champion_ev), _ic_mean(challenger_ev)
-    c_ir, n_ir = _icir(champion_ev), _icir(challenger_ev)
-    # Missing evidence is never a win: no auto-accept when the champion cannot be scored.
-    if n_ic is None:
-        return False, "pending:challenger_ic_missing"
-    if c_ic is None:
-        return False, "pending:champion_ic_missing"
-    if c_ir is None or n_ir is None:
-        return False, "pending:icir_undefined"
-    min_lift = threshold(evo, "promote_min_ic_lift", 0.0)
-    min_ir = threshold(evo, "promote_min_icir_lift", -1.0)
-    ic_ok = n_ic >= c_ic + min_lift
-    ir_ok = n_ir >= c_ir + min_ir
-    if ic_ok and ir_ok:
-        return True, f"ic_lift={n_ic - c_ic:.6f};icir_delta={n_ir - c_ir:.6f}"
-
-    # Multi-horizon stability gate: prevents noisy 40d luck from locking in an inferior champion
-    # when challenger beats BOTH 1-year ICIR and recent ICIR decisively without losing 1-year IC.
-    if champion_long_ev is not None and challenger_long_ev is not None:
-        cl_ic, nl_ic = _ic_mean(champion_long_ev), _ic_mean(challenger_long_ev)
-        cl_ir, nl_ir = _icir(champion_long_ev), _icir(challenger_long_ev)
-        long_ir_lift = threshold(evo, "promote_long_icir_lift", 0.02)
-        long_max_ic_drop = threshold(evo, "promote_long_max_ic_drop", 0.003)
-        if cl_ic is not None and nl_ic is not None and cl_ir is not None and nl_ir is not None:
-            long_ir_ok = (nl_ir - cl_ir) >= long_ir_lift
-            long_ic_ok = (nl_ic - cl_ic) >= -long_max_ic_drop
-            short_ir_ok = (n_ir - c_ir) >= long_ir_lift
-            if long_ir_ok and long_ic_ok and short_ir_ok:
-                return (
-                    True,
-                    f"multi_horizon_icir_win:long_icir_delta={nl_ir - cl_ir:.6f};"
-                    f"long_ic_delta={nl_ic - cl_ic:.6f};short_icir_delta={n_ir - c_ir:.6f}",
-                )
-
-    return False, f"reject:ic={n_ic:.6f} vs {c_ic:.6f};icir={n_ir} vs {c_ir}"
+    """Ranking eligibility only: short lift AND long stability."""
+    return _verdict(gate_criteria(champion_ev, challenger_ev, evo, champion_long_ev=champion_long_ev,
+                                  challenger_long_ev=challenger_long_ev, require_long=require_long))
 
 
-def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = False) -> dict[str, Any]:
-    """Train a challenger ensemble; promote only if gated accuracy improves."""
+def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = False,
+                           defer_offer: bool = False) -> dict[str, Any]:
+    """Train a challenger candidate; a passing screen sends it to shadow."""
     cfg = cfg or load_pipeline_config()
     evo = _evo_cfg(cfg)
     due, reason = should_run_challenger(cfg, force=force)
@@ -503,11 +484,17 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
         out["skipped"] = True
         return out
 
-    # Freeze the champion before training; both sides are scored later on common samples.
-    from app.services.production.publication import current_release_id
+    from app.services.production import candidates
+    from app.services.production.publication import current_release_id, ensure_bootstrapped
 
+    busy = candidates.active(cfg)
+    if busy is not None:
+        out.update({"ok": True, "skipped": True, "reason": f"candidate_in_flight:{busy['candidate_id']}"})
+        return out
+    # Freeze the champion before training; both sides are scored later on common samples.
     try:
-        base = current_release_id(cfg)
+        base = current_release_id(cfg) or ensure_bootstrapped(cfg)
+        base_bundle = candidates.bundle_id(cfg)
         champ_pred = _live_replay_pred(cfg)
         if champ_pred is None:
             raise FileNotFoundError("no live signal")
@@ -516,17 +503,12 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
         out["error"] = f"champion_load_failed:{e}"
         return out
 
-    snap = snapshot_champion(cfg)
-    out["snapshot"] = snap
-
     from app.services.production.train_ensemble import train_and_publish
-
-    kind = str(((cfg.get("capabilities") or {}).get("dataset") or "Alpha158"))
-    tag = kind.lower().replace("alpha", "a")
-    chal_pred_path = Path(cfg["paths"]["signal_dir"]) / f"pred_{tag}.pkl"
     try:
         # Keep live champion untouched until the accuracy gate decides.
-        train_meta = train_and_publish(cfg, publish=False)
+        train_meta = train_and_publish(cfg, publish=False, source="retrain")
+        chal_pred_path = Path(train_meta["signal_path"])
+        out["candidate_id"] = train_meta["candidate_id"]
         out["train"] = {
             "trained_models": train_meta.get("trained_models"),
             "skipped_models": train_meta.get("skipped_models"),
@@ -558,33 +540,40 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
     out["challenger_eval"] = short.get("challenger")
     out["champion_long_eval"] = long.get("champion")
     out["challenger_long_eval"] = long.get("challenger")
-    out["promote"] = promote
+    out["promote"] = False
+    out["screen_passed"] = promote
     out["gate_reason"] = gate_reason
-    if promote:
-        try:
-            pub = _promote_challenger_artifacts(
-                cfg, kind=kind, pred_path=chal_pred_path, train_meta=train_meta, base=base
-            )
-        except Exception as e:
-            out.update({"ok": False, "decision": "kept_champion", "error": f"challenger_publish_failed:{e}",
-                        "live_untouched": True})
-            return out
-        snapshot_champion(cfg)
-        out["decision"] = "promoted"
-        out["promoted_from"] = str(chal_pred_path)
-        out["release_id"] = pub["release_id"]
+    out["criteria"] = g.get("criteria")
+    if defer_offer:
+        out["offer"] = {"screen": g, "base_bundle": base_bundle, "base_release": base}
     else:
-        out["decision"] = "kept_champion"
-        out["live_untouched"] = True
+        cand = candidates.offer(cfg, train_meta["candidate_id"], g, evo, base_bundle=base_bundle, base_release=base)
+        out["candidate_status"] = cand["status"]
+        out["decision"] = "shadowed" if cand["status"] == "shadow" else "kept_champion"
+    out["live_untouched"] = True
     out["ok"] = True
     out["last_challenger_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     out["finished_at"] = out["last_challenger_at"]
     return out
 
 
+def schedule_challenger(cfg: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
+    """Daily path: decide here, train later on the research lane."""
+    from app.services.production import candidates, research
+
+    due, reason = should_run_challenger(cfg, force=force)
+    out: dict[str, Any] = {"action": "challenger", "due": due, "due_reason": reason, "ok": True, "skipped": True}
+    if not due:
+        return out
+    busy = candidates.active(cfg)
+    if busy is not None:
+        return {**out, "reason": f"candidate_in_flight:{busy['candidate_id']}"}
+    return {**out, **research.enqueue(cfg, "challenger", reason)}
+
+
 def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Reweight live members by ICIR on a selection window; publish only if the new
-    weights beat the current ones on a later, unseen validation window."""
+    """Reweight live members on a selection window, screen the result past a purge
+    gap, and stage passing weights as a shadow candidate."""
     cfg = cfg or load_pipeline_config()
     evo = _evo_cfg(cfg)
     out: dict[str, Any] = {
@@ -595,6 +584,18 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         out["ok"] = True
         out["skipped"] = True
         out["reason"] = "disabled"
+        return out
+
+    from app.services.production import candidates
+
+    busy = candidates.active(cfg)
+    if busy is not None:
+        out.update({"ok": True, "skipped": True, "reason": f"candidate_in_flight:{busy['candidate_id']}"})
+        return out
+    last = (_read_json(state_path(cfg, "last_weight_adapt.json")) or {}).get("finished_at")
+    every = int(evo.get("adapt_every_n_days") or 0)
+    if last and every and (pd.Timestamp(datetime.now().date()) - pd.Timestamp(str(last)[:10])).days < every:
+        out.update({"ok": True, "skipped": True, "reason": f"cooldown:since_{str(last)[:10]}"})
         return out
 
     ensure_qlib(cfg)
@@ -609,9 +610,10 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         out["reason"] = "need>=2_models"
         return out
 
-    from app.services.production.publication import current_release_id, publish_release, read_current_meta
+    from app.services.production.publication import current_release_id, read_current_meta
 
     base_release = current_release_id(cfg)
+    base_bundle = candidates.bundle_id(cfg)
     end = calendar_end(cfg["paths"]["provider_uri"])
     # Same members/dataset as the live online update; any member failure raises.
     pred_map, fitted, pinned_ensemble, built = _predict_live_members(cfg, model_dir, end)
@@ -622,11 +624,10 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     lb = int(evo.get("lookback_days") or 40)
     val_days = int(evo.get("adapt_validation_days") or 20)
 
-    # Select weights on mature dates *before* the validation window, then judge them only
-    # on the later validation window they never saw.
+    # Selection labels must be closed before the screening window opens.
     dates = pred_dates(next(iter(pred_map.values())))
     try:
-        sel_start, sel_end, _ = mature_window(cfg, dates, lookback_days=lb, skip_last=val_days)
+        sel_start, sel_end, _ = mature_window(cfg, dates, lookback_days=lb, skip_last=selection_skip(cfg, val_days))
     except InsufficientSample as e:
         out.update({"ok": True, "skipped": True, "reason": f"insufficient_selection_window:{e}"})
         return out
@@ -682,11 +683,14 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "promote_min_icir_lift": threshold(evo, "promote_min_icir_lift", -0.02),
     }
     validation = compare_on_common_sample(cfg, base, weighted, lookback_days=val_days, min_coverage=1.0)
+    criteria: list[dict[str, Any]] = []
+    vr = validation.get("range") or {}
     if validation["status"] != "ok":
         promote, gate_reason = False, f"pending:{validation['reason']}"
     else:
-        promote, gate_reason = gate_promote(validation["champion"], validation["challenger"], adapt_gate)
-    vr = validation.get("range") or {}
+        out["purge_sessions"] = assert_purged(cfg, sel_end, vr["start"])
+        criteria = gate_criteria(validation["champion"], validation["challenger"], adapt_gate, require_long=False)
+        promote, gate_reason = _verdict(criteria)
     equal_ev = (
         evaluate_pred_frame(cfg, one_over_n, start=vr["start"], end=vr["end"]) if vr else None
     )
@@ -703,8 +707,11 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "base_eval": validation.get("champion"),
             "weighted_eval": validation.get("challenger"),
             "equal_eval": equal_ev,
-            "promote": promote,
+            "promote": False,
+            "screen_passed": promote,
             "gate_reason": gate_reason,
+            "criteria": criteria,
+            "decision": "kept_current_weights",
         }
     )
     if promote:
@@ -734,30 +741,36 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "promoted_at",
             "ensemble_method",
             "valid_model_metrics",
+            "trained_at",
+            "model_data_cutoff",
+            "segments",
+            "time_contract",
+            "extra_feature_ids",
         ):
             if k in prev and k not in meta:
                 meta[k] = prev[k]
-        meta = publish_release(cfg, weighted, meta, producer="adapt_weights", base=base_release)
-        dump_json(state_path(cfg, "last_weight_adapt.json"), meta)
-        out["decision"] = "published_weighted"
-        out["meta"] = meta
-    else:
-        out["decision"] = "kept_current_weights"
+        staged = candidates.stage(cfg, weighted, meta, source="adapt_weights")
+        screen = {"promote": promote, "reason": gate_reason, "short": validation, "criteria": criteria}
+        cand = candidates.offer(cfg, staged["candidate_id"], screen, {**evo, **adapt_gate},
+                                base_bundle=base_bundle, base_release=base_release,
+                                selection=out["selection_window"])
+        out["candidate_id"] = staged["candidate_id"]
+        out["candidate_status"] = cand["status"]
+        if cand["status"] == "shadow":
+            out["decision"] = "shadowed"
     out["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    dump_json(state_path(cfg, "last_weight_adapt.json"), out)
     return out
 
 
 def auto_promote_factors(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Promote newly accepted gate-passed factors (bounded per day)."""
+    """List gate-passed factors awaiting manual review; never writes the registry."""
     cfg = cfg or load_pipeline_config()
     evo = _evo_cfg(cfg)
     if not evo.get("auto_factor_promote", True):
         return {"ok": True, "skipped": True, "reason": "disabled"}
-    from app.services.production.factor_promote import (
-        accepted_path,
-        load_promoted,
-        promote_accepted_factors,
-    )
+    from app.services.production.factor_contract import FactorRejected, validate_factor
+    from app.services.production.factor_promote import accepted_path, load_promoted, quarantine_reason
 
     ap = accepted_path(cfg)
     if not ap.exists():
@@ -770,28 +783,38 @@ def auto_promote_factors(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         return {"ok": False, "error": "accepted_factors malformed"}
 
     promoted = load_promoted(cfg)
-    have_expr = {
-        str(f.get("expression"))
-        for f in (promoted.get("factors") or [])
-        if isinstance(f, dict) and f.get("expression")
-    }
+    have: set[str] = set()
+    taken = {str(x) for x in promoted.get("parked") or []}
+    for f in promoted.get("factors") or []:
+        if not isinstance(f, dict):
+            continue
+        taken.add(str(f.get("name") or ""))
+        try:
+            have.add(validate_factor(str(f.get("expression") or "")).factor_id)
+        except FactorRejected:
+            continue
     candidates: list[str] = []
     for row in accepted:
         if not isinstance(row, dict) or not row.get("passed"):
             continue
         name = str(row.get("name") or "").strip()
         expr = str(row.get("expression") or "").strip()
-        if not name or not expr or expr in have_expr:
+        if not name or name in taken or row.get("usage") == "research_only":
             continue
+        try:
+            spec = validate_factor(expr)
+        except FactorRejected:
+            continue
+        if spec.factor_id in have or quarantine_reason(cfg, name, expr):
+            continue
+        have.add(spec.factor_id)
         candidates.append(name)
     max_n = int(evo.get("auto_factor_promote_max") or 8)
     pick = candidates[:max_n]
     if not pick:
         return {"ok": True, "skipped": True, "reason": "nothing_new", "n_candidates": 0}
-    result = promote_accepted_factors(cfg, names=pick, reviewer="auto_evolve")
-    result["n_candidates"] = len(candidates)
-    result["picked"] = pick
-    return result
+    return {"ok": True, "skipped": True, "reason": "manual_review_required",
+            "n_candidates": len(candidates), "pending_review": pick}
 
 
 def run_evolve_steps(
@@ -800,7 +823,7 @@ def run_evolve_steps(
     skip_challenger: bool = False,
     force_challenger: bool = False,
 ) -> dict[str, Any]:
-    """Post-online evolution steps (weights → optional challenger → factors)."""
+    """Post-online evolution steps (shadow → optional challenger → weights → factors)."""
     cfg = cfg or load_pipeline_config()
     evo = _evo_cfg(cfg)
     steps: dict[str, Any] = {
@@ -812,18 +835,25 @@ def run_evolve_steps(
         steps["skipped"] = True
         return steps
 
+    from app.services.production import candidates
+
     try:
-        steps["adapt_weights"] = adapt_ensemble_weights(cfg)
+        steps["shadow"] = candidates.advance(cfg)
     except Exception as e:
-        steps["adapt_weights_error"] = str(e)
+        steps["shadow_error"] = str(e)
 
     if skip_challenger:
         steps["challenger"] = {"ok": True, "skipped": True, "reason": "skip_challenger"}
     else:
         try:
-            steps["challenger"] = run_challenger_retrain(cfg, force=force_challenger)
+            steps["challenger"] = schedule_challenger(cfg, force=force_challenger)
         except Exception as e:
             steps["challenger_error"] = str(e)
+
+    try:
+        steps["adapt_weights"] = adapt_ensemble_weights(cfg)
+    except Exception as e:
+        steps["adapt_weights_error"] = str(e)
 
     try:
         steps["auto_factor_promote"] = auto_promote_factors(cfg)
@@ -841,13 +871,13 @@ def run_evolve_steps(
     steps["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     steps["ok"] = True
     # Persist with challenger timestamp if present
-    chal = steps.get("challenger") or {}
-    if chal.get("last_challenger_at"):
-        steps["last_challenger_at"] = chal["last_challenger_at"]
-    elif ( _read_json(state_path(cfg, "last_evolve.json")) or {}).get("last_challenger_at"):
-        steps["last_challenger_at"] = (_read_json(state_path(cfg, "last_evolve.json")) or {}).get(
-            "last_challenger_at"
-        )
+    from app.services.production.research_store import locate
+
+    chal_at = max(filter(None, ((_read_json(state_path(cfg, "last_evolve.json")) or {}).get("last_challenger_at"),
+                                (_read_json(locate(cfg, "state_dir", "last_challenger.json")) or {}).get(
+                                    "last_challenger_at"))), default=None)
+    if chal_at:
+        steps["last_challenger_at"] = chal_at
     dump_json(state_path(cfg, "last_evolve.json"), steps)
     return steps
 
@@ -867,23 +897,47 @@ def run_evolve_daily(
 
     cfg = cfg or load_pipeline_config()
     evo = _evo_cfg(cfg)
-    steps: dict[str, Any] = {"started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    import os
+
+    from app.services.production.ops_state import set_stage
+
+    steps: dict[str, Any] = {"started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                             "job_run_id": os.environ.get("QLIB_JOB_RUN_ID")}
 
     if evo.get("sync_instruments_on_daily", True):
+        set_stage(cfg, "instruments_sync")
         try:
             steps["instruments_sync"] = sync_instrument_ends(cfg)
         except Exception as e:
             steps["instruments_sync_error"] = str(e)
 
+    set_stage(cfg, "online")
     steps["online"] = run_online_step(cfg)
-    # Rolling routine may overwrite a gated champion; keep the stronger recent-window signal.
+    set_stage(cfg, "evolve")
     try:
         steps["champion_guard"] = keep_stronger_champion(cfg)
     except Exception as e:
         steps["champion_guard_error"] = str(e)
+    steps["evolve"] = run_evolve_steps(
+        cfg, skip_challenger=skip_challenger, force_challenger=force_challenger
+    )
+
+    # Reports describe the release that is live once every step has settled.
+    from app.services.production.publication import current_release_id
+
+    steps["release_id"] = current_release_id(cfg)
+    set_stage(cfg, "backfill", release_id=steps["release_id"])
     if cfg.get("loop", {}).get("backfill_on_daily", True):
         steps["backfill"] = backfill_prediction_outcomes()
+        if cfg.get("loop", {}).get("record_focus_on_daily", True):
+            try:
+                from app.services.focus_service import record_daily_focus
+
+                steps["focus_record"] = record_daily_focus(job="evolve_daily")
+            except Exception as e:
+                steps["focus_record_error"] = str(e)
         steps["learning"] = learning_stats()
+    set_stage(cfg, "eval")
     try:
         from app.services.production.evaluate import run_accuracy_report
 
@@ -900,10 +954,6 @@ def run_evolve_daily(
     except Exception as e:
         steps["eval_error"] = str(e)
 
-    steps["evolve"] = run_evolve_steps(
-        cfg, skip_challenger=skip_challenger, force_challenger=force_challenger
-    )
-
     if evo.get("daily_portfolio_refresh", True):
         try:
             from app.services.production.portfolio_run import refresh_portfolio_if_stale
@@ -912,6 +962,15 @@ def run_evolve_daily(
         except Exception as e:
             steps["portfolio_error"] = str(e)
 
+    set_stage(cfg, "snapshots")
+    try:
+        from app.services.industry_service import load_industry_map
+
+        # Page reads never bootstrap the industry map.
+        steps["industry_map"] = load_industry_map(Path(cfg["paths"]["state_dir"]) / "industry_map.json",
+                                                  auto_refresh=True)[1]
+    except Exception as e:
+        steps["industry_map_error"] = str(e)
     # Record daily account NAV snapshot for live vs shadow tracking
     try:
         from app.db.database import SessionLocal
@@ -924,6 +983,13 @@ def run_evolve_daily(
             _db.close()
     except Exception as e:
         steps["account_nav_snapshot_error"] = str(e)
+
+    try:
+        from app.services.production.snapshot_export import export_snapshot
+
+        steps["snapshot_export"] = export_snapshot(cfg)
+    except Exception as e:
+        steps["snapshot_export_error"] = str(e)
 
     if cfg.get("loop", {}).get("clear_board_cache", True):
         cache_clear()
@@ -957,4 +1023,14 @@ def evolution_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "challenger_due_reason": reason,
         "ic_history_tail": hist,
         "ic_history_path": str(ic_history_path(cfg)),
+        "candidates": _candidates_status(cfg),
     }
+
+
+def _candidates_status(cfg: dict[str, Any]) -> dict[str, Any]:
+    from app.services.production import candidates
+
+    try:
+        return candidates.list_candidates(cfg)
+    except Exception as e:
+        return {"error": str(e)}

@@ -7,7 +7,6 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from app.schemas.production import ProductionRoles, ProductionRunResponse, ProductionStatusResponse
 from app.services.production import (
     get_production_status,
-    run_capabilities_bundle,
     run_daily,
     run_factor_gates,
     run_weekly_report,
@@ -27,11 +26,13 @@ def production_status():
         online=raw.get("online") or {},
         signal_exists=bool(raw.get("signal_exists")),
         signal_meta=raw.get("signal_meta") or {},
+        publication=raw.get("publication") or {},
         learning=raw.get("learning") or {},
         latest_eval=raw.get("latest_eval"),
         weekly_report=raw.get("weekly_report"),
         factor_gates=raw.get("factor_gates"),
         capabilities=raw.get("capabilities") or {},
+        operations=raw.get("operations") or {},
         config_path=raw.get("config_path") or "",
     )
 
@@ -101,28 +102,44 @@ def production_run_factor_gates():
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+def _research(*argv: str) -> ProductionRunResponse:
+    """Heavy work goes to the bounded research lane, never inside the API process."""
+    from app.services.production import research
+
+    res = research.launch_detached(load_pipeline_config(), argv)
+    if not res.get("ok"):
+        raise HTTPException(status_code=409, detail=res)
+    return ProductionRunResponse(ok=True, result={"started": True, "mode": "research_lane", **res})
+
+
+@router.get("/production/operations")
+def production_operations():
+    from app.services.production.pipeline_status import pipeline_status
+
+    return pipeline_status(load_pipeline_config())
+
+
+@router.get("/production/research-artifacts/{name:path}")
+def production_research_artifact(name: str):
+    from fastapi.responses import FileResponse
+
+    from app.services.production.research_store import results
+
+    base = results(load_pipeline_config(), "report_dir").resolve()
+    path = (base / name).resolve()
+    if base not in path.parents or not path.is_file() or path.suffix not in (".html", ".json", ".csv", ".png"):
+        raise HTTPException(status_code=404, detail="artifact not found")
+    return FileResponse(path)
+
+
 @router.post("/production/run/capabilities", response_model=ProductionRunResponse)
-def production_run_capabilities(
-    background: BackgroundTasks,
-    async_mode: bool = Query(True, description="默认后台跑（组合/解释/报告较重）"),
-):
-    if async_mode:
-        background.add_task(run_capabilities_bundle)
-        return ProductionRunResponse(ok=True, result={"started": True, "mode": "background"})
-    try:
-        return ProductionRunResponse(ok=True, result=run_capabilities_bundle())
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+def production_run_capabilities(async_mode: bool = Query(True, description="能力刷新固定在研究通道后台运行")):
+    return _research("capabilities")
 
 
 @router.post("/production/run/rolling-online", response_model=ProductionRunResponse)
-def production_run_rolling_online(mode: str = Query("auto")):
-    try:
-        from app.services.production.rolling_online import run_rolling_online
-
-        return ProductionRunResponse(ok=True, result=run_rolling_online(load_pipeline_config(), mode=mode))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+def production_run_rolling_online(mode: str = Query("auto", pattern="^(auto|first|routine)$")):
+    return _research("research-rolling", mode)
 
 
 @router.post("/production/run/train", response_model=ProductionRunResponse)
@@ -135,6 +152,8 @@ def production_run_train(
     from app.services.production.train_ensemble import train_and_publish
 
     cfg = load_pipeline_config()
+    if not publish and dataset.lower() == "alpha360":
+        return _research("research", "alpha360")
 
     def _job():
         return train_and_publish(cfg, dataset_kind=dataset, publish=publish)
@@ -151,84 +170,48 @@ def production_run_train(
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+_PORTFOLIO_STAGES = {"all": "portfolio", "topk_dropout": "portfolio_topk", "topk": "portfolio_topk",
+                     "soft_topk": "portfolio_soft", "enhanced": "portfolio_enhanced",
+                     "enhanced_indexing": "portfolio_enhanced", "riskdata": "riskdata", "weekly": "weekly_replay",
+                     "weekly_replay": "weekly_replay"}
+
+
 @router.post("/production/run/portfolio", response_model=ProductionRunResponse)
 def production_run_portfolio(mode: str = Query("all")):
-    try:
-        from app.services.production.portfolio_run import run_portfolio
-
-        return ProductionRunResponse(ok=True, result=run_portfolio(load_pipeline_config(), mode=mode))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    stage = _PORTFOLIO_STAGES.get(mode)
+    if stage is None:
+        raise HTTPException(status_code=400, detail=f"unknown portfolio mode: {mode}")
+    return _research("research", stage)
 
 
 @router.post("/production/run/hyperparam", response_model=ProductionRunResponse)
-def production_run_hyperparam(
-    background: BackgroundTasks,
-    async_mode: bool = Query(True),
-):
-    from app.services.production.hyperparam import run_hyperparam
-
-    if async_mode:
-        background.add_task(run_hyperparam)
-        return ProductionRunResponse(ok=True, result={"started": True, "mode": "background"})
-    try:
-        return ProductionRunResponse(ok=True, result=run_hyperparam())
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+def production_run_hyperparam(async_mode: bool = Query(True)):
+    return _research("research", "hyperparam")
 
 
 @router.post("/production/run/interpret", response_model=ProductionRunResponse)
 def production_run_interpret(model_name: str | None = Query(None)):
-    try:
-        from app.services.production.interpret import run_interpret
-
-        return ProductionRunResponse(
-            ok=True, result=run_interpret(load_pipeline_config(), model_name=model_name)
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    if model_name:
+        raise HTTPException(status_code=400, detail="interpret runs for all models on the research lane")
+    return _research("research", "interpret")
 
 
 @router.post("/production/run/official-report", response_model=ProductionRunResponse)
 def production_run_official_report():
-    try:
-        from app.services.production.official_report import run_official_report
-
-        return ProductionRunResponse(ok=True, result=run_official_report())
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    return _research("research", "official_report")
 
 
 @router.post("/production/run/dynamic-bench", response_model=ProductionRunResponse)
-def production_run_dynamic_bench(
-    background: BackgroundTasks,
-    mode: str = Query("all"),
-    async_mode: bool = Query(True),
-):
-    from app.services.production.dynamic_bench import run_dynamic_bench
-
-    cfg = load_pipeline_config()
-
-    def _job():
-        return run_dynamic_bench(cfg, mode=mode)
-
-    if async_mode:
-        background.add_task(_job)
-        return ProductionRunResponse(ok=True, result={"started": True, "mode": "background", "bench_mode": mode})
-    try:
-        return ProductionRunResponse(ok=True, result=_job())
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+def production_run_dynamic_bench(mode: str = Query("all"), async_mode: bool = Query(True)):
+    stages = {"all": ("rolling_baseline", "ddgda"), "rolling": ("rolling_baseline",), "ddgda": ("ddgda",)}.get(mode)
+    if stages is None:
+        raise HTTPException(status_code=400, detail=f"unknown bench mode: {mode}")
+    return _research("research", *stages)
 
 
 @router.post("/production/run/nested", response_model=ProductionRunResponse)
-def production_run_nested(mode: str = Query("auto")):
-    try:
-        from app.services.production.nested_day import run_nested
-
-        return ProductionRunResponse(ok=True, result=run_nested(load_pipeline_config(), mode=mode))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+def production_run_nested(mode: str = Query("day", pattern="^(auto|day|hf)$")):
+    return _research("research", "nested_hf" if mode == "hf" else "nested")
 
 
 @router.post("/production/run/rdagent-import", response_model=ProductionRunResponse)
@@ -271,3 +254,10 @@ def production_run_factor_promote(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@router.get("/production/candidates")
+def production_candidates():
+    from app.services.production.candidates import list_candidates
+
+    return list_candidates(load_pipeline_config())

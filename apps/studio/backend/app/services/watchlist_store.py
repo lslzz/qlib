@@ -78,7 +78,6 @@ def prune_non_tradeable() -> list[str]:
 
 
 def list_watchlist(tag: str | None = None) -> list[dict[str, Any]]:
-    prune_non_tradeable()
     with _LOCK:
         items = list(_read().get("items") or [])
     items = [x for x in items if is_watchlist_allowed(x.get("instrument") or "")]

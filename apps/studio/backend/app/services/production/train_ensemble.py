@@ -278,7 +278,7 @@ def _model_staging_dir(signal_dir: Path, kind: str) -> Path:
                 continue
             if d.is_dir() and pid != os.getpid() and not _pid_alive(pid):
                 shutil.rmtree(d, ignore_errors=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S%f")
     p = root / f"models_{kind.lower()}_{stamp}_{os.getpid()}"
     p.mkdir(parents=True, exist_ok=False)
     return p
@@ -321,6 +321,7 @@ def train_and_publish(
     model_names: list[str] | None = None,
     instruments: str | None = None,
     label: dict[str, Any] | None = None,
+    source: str = "train",
 ) -> dict[str, Any]:
     cfg = dict(cfg or load_pipeline_config())
     if label:
@@ -331,6 +332,7 @@ def train_and_publish(
     want = {n.lower() for n in model_names} if model_names else None
     if publish and want is not None:
         raise ValueError("refuse partial publish: live models must come from one full training run")
+    research = want is not None or bool(label)
 
     from qlib.workflow import R
 
@@ -340,7 +342,7 @@ def train_and_publish(
     ensure_qlib(cfg)
     built = build_handler_dataset(cfg, dataset_kind=kind, instruments=instruments)
     signal_dir = Path(cfg["paths"]["signal_dir"])
-    final_model_dir = signal_dir / ("models" if publish else f"models_challenger/{kind.lower()}")
+    final_model_dir = signal_dir / "models"
     model_dir = _model_staging_dir(signal_dir, kind)
     try:
         meta = _train_into_staging(
@@ -354,6 +356,8 @@ def train_and_publish(
             model_dir=model_dir,
             final_model_dir=final_model_dir,
             base=base,
+            source=source,
+            research=research,
         )
     finally:
         if model_dir.exists():
@@ -373,6 +377,8 @@ def _train_into_staging(
     model_dir: Path,
     final_model_dir: Path,
     base: str | None = None,
+    source: str = "train",
+    research: bool = False,
 ) -> dict[str, Any]:
     from app.services.production import fitted_state as fs
 
@@ -517,16 +523,18 @@ def _train_into_staging(
         run_id=run_id,
     )
 
-    signal_dir = Path(cfg["paths"]["signal_dir"])
     tag = kind.lower().replace("alpha", "a")
-    _atomic_pickle(signal_dir / f"pred_{tag}.pkl", ens)
 
     asof = None
     if isinstance(ens.index, pd.MultiIndex):
         asof = str(pd.Timestamp(ens.index.get_level_values("datetime").max()).date())
 
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     meta = {
-        "published_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "trained_at": manifest["created_at"],
+        "generated_at": now,
+        "model_data_cutoff": built.get("model_data_cutoff"),
+        "extra_feature_ids": built.get("extra_feature_ids") or {},
         "asof": asof,
         "calendar_end": end,
         "dataset": kind,
@@ -574,14 +582,17 @@ def _train_into_staging(
             swapped["backup"] = _promote_model_dir(model_dir, final_model_dir)
             return lambda: _restore_model_dir(final_model_dir, swapped["backup"])
 
+        meta["gate_report"] = {"verdict": "manual_override", "detail": "explicit train --publish"}
         meta = publish_release(cfg, ens, meta, producer="train_publish", base=base, pre_commit=_swap_models,
                                  model_dir=model_dir)
+        meta["model_backup_dir"] = str(swapped["backup"]) if swapped.get("backup") else None
     else:
-        swapped["backup"] = _promote_model_dir(model_dir, final_model_dir)
-        meta["signal_path"] = str(signal_dir / f"pred_{tag}.pkl")
-    meta["model_backup_dir"] = str(swapped["backup"]) if swapped.get("backup") else None
+        from app.services.production.candidates import stage
+
+        meta = stage(cfg, ens, meta, source=f"{source}_{tag}", models=model_dir, move_models=True,
+                     research=research)
     text = json.dumps(meta, ensure_ascii=False, indent=2)
-    name = "last_train.json" if publish else f"last_train_{tag}.json"
+    name = "last_train.json" if publish else f"last_train_{tag}{'_research' if research else ''}.json"
     _atomic_text(Path(cfg["paths"]["state_dir"]) / name, text)
     return meta
 

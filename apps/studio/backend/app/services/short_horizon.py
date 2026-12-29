@@ -101,6 +101,7 @@ def estimate_next_day_up_probability(features: dict[str, Any]) -> dict[str, Any]
         "calibration_method": "heuristic_v1+qlib",
         "confidence": confidence,
         "score_raw": round(score, 4),
+        "p_up_raw": round(_clamp(uncapped), 4),
         "note": (
             f"{headline}；概率夹在 {int(PROB_MIN * 100)}–{int(PROB_MAX * 100)}%，"
             "以 Qlib 相对强弱为主、量价为辅，非涨跌幅点预测"

@@ -113,7 +113,7 @@ def test_label_ab_never_rewrites_the_production_label(cfg, monkeypatch):
     def _train(cfg, *, label, **_k):
         current["name"] = label["name"]
         _dump(signals / "pred_a158.pkl", _pred(hash(label["name"]) % 1000))
-        return {"asof": CAL[-1], "n_rows": 1}
+        return {"asof": CAL[-1], "n_rows": 1, "signal_path": str(signals / "pred_a158.pkl")}
 
     gates = []
 
@@ -140,7 +140,7 @@ def test_label_ab_never_rewrites_the_production_label(cfg, monkeypatch):
 def test_champion_guard_keeps_live_when_comparison_is_pending(cfg, monkeypatch):
     snap = Path(cfg["paths"]["state_dir"]) / "champion_snapshot"
     _dump(snap / "pred_latest.pkl", _pred(5))
-    monkeypatch.setattr(evolve, "restore_champion", lambda cfg: pytest.fail("must not restore on pending"))
+    monkeypatch.setattr(evolve, "restore_champion", lambda cfg, **k: pytest.fail("must not restore on pending"))
     monkeypatch.setattr(evolve, "snapshot_champion", lambda cfg: pytest.fail("must not re-snapshot on pending"))
     monkeypatch.setattr(evolve, "gate_pair", lambda *a, **k: {
         "promote": False, "reason": "pending:insufficient_sample:x", "long": None,
@@ -157,9 +157,14 @@ def test_challenger_retrain_gates_against_the_champion_frozen_before_training(cf
 
     def _train(cfg, publish=True, **_k):
         assert publish is False
+        from app.services.production.candidates import stage
+
         _dump(signals / "pred_latest.pkl", _pred(99))
-        _dump(signals / "pred_a158.pkl", _pred(7))
-        return {"trained_models": ["a"]}
+        models = signals.parent / "staged_models"
+        models.mkdir()
+        (models / "a.pkl").write_bytes(b"a")
+        return stage(cfg, _pred(7), {"trained_models": ["a"], "label": cfg["label"]}, source="retrain",
+                     models=models)
 
     seen = {}
 
@@ -172,6 +177,9 @@ def test_challenger_retrain_gates_against_the_champion_frozen_before_training(cf
     monkeypatch.setattr(evolve, "gate_pair", _gate)
     monkeypatch.setattr(evolve, "snapshot_champion", lambda cfg: {"ok": True})
     monkeypatch.setattr(evolve, "restore_champion", lambda cfg: pytest.fail("challenger never touched live"))
+    from app.services.production import universe
+
+    monkeypatch.setattr(universe, "filter_pred_tradeable", lambda pred, cfg: pred)
     out = evolve.run_challenger_retrain(cfg, force=True)
     assert seen["champion"].equals(frozen)
     assert seen["challenger"].equals(_pred(7))

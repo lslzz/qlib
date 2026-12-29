@@ -11,7 +11,7 @@ import json
 import os
 import re
 import subprocess
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,19 +26,19 @@ _LOG_RE = re.compile(r"daily_cn_data_update_(\d{8})_(\d{6})\.log$")
 
 
 def trading_days(provider: Path, upto: date) -> list[str]:
-    """Trading days <= ``upto``; future calendar if shipped, else provider calendar + weekdays."""
-    fut = provider / "calendars" / "day_future.txt"
-    if fut.is_file():
-        days = [x.strip() for x in fut.read_text(encoding="utf-8").split() if x.strip()]
-        if days and days[-1] >= upto.isoformat():
-            return [d for d in days if d <= upto.isoformat()]
-    days = read_calendar(provider) if (provider / "calendars" / "day.txt").is_file() else []
-    d = date.fromisoformat(days[-1]) + timedelta(days=1) if days else upto - timedelta(days=30)
-    while d <= upto:
-        if d.weekday() < 5:
-            days.append(d.isoformat())
-        d += timedelta(days=1)
-    return [x for x in days if x <= upto.isoformat()]
+    """Trading days <= ``upto``, or [] when no calendar covers ``upto``.
+
+    The future calendar is independent of how far the data has been updated;
+    the data calendar only counts while it already reaches ``upto``.
+    """
+    day = upto.isoformat()
+    for name in ("day_future.txt", "day.txt"):
+        f = provider / "calendars" / name
+        if f.is_file():
+            days = f.read_text(encoding="utf-8").split()
+            if days and days[-1] >= day:
+                return [d for d in days if d <= day]
+    return []
 
 
 def _hhmm(now: datetime) -> str:
@@ -98,7 +98,9 @@ def check_freshness(
     log_dir: Path | None = None,
     audit_days: int = 3,
     daily_start_hhmm: str = "2030",
-    daily_grace_hhmm: str = "2230",
+    daily_grace_hhmm: str | None = None,
+    data_deadline_hhmm: str = "2130",
+    allowed_lag_sessions: int | None = None,
     is_running=_daily_running,
 ) -> dict[str, Any]:
     now = now or datetime.now()
@@ -108,17 +110,29 @@ def check_freshness(
     status_file = status_file or root / ".qlib" / "update_state" / "data_update_status.json"
     log_dir = log_dir or root / "apps" / "studio" / "logs"
     checks: list[dict[str, Any]] = []
+    conf = (cfg.get("ops") or {}).get("freshness") or {}
+    daily_grace_hhmm = daily_grace_hhmm or str(conf.get("daily_grace") or "2130")
+    data_deadline_hhmm = str(conf.get("data_deadline") or data_deadline_hhmm)
+    lag_ok = int(conf.get("allowed_lag_sessions", 1) if allowed_lag_sessions is None else allowed_lag_sessions)
 
     cal = read_calendar(provider) if (provider / "calendars" / "day.txt").is_file() else []
     cal_end = cal[-1] if cal else None
     exp = expected_sessions(provider, now)
+    known = exp["target"] is not None
+    if not known:
+        checks.append(_check("calendar", False, "unknown: no trading calendar covers today; target day undetermined"))
     if not cal_end:
         checks.append(_check("data_fresh", False, f"provider calendar missing: {provider}"))
-    elif exp["floor"] and cal_end < exp["floor"]:
-        checks.append(_check("data_fresh", False, f"calendar_end={cal_end} < floor={exp['floor']} (target {exp['target']})"))
-    else:
-        lag = "" if cal_end >= (exp["target"] or "") else f" (one session behind target {exp['target']})"
-        checks.append(_check("data_fresh", True, f"calendar_end={cal_end}{lag}"))
+    elif known:
+        due = daily_run_day(provider, now, grace_hhmm=data_deadline_hhmm)
+        days = [d for d in trading_days(provider, now.date()) if due and d <= due]
+        need = days[-1 - lag_ok] if len(days) > lag_ok else None
+        if need and cal_end < need:
+            checks.append(_check("data_fresh", False,
+                                 f"calendar_end={cal_end} < floor={need} (target {exp['target']})"))
+        else:
+            lag = "" if cal_end >= (exp["target"] or "") else f" (one session behind target {exp['target']})"
+            checks.append(_check("data_fresh", True, f"calendar_end={cal_end}{lag}"))
 
     if cal_end:
         rep = audit_provider(provider, days=audit_days, holdings=())
@@ -158,6 +172,11 @@ def check_freshness(
         ))
     else:
         checks.append(_check("signal_matches_data", True, f"asof={asof} published_at={meta.get('published_at')}"))
+    if asof and known and exp["floor"] and str(asof) < exp["floor"]:
+        checks.append(_check("signal_fresh", False, f"signal asof={asof} older than {exp['floor']}"))
+    elif asof and pub.get("data_version") and cal_end and not str(pub["data_version"]).endswith(f"@{cal_end}"):
+        checks.append(_check("signal_data_version", False,
+                             f"release data_version={pub['data_version']} != calendar_end={cal_end}"))
     if asof:
         mode = (meta.get("fitted_state") or {}).get("mode")
         checks.append(_check(
@@ -202,6 +221,21 @@ def check_freshness(
                 if marker in text:
                     checks.append(_check(name, False, f"{logs[-1].name}: {marker}", severity="warn"))
 
+    if run_day:
+        from app.services.production import ops_state
+
+        d = ops_state.peek_dir(cfg)
+        res = ops_state.read(d / "results" / "daily.json")
+        if res and str(res.get("at") or "") >= f"{run_day} {daily_start_hhmm[:2]}:{daily_start_hhmm[2:]}":
+            fails = [f["stage"] for f in res.get("failures") or []]
+            checks.append(_check("daily_receipt", bool(res.get("core_ok")),
+                                 f"release={res.get('release_id')} failed={','.join(fails) or '-'}",
+                                 severity="fail"))
+            if res.get("core_ok") and fails:
+                checks.append(_check("daily_stages", False, ",".join(fails), severity="warn"))
+        elif (d / "results" / "daily.json").parent.is_dir() and not is_running():
+            checks.append(_check("daily_receipt", False, f"no daily result since {run_day} {daily_start_hhmm}"))
+
     worst = "fail" if any(c["severity"] == "fail" for c in checks) else (
         "warn" if any(c["severity"] == "warn" for c in checks) else "ok"
     )
@@ -212,6 +246,7 @@ def check_freshness(
         "expected": {**exp, "daily_run_day": run_day},
         "calendar_end": cal_end,
         "signal_asof": asof,
+        "release_id": pub.get("release_id"),
         "checks": checks,
     }
 
@@ -238,4 +273,36 @@ def persist_report(report: dict[str, Any], state_dir: Path) -> Path:
     if not report["ok"]:
         with (state_dir / "alerts.log").open("a", encoding="utf-8") as f:
             f.write(json.dumps({k: report[k] for k in ("checked_at", "status", "checks")}, ensure_ascii=False) + "\n")
+    return out
+
+
+ALERT_WARNINGS = {"evolve_fallback_qrun", "evolve_degraded"}
+
+
+def notify(report: dict[str, Any], state_dir: Path, *, send=None) -> list[dict[str, Any]]:
+    """One deduplicated alert per failing check and one recovery when it clears."""
+    from app.services.production import alerts
+
+    exp = report["expected"]
+    target = exp.get("daily_run_day") or exp.get("target") or report["checked_at"][:10]
+    out = []
+    seen = set()
+    for c in report["checks"]:
+        stage = f"freshness.{c['name']}"
+        seen.add(stage)
+        if c["severity"] == "fail" or (not c["ok"] and c["name"] in ALERT_WARNINGS):
+            reason = "unknown_calendar" if c["name"] == "calendar" else c["severity"]
+            out.append(alerts.raise_alert(state_dir, target=target, stage=stage, reason=reason,
+                                          detail=c["detail"], send=send))
+        elif c["ok"]:
+            res = alerts.resolve(state_dir, stage, send=send)
+            if res["action"] != "none":
+                out.append(res)
+    # Checks that only appear on failure clear when absent.
+    for name in ("evolve_fallback_qrun", "evolve_degraded", "signal_fresh", "signal_data_version", "calendar"):
+        stage = f"freshness.{name}"
+        if stage not in seen and exp.get("target"):
+            res = alerts.resolve(state_dir, stage, send=send)
+            if res["action"] != "none":
+                out.append(res)
     return out

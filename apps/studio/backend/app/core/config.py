@@ -40,8 +40,8 @@ RDAGENT_OUTPUT_DIR = STORAGE_DIR / "rdagent_outputs"
 RDAGENT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Keep market data on the /data volume (not the system disk home).
-DEFAULT_QLIB_DATA_PATH = str(QLIB_REPO_ROOT / "qlib_data" / "cn_data")
-DEFAULT_MLFLOW_DIR = QLIB_REPO_ROOT / "examples" / "mlruns"
+DEFAULT_QLIB_DATA_PATH = os.environ.get("QLIB_STUDIO_DEFAULT_DATA_PATH") or str(QLIB_REPO_ROOT / "qlib_data" / "cn_data")
+DEFAULT_MLFLOW_DIR = Path(os.environ.get("QLIB_STUDIO_DEFAULT_MLFLOW_DIR") or QLIB_REPO_ROOT / "examples" / "mlruns")
 DEFAULT_SAFE_WORKING_DIR = str(QLIB_REPO_ROOT / "examples")
 
 

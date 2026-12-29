@@ -15,6 +15,8 @@ from app.schemas.portfolio import (
 from app.services.industry_service import refresh_industry_map
 from app.services.notify_service import send_rebalance_webhook
 from app.services.rebalance_service import (
+    LedgerConflict,
+    cached_dashboard,
     config_to_dict,
     delete_position,
     execute_rebalance_orders,
@@ -31,9 +33,10 @@ router = APIRouter(prefix="/portfolio", tags=["portfolio"])
 @router.get("/dashboard")
 def portfolio_dashboard(
     live_check: bool = Query(default=False, description="Run 14:45 live limit-up/down quote verification"),
+    refresh: bool = Query(default=False, description="Recompute and replace the cached view"),
     db: Session = Depends(get_db),
 ):
-    return get_portfolio_dashboard(db, live_check=live_check)
+    return cached_dashboard(db, live_check=live_check, refresh=refresh)
 
 
 @router.put("/config")
@@ -87,7 +90,12 @@ def portfolio_execute(
             [o.model_dump() for o in payload.orders],
             trade_date=payload.trade_date,
             signal_asof=payload.signal_asof,
+            source=payload.source,
+            idempotency_key=payload.idempotency_key,
+            release_id=payload.release_id,
         )
+    except LedgerConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -113,7 +121,10 @@ def portfolio_record_snapshot(
     snap_date: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    return record_daily_nav_snapshot(db, snap_date=snap_date)
+    res = record_daily_nav_snapshot(db, snap_date=snap_date)
+    if not res.get("ok"):
+        raise HTTPException(status_code=409, detail=str(res.get("message") or res.get("reason")))
+    return res
 
 
 @router.post("/notify")

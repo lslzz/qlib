@@ -1,6 +1,6 @@
 """Production weekly TopkDropout portfolio & rebalance engine.
 
-Implements the empirically verified 475-day strategy discipline:
+Strategy discipline:
 - Weekly TopkDropout (default Friday 14:45 check / 14:50 execution)
 - 3 presets: top5 (drop2, L2<=2), top10 (drop3, L2<=2, default), top15 (drop4, L2<=3)
 - Causal 4-tier market regime exposure (95% / 70% / 45% / 30%)
@@ -11,8 +11,10 @@ Implements the empirically verified 475-day strategy discipline:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import threading
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -29,6 +31,7 @@ from app.db.models import (
     PortfolioPosition,
     PortfolioTrade,
 )
+from app.services.order_rules import commission, settle
 from app.services.event_risk import screen_events_batch
 from app.services.fundamental_risk import screen_fundamentals_batch
 from app.services.industry_service import (
@@ -37,6 +40,7 @@ from app.services.industry_service import (
     normalize_instrument,
 )
 from app.services.leader_service import (
+    forget_quotes,
     _board_label,
     _fetch_sina_quotes_many,
     _is_main_board,
@@ -45,8 +49,7 @@ from app.services.production.config import load_pipeline_config
 from app.services.production.publication import current_signal_paths
 
 DEFAULT_ACCOUNT = "default"
-BUY_FEE_RATE = 0.0003   # 0.03% brokerage (min 5 RMB when applied)
-SELL_FEE_RATE = 0.0013  # 0.03% brokerage + 0.05%~0.10% stamp duty & slippage budget
+QUOTE_MAX_AGE_S = 600
 LIMIT_UP_THRESHOLD = 0.095
 LIMIT_DOWN_THRESHOLD = -0.095
 HIGH_CHASE_THRESHOLD = 0.070
@@ -56,43 +59,74 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
     "top5": {
         "id": "top5",
         "label": "极简 5 只",
-        "tagline": "小资金高效档（5~20万）",
+        "tagline": "参数模板 · 集中持仓",
         "topk": 5,
         "n_drop": 2,
         "max_per_l2": 2,
         "rebalance_weekday": 4,
-        "backtest_ref": {
-            "regime_on": {"ann": 0.090, "mdd": -0.206, "calmar": 0.44, "sharpe": 0.61},
-            "full_invest": {"ann": 0.069, "mdd": -0.353, "calmar": 0.19, "sharpe": 0.37},
-        },
     },
     "top10": {
         "id": "top10",
         "label": "黄金 10 只",
-        "tagline": "主力平衡档（推荐 · 20~100万）",
+        "tagline": "参数模板 · 默认档",
         "topk": 10,
         "n_drop": 3,
         "max_per_l2": 2,
         "rebalance_weekday": 4,
-        "backtest_ref": {
-            "regime_on": {"ann": 0.103, "mdd": -0.108, "calmar": 0.95, "sharpe": 0.78},
-            "full_invest": {"ann": 0.139, "mdd": -0.281, "calmar": 0.49, "sharpe": 0.61},
-        },
     },
     "top15": {
         "id": "top15",
         "label": "稳健 15 只",
-        "tagline": "低回撤进阶档（50万+）",
+        "tagline": "参数模板 · 分散持仓",
         "topk": 15,
         "n_drop": 4,
         "max_per_l2": 3,
         "rebalance_weekday": 4,
-        "backtest_ref": {
-            "regime_on": {"ann": 0.097, "mdd": -0.102, "calmar": 0.96, "sharpe": 0.83},
-            "full_invest": {"ann": 0.138, "mdd": -0.219, "calmar": 0.63, "sharpe": 0.69},
-        },
     },
 }
+
+def presets_with_evidence() -> list[dict[str, Any]]:
+    """Presets, each tied to a matching replay report or labelled as a bare template."""
+    report: dict[str, Any] = {}
+    try:
+        from app.services.production.weekly_replay import PROTOCOL
+
+        from app.services.production.research_store import locate
+
+        f = locate(load_pipeline_config(), "state_dir", "last_weekly_replay.json")
+        report = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
+        if not (report.get("ok") and report.get("protocol") == PROTOCOL):
+            report = {}
+    except Exception:
+        report = {}
+
+    def ref(run: dict[str, Any]) -> dict[str, Any]:
+        ann, mdd = run["annualized_return"], run["max_drawdown"]
+        return {"ann": ann, "mdd": mdd, "calmar": round(ann / abs(mdd), 2) if mdd else None,
+                "fees": run.get("total_fees"), "net_return": run.get("total_return"),
+                "n_filled": run.get("n_filled")}
+
+    out = []
+    for p in STRATEGY_PRESETS.values():
+        item = {**p, "backtest_ref": None, "evidence": None}
+        params = report.get("params") or {}
+        runs = report.get("runs") or {}
+        if (report and all(params.get(k) == p[k] for k in ("topk", "n_drop", "max_per_l2", "rebalance_weekday"))
+                and {"dynamic", "frozen"} <= set(runs)):
+            sig = report.get("signal") or {}
+            dyn = runs["dynamic"]
+            item["backtest_ref"] = {"regime_on": ref(dyn), "full_invest": ref(runs["frozen"])}
+            item["evidence"] = {
+                "report_id": f"{report['protocol']}@{report.get('finished_at')}",
+                "kind": sig.get("kind"), "release_id": sig.get("release_id"),
+                "window": [dyn.get("start"), dyn.get("end")], "n_rebalances": dyn.get("n_rebalances"),
+                "execution_model": (report.get("execution_model") or {}).get("kind"),
+                "forward_dates": sig.get("forward_dates"), "replay_dates": sig.get("replay_dates"),
+                "use_inverse_vol": params.get("use_inverse_vol"),
+            }
+        out.append(item)
+    return out
+
 
 _SIGNAL_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "asof": None, "rows": []}
 _REGIME_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -164,9 +198,25 @@ REGIME_BREADTH_SAMPLE = 300
 
 def load_latest_signal_rankings() -> tuple[str | None, list[dict[str, Any]]]:
     """Load latest main-board cross-section sorted descending by model score."""
+    _, asof, rows = load_signal_snapshot()
+    return asof, rows
+
+
+def load_signal_snapshot(release_id: str | None = None) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+    """(release_id, asof, ranking) of one release, the current one by default."""
     cfg = load_pipeline_config()
-    cur = current_signal_paths(cfg)
-    pred_latest, pred_tradeable = cur["pred"], cur["tradeable"]
+    if release_id:
+        from app.services.production.publication import OFFICIAL, OFFICIAL_TRADEABLE, open_release
+
+        d = open_release(cfg, release_id).path
+        cur = {"release_id": release_id, "pred": d / OFFICIAL, "tradeable": d / OFFICIAL_TRADEABLE}
+    else:
+        cur = current_signal_paths(cfg)
+    asof, rows = _rankings_from(cur["pred"], cur["tradeable"])
+    return cur["release_id"], asof, rows
+
+
+def _rankings_from(pred_latest: Path, pred_tradeable: Path) -> tuple[str | None, list[dict[str, Any]]]:
     target = pred_tradeable if pred_tradeable.exists() else pred_latest
     if not target.exists():
         return None, []
@@ -333,7 +383,7 @@ def load_vol_20d(instruments: list[str], asof: str | None) -> dict[str, float]:
     unique_insts = sorted({normalize_instrument(x) for x in instruments if x})
     if not unique_insts:
         return {}
-    cache_key = f"{asof or 'latest'}:{','.join(unique_insts[:10])}:{len(unique_insts)}"
+    cache_key = f"{asof or 'latest'}:{hashlib.sha1(','.join(unique_insts).encode()).hexdigest()}"
     now = time.time()
     hit = _VOL_CACHE.get(cache_key)
     if hit and now - hit[0] < 600:
@@ -363,11 +413,11 @@ def load_vol_20d(instruments: list[str], asof: str | None) -> dict[str, float]:
     return vols
 
 
-def _load_fallback_qlib_prices(instruments: list[str], asof: str | None) -> dict[str, float]:
-    """Fallback price lookup from Qlib ($close / $factor) if Sina is offline."""
-    prices: dict[str, float] = {}
+def _load_reference_prices(instruments: list[str], asof: str | None) -> dict[str, dict[str, Any]]:
+    """Unadjusted daily closes from Qlib, usable only as reference marks."""
+    out: dict[str, dict[str, Any]] = {}
     if not instruments:
-        return prices
+        return out
     try:
         _ensure_qlib()
         from qlib.data import D
@@ -377,20 +427,78 @@ def _load_fallback_qlib_prices(instruments: list[str], asof: str | None) -> dict
         df = D.features(instruments, ["$close", "$factor"], start_time=start, end_time=end, freq="day")
         if df is not None and not df.empty:
             for inst, grp in df.groupby(level=0):
-                g = grp.dropna(subset=["$close"]).sort_index()
+                g = grp.droplevel(0).dropna(subset=["$close"]).sort_index()
                 if g.empty:
                     continue
-                close = float(g["$close"].iloc[-1])
-                factor = float(g["$factor"].iloc[-1]) if pd.notna(g["$factor"].iloc[-1]) else 1.0
-                if factor <= 0:
-                    factor = 1.0
-                # If factor < 0.99, close/factor approximates raw price
-                raw_p = close / factor if factor < 0.99 else close
+                close, factor = float(g["$close"].iloc[-1]), g["$factor"].iloc[-1]
+                if pd.isna(factor) or not float(factor) > 0:
+                    continue
+                raw_p = close / float(factor)
                 if math.isfinite(raw_p) and raw_p > 0:
-                    prices[normalize_instrument(str(inst))] = round(raw_p, 2)
+                    out[normalize_instrument(str(inst))] = {
+                        "price": round(raw_p, 2), "time": str(pd.Timestamp(g.index[-1]).date())}
     except Exception:
         pass
-    return prices
+    return out
+
+
+def _now() -> datetime:
+    return datetime.now()
+
+
+def _session_days() -> list[str]:
+    d = Path(DEFAULT_QLIB_DATA_PATH) / "calendars"
+    days: set[str] = set()
+    for name in ("day.txt", "day_future.txt"):
+        f = d / name
+        if f.is_file():
+            days.update(f.read_text(encoding="utf-8").split())
+    return sorted(days)
+
+
+def latest_open_session(now: datetime | None = None) -> str | None:
+    """Most recent trading session that has opened."""
+    stamp = (now or _now()).strftime("%Y-%m-%d %H:%M:%S")
+    opened = [d for d in _session_days() if f"{d} 09:15:00" <= stamp]
+    return opened[-1] if opened else None
+
+
+def classify_quote(q: dict[str, Any] | None, *, session: str | None, now: datetime | None = None) -> dict[str, Any]:
+    """Decide whether a live quote can stand as a simulated fill price."""
+    q = q or {}
+    now = now or _now()
+    px = float(q.get("close") or 0.0)
+    out = {"executable": False, "price": px if px > 0 else None, "price_source": "sina_quote" if px > 0 else None,
+           "price_time": q.get("quote_time"), "reason": None}
+    if not (math.isfinite(px) and px > 0):
+        return {**out, "price": None, "reason": "无有效报价"}
+    try:
+        t = datetime.strptime(str(q.get("quote_time") or ""), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return {**out, "reason": "报价缺少时间"}
+    if session is None or t.strftime("%Y-%m-%d") != session:
+        return {**out, "reason": f"报价过期（{t:%Y-%m-%d}）"}
+    if (t - now).total_seconds() > 120:
+        return {**out, "reason": "报价时间异常"}
+    hm = now.strftime("%H:%M")
+    trading = now.strftime("%Y-%m-%d") == session and (("09:40" <= hm <= "11:30") or ("13:10" <= hm <= "15:00"))
+    if trading and (now - t).total_seconds() > QUOTE_MAX_AGE_S:
+        return {**out, "reason": "盘中报价长时间未更新"}
+    # After the close the last quote must come from the closing minutes.
+    for floor, moment in (("11:40", "11:20"), ("15:10", "14:50")):
+        if (now.strftime("%Y-%m-%d") > session or hm >= floor) and t.strftime("%H:%M") < moment:
+            return {**out, "reason": "报价未更新至收盘"}
+    return {**out, "executable": True}
+
+
+def executable_quotes(instruments: list[str], *, fresh: bool = False
+                      ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    if fresh:
+        forget_quotes(instruments)
+    quotes = _fetch_sina_quotes_many(instruments) if instruments else {}
+    now = _now()
+    session = latest_open_session(now)
+    return quotes, {i: classify_quote(quotes.get(i), session=session, now=now) for i in instruments}
 
 
 def _load_shadow_curves() -> dict[str, Any]:
@@ -401,19 +509,18 @@ def _load_shadow_curves() -> dict[str, Any]:
 
     out: dict[str, Any] = {"available": False, "curves": [], "summary": {}}
     try:
-        cfg = load_pipeline_config()
-        state_dir = Path(cfg["paths"]["state_dir"])
-        report_dir = Path(cfg["paths"]["report_dir"])
+        from app.services.production.research_store import locate
 
+        cfg = load_pipeline_config()
         # Prefer production portfolio report_normal.pkl if present
-        pdir = report_dir / "portfolio_topk_dropout"
+        pdir = locate(cfg, "report_dir", "portfolio_topk_dropout")
         pkl_candidates = [
             pdir / "report_normal.pkl",
             pdir / "report_normal_1day.pkl",
         ]
         summary_file = pdir / "summary.json"
         if not summary_file.exists():
-            summary_file = state_dir / "last_topk_dropout.json"
+            summary_file = locate(cfg, "state_dir", "last_topk_dropout.json")
         if summary_file.exists():
             try:
                 out["summary"] = json.loads(summary_file.read_text(encoding="utf-8"))
@@ -452,6 +559,22 @@ def _load_shadow_curves() -> dict[str, Any]:
                     )
                 out["available"] = True
                 out["curves"] = curves
+                summ = out["summary"] if isinstance(out["summary"], dict) else {}
+                sig = summ.get("signal") if isinstance(summ.get("signal"), dict) else {}
+                ex = summ.get("execution") if isinstance(summ.get("execution"), dict) else {}
+                r, c = ret.iloc[-252:].iloc[1:], cost.iloc[-252:].iloc[1:]
+                out["disclosure"] = {
+                    "kind": sig.get("kind") or "legacy_unverified",
+                    "release_id": sig.get("release_id"),
+                    "forward_dates": sig.get("forward_dates"),
+                    "replay_dates": sig.get("replay_dates"),
+                    "n_days": len(r),
+                    "gross_return": round(float((1.0 + r).prod() - 1.0), 6),
+                    "net_return": round(float((1.0 + (r - c)).prod() - 1.0), 6),
+                    "cost_rate_sum": round(float(c.sum()), 6),
+                    "deal_price": ex.get("deal_price"),
+                    "finished_at": summ.get("finished_at"),
+                }
                 break
     except Exception:
         pass
@@ -532,8 +655,18 @@ def build_rebalance_plan(
     signal_asof: str | None = None,
     today: date | None = None,
     rebalance_weekday: int = 4,
+    pricing: dict[str, dict[str, Any]] | None = None,
+    reference_times: dict[str, str] | None = None,
+    require_executable: bool = True,
+    preview: bool = False,
 ) -> dict[str, Any]:
-    """Build actionable weekly TopkDropout sell/buy/hold instructions."""
+    """Build actionable weekly TopkDropout sell/buy/hold instructions.
+
+    ``pricing`` decides whether each instrument has an executable quote; with
+    ``require_executable`` orders priced only by reference are withheld.
+    """
+    reference_times = reference_times or {}
+
     fallback_prices = fallback_prices or {}
     today = today or date.today()
     rank_by_inst = {r["instrument"]: r for r in ranked_rows}
@@ -549,6 +682,26 @@ def build_rebalance_plan(
         if price <= 0.0:
             price = float(fallback_prices.get(inst) or 0.0)
         return name, price, chg_f, is_suspended
+
+    def _provenance(inst: str, price: float) -> dict[str, Any]:
+        q = quotes.get(inst) or {}
+        info = (pricing or {}).get(inst)
+        if info is not None and info.get("price"):
+            return {"executable": bool(info["executable"]), "price_source": info["price_source"],
+                    "price_time": info["price_time"], "price_note": info["reason"]}
+        if info is None and float(q.get("close") or 0.0) > 0:
+            return {"executable": True, "price_source": "quote", "price_time": q.get("ts"),
+                    "price_note": None}
+        if fallback_prices.get(inst):
+            return {"executable": False, "price_source": "qlib_close", "price_time": reference_times.get(inst),
+                    "price_note": "仅有日线参考收盘价"}
+        if price > 0:
+            return {"executable": False, "price_source": "avg_cost", "price_time": None,
+                    "price_note": "无行情，以成本占位"}
+        return {"executable": False, "price_source": None, "price_time": None, "price_note": "无行情"}
+
+    def _blocked(inst: str) -> bool:
+        return require_executable and not _provenance(inst, 1.0)["executable"]
 
     # 1. Enrich current positions and compute total equity
     active_pos: list[dict[str, Any]] = []
@@ -582,17 +735,14 @@ def build_rebalance_plan(
                 "rank": rk["rank"] if rk else None,
                 "percentile": rk["percentile"] if rk else None,
                 "suspended": suspended,
+                **_provenance(inst, price),
                 "limit_down": bool(
                     live_check and ((chg is not None and chg <= LIMIT_DOWN_THRESHOLD) or suspended)
                 ),
             }
         )
 
-    if active_pos:
-        total_equity = float(cash_balance) + pos_market_value
-    else:
-        # Empty account: anchor total_equity on cash_balance or total_capital
-        total_equity = float(cash_balance) if cash_balance > 0 else float(total_capital)
+    total_equity = float(cash_balance) + pos_market_value
 
     invest_budget = max(0.0, total_equity * float(target_exposure))
 
@@ -645,6 +795,9 @@ def build_rebalance_plan(
             if pos["instrument"] in marked_exit:
                 if pos["limit_down"]:
                     pos["_lock_reason"] = "停牌/跌停受限（<=-9.5%），暂无法卖出继续持有"
+                    keep_list.append(pos)
+                elif require_executable and not pos["executable"]:
+                    pos["_lock_reason"] = f"{pos['price_note'] or '无可成交报价'}，暂不生成卖出单"
                     keep_list.append(pos)
                 else:
                     exit_candidates.append(pos)
@@ -713,6 +866,17 @@ def build_rebalance_plan(
             continue
 
         if price <= 0.0:
+            if len(skipped_candidates) < 40:
+                skipped_candidates.append({"instrument": inst, "name": q_name, "rank": row["rank"], "l2": l2,
+                                           "reason": "无行情，暂无法生成买入单", "tag": "NO_EXECUTABLE_PRICE"})
+            continue
+
+        if _blocked(inst):
+            if len(skipped_candidates) < 40:
+                info = _provenance(inst, price)
+                skipped_candidates.append({"instrument": inst, "name": q_name, "rank": row["rank"], "l2": l2,
+                                           "reason": f"{info['price_note'] or '无可成交报价'}，仅供参考",
+                                           "tag": "NO_EXECUTABLE_PRICE"})
             continue
 
         limit_status = "OK"
@@ -761,7 +925,8 @@ def build_rebalance_plan(
     # Full exits
     for pos in exit_candidates:
         amt = pos["shares"] * pos["price"]
-        fee = max(5.0, amt * SELL_FEE_RATE) if amt > 0 else 0.0
+        amt = round(amt, 2)
+        fee = commission("SELL", amt) if amt > 0 else 0.0
         est_sell_proceeds += amt
         est_fees += fee
         pnl_pct = ((pos["price"] / pos["avg_cost"]) - 1.0) if pos["avg_cost"] > 0 else None
@@ -800,10 +965,12 @@ def build_rebalance_plan(
         cur_weight = (pos["market_value"] / total_equity) if total_equity > 0 else 0.0
 
         # Trim if overweight by >25% AND amount >= MIN_TRADE_AMOUNT AND not limit-down
-        if delta_shares <= -100 and delta_amt >= MIN_TRADE_AMOUNT and not pos["limit_down"] and abs(delta_shares) >= pos["shares"] * 0.25:
+        tradable = pos["executable"] or not require_executable
+        can_add = tradable and not (live_check and (pos["suspended"] or (pos["change"] or 0) >= LIMIT_UP_THRESHOLD))
+        if tradable and delta_shares <= -100 and delta_amt >= MIN_TRADE_AMOUNT and not pos["limit_down"] and abs(delta_shares) >= pos["shares"] * 0.25:
             trim_shares = abs(delta_shares)
-            amt = trim_shares * pos["price"]
-            fee = max(5.0, amt * SELL_FEE_RATE)
+            amt = round(trim_shares * pos["price"], 2)
+            fee = commission("SELL", amt)
             est_sell_proceeds += amt
             est_fees += fee
             sells.append(
@@ -828,11 +995,8 @@ def build_rebalance_plan(
                     "reason": f"市况仓位降至 {target_exposure*100:.0f}%，按权重减仓至目标股数",
                 }
             )
-        elif delta_shares >= 100 and delta_amt >= MIN_TRADE_AMOUNT and abs(delta_shares) >= max(pos["shares"] * 0.30, 100):
+        elif can_add and delta_shares >= 100 and delta_amt >= MIN_TRADE_AMOUNT and abs(delta_shares) >= max(pos["shares"] * 0.30, 100):
             add_amt = delta_shares * pos["price"]
-            fee = max(5.0, add_amt * BUY_FEE_RATE)
-            est_buy_cost += add_amt
-            est_fees += fee
             buys.append(
                 {
                     "action": "ADD",
@@ -878,23 +1042,33 @@ def build_rebalance_plan(
                 "target_weight": round(w * target_exposure, 4),
                 "limit_status": "LIMIT_DOWN_LOCKED" if pos["limit_down"] else "OK",
                 "note": pos.get("_lock_reason", "排名保持安全区，继续持有"),
+                "exit_blocked": bool(pos.get("_lock_reason")),
             }
         )
 
     # New entries
-    available_cash = float(cash_balance) + est_sell_proceeds - est_fees - est_buy_cost
-    # If account was completely empty and cash_balance==0, use total_capital
-    if not active_pos and cash_balance <= 0:
-        available_cash = float(total_capital)
+    available_cash = round(float(cash_balance) + est_sell_proceeds - est_fees, 2)
+    additions, buys = buys, []
+    for add in additions:
+        fill = settle("BUY", add["order_shares"], add["price"], cash=available_cash, held=0, clip=True)
+        if fill is None:
+            continue
+        add.update(order_shares=fill.shares, target_shares=add["current_shares"] + fill.shares,
+                   est_amount=fill.amount)
+        available_cash = fill.cash_after
+        est_buy_cost += fill.amount
+        est_fees += fill.fee
+        buys.append(add)
 
     for entry in new_entries:
         inst = entry["instrument"]
         w = weights.get(inst, 0.0)
         target_amt = invest_budget * w
-        # Never exceed remaining cash budget
-        alloc_amt = min(target_amt, max(0.0, available_cash))
-        lot_shares = int(math.floor(alloc_amt / max(entry["price"], 1e-6) / 100.0)) * 100
-        if lot_shares < 100:
+        # Never exceed remaining cash budget, commission included
+        want = int(math.floor(target_amt / max(entry["price"], 1e-6) / 100.0)) * 100
+        fill = settle("BUY", want, entry["price"], cash=available_cash, held=0, clip=True) if want >= 100 else None
+        lot_shares = fill.shares if fill else 0
+        if fill is None:
             # Record why it couldn't fit a 100-share lot (e.g. high-priced stock on small capital)
             skipped_candidates.append(
                 {
@@ -907,11 +1081,10 @@ def build_rebalance_plan(
                 }
             )
             continue
-        amt = lot_shares * entry["price"]
-        fee = max(5.0, amt * BUY_FEE_RATE)
-        available_cash -= amt + fee
+        amt = fill.amount
+        available_cash = fill.cash_after
         est_buy_cost += amt
-        est_fees += fee
+        est_fees += fill.fee
         buys.append(
             {
                 "action": "ENTER",
@@ -935,6 +1108,14 @@ def build_rebalance_plan(
                 "reason": f"周频 Top{topk} 新进（排名 #{entry['rank']} · Top {100 - entry['percentile']:.1f}%）",
             }
         )
+
+    prov = {p["instrument"]: p for p in active_pos}
+    keys = ("executable", "price_source", "price_time", "price_note")
+    for o in sells + buys + holds:
+        src = prov.get(o["instrument"]) or _provenance(o["instrument"], o["price"])
+        o.update({k: src[k] for k in keys})
+        if "action" in o:
+            o["est_fee"] = commission("SELL" if o["action"] in ("EXIT", "TRIM") else "BUY", o["est_amount"])
 
     # 6. Industry breakdown of target portfolio (kept + newly bought)
     ind_agg: dict[str, dict[str, Any]] = {}
@@ -1002,13 +1183,10 @@ def build_rebalance_plan(
             "est_sell_proceeds": round(est_sell_proceeds, 2),
             "est_buy_cost": round(est_buy_cost, 2),
             "est_fees": round(est_fees, 2),
-            "post_cash_balance": round(
-                (float(cash_balance) if (active_pos or cash_balance > 0) else float(total_capital))
-                + est_sell_proceeds
-                - est_buy_cost
-                - est_fees,
-                2,
-            ),
+            "post_cash_balance": round(float(cash_balance) + est_sell_proceeds - est_buy_cost - est_fees, 2),
+            "valuation": "reference" if any(not p["executable"] for p in active_pos) else "live",
+            "reference_priced": [p["instrument"] for p in active_pos if not p["executable"]],
+            "preview": preview,
             "position_count": len(active_pos),
             "target_count": len(holds) + sum(1 for b in buys if b["action"] == "ENTER"),
         },
@@ -1024,12 +1202,31 @@ def build_rebalance_plan(
 # Persistent Ledger CRUD & High-Level Service Functions
 # ---------------------------------------------------------------------------
 
+class LedgerConflict(RuntimeError):
+    pass
+
+
+_LEDGER_LOCK = threading.RLock()
+
+
+def get_config(db: Session, account_key: str = DEFAULT_ACCOUNT) -> PortfolioConfig | None:
+    return db.query(PortfolioConfig).filter(PortfolioConfig.account_key == account_key).first()
+
+
 def get_or_create_config(db: Session, account_key: str = DEFAULT_ACCOUNT) -> PortfolioConfig:
-    cfg = db.query(PortfolioConfig).filter(PortfolioConfig.account_key == account_key).first()
+    cfg = get_config(db, account_key)
     if cfg:
         return cfg
+    cfg = _default_config(account_key)
+    db.add(cfg)
+    db.commit()
+    db.refresh(cfg)
+    return cfg
+
+
+def _default_config(account_key: str) -> PortfolioConfig:
     p = STRATEGY_PRESETS["top10"]
-    cfg = PortfolioConfig(
+    return PortfolioConfig(
         account_key=account_key,
         preset="top10",
         topk=p["topk"],
@@ -1041,10 +1238,6 @@ def get_or_create_config(db: Session, account_key: str = DEFAULT_ACCOUNT) -> Por
         use_inverse_vol=True,
         rebalance_weekday=p["rebalance_weekday"],
     )
-    db.add(cfg)
-    db.commit()
-    db.refresh(cfg)
-    return cfg
 
 
 def config_to_dict(cfg: PortfolioConfig) -> dict[str, Any]:
@@ -1060,6 +1253,7 @@ def config_to_dict(cfg: PortfolioConfig) -> dict[str, Any]:
         "use_inverse_vol": bool(cfg.use_inverse_vol),
         "rebalance_weekday": int(cfg.rebalance_weekday),
         "updated_at": cfg.updated_at.isoformat(timespec="seconds") if cfg.updated_at else None,
+        "initialized": cfg.id is not None,
     }
 
 
@@ -1092,7 +1286,9 @@ def update_portfolio_config(
             .filter(PortfolioPosition.account_key == account_key, PortfolioPosition.shares > 0)
             .count()
         )
-        if pos_count == 0 and updates.get("cash_balance") is None:
+        traded = db.query(PortfolioTrade).filter(PortfolioTrade.account_key == account_key).first() is not None
+        pristine = pos_count == 0 and not traded and abs(float(cfg.cash_balance) - float(cfg.total_capital)) < 0.01
+        if pristine and updates.get("cash_balance") is None:
             cfg.cash_balance = new_cap
         cfg.total_capital = new_cap
 
@@ -1135,6 +1331,7 @@ def upsert_position(
     ind = get_industry(inst, ind_map)
     resolved_name = (name or "").strip() or (ind_map.get(inst) or {}).get("name") or inst
     edate = entry_date.strip() or date.today().isoformat()
+    get_or_create_config(db, account_key)
 
     pos = (
         db.query(PortfolioPosition)
@@ -1199,6 +1396,94 @@ def delete_position(
     return deleted > 0
 
 
+def _release_id() -> str | None:
+    try:
+        from app.services.production.publication import current_release_id
+
+        return current_release_id(load_pipeline_config())
+    except Exception:
+        return None
+
+
+def _parse_stamp(value: str, fmt: str, field: str) -> datetime:
+    try:
+        return datetime.strptime(value, fmt)
+    except ValueError as e:
+        raise ValueError(f"{field} 格式无效: {value}") from e
+
+
+def _write_nav(db: Session, account_key: str, snap_date: str, cash: float, positions: list[Any],
+               marks: dict[str, float], **extra: Any) -> dict[str, Any]:
+    """Persist one NAV point; refuse to value any holding without a market mark."""
+    missing = [p.instrument for p in positions if not (marks.get(p.instrument) or 0) > 0]
+    if missing:
+        return {"ok": False, "reason": "unpriced_positions", "instruments": missing,
+                "message": f"以下持仓缺少行情，未记录净值: {', '.join(missing)}"}
+    mv = round(sum(p.shares * marks[p.instrument] for p in positions), 2)
+    cash = round(float(cash), 2)
+    total = round(cash + mv, 2)
+    snap = (db.query(PortfolioNavSnapshot)
+            .filter(PortfolioNavSnapshot.account_key == account_key, PortfolioNavSnapshot.snap_date == snap_date)
+            .first())
+    if snap is None:
+        snap = PortfolioNavSnapshot(account_key=account_key, snap_date=snap_date)
+        db.add(snap)
+    snap.total_equity, snap.cash_balance, snap.market_value = total, cash, mv
+    snap.position_count = len(positions)
+    for k, v in extra.items():
+        if v:
+            setattr(snap, k, float(v))
+    return {"ok": True, "snap_date": snap_date, "total_equity": total, "cash_balance": cash, "market_value": mv,
+            "position_count": len(positions)}
+
+
+def _marks(pricing: dict[str, dict[str, Any]], instruments: list[str]) -> dict[str, float]:
+    return {i: float(pricing[i]["price"]) for i in instruments if (pricing.get(i) or {}).get("executable")}
+
+
+def _trade_dict(t: PortfolioTrade) -> dict[str, Any]:
+    return {
+        "id": t.id, "trade_date": t.trade_date, "instrument": t.instrument, "name": t.name, "side": t.side,
+        "shares": t.shares, "price": round(float(t.price), 3), "amount": round(float(t.amount), 2),
+        "commission": round(float(t.commission), 2), "reason": t.reason, "signal_asof": t.signal_asof,
+        "source": t.source or "legacy_unknown", "price_source": t.price_source, "price_time": t.price_time,
+        "filled_at": t.filled_at, "fee_source": t.fee_source, "dedupe_key": t.dedupe_key,
+        "release_id": t.release_id,
+    }
+
+
+def _open_positions(db: Session, account_key: str) -> list[PortfolioPosition]:
+    return (db.query(PortfolioPosition)
+            .filter(PortfolioPosition.account_key == account_key, PortfolioPosition.shares > 0).all())
+
+
+def _normalize_order(raw: dict[str, Any], default_source: str) -> dict[str, Any]:
+    side = str(raw.get("side") or "").upper()
+    if side not in {"BUY", "SELL"}:
+        raise ValueError(f"Unsupported side: {side}")
+    inst = normalize_instrument(str(raw.get("instrument") or ""))
+    shares, price = int(raw.get("shares") or 0), float(raw.get("price") or 0.0)
+    if not inst or shares <= 0 or not math.isfinite(price) or price <= 0:
+        raise ValueError(f"{inst or '订单'} 的数量或价格无效")
+    source = raw.get("source") or default_source
+    if source not in {"manual", "simulated"}:
+        raise ValueError(f"Unsupported source: {source}")
+    if side == "BUY" and not _is_main_board(inst):
+        raise ValueError(f"{inst} 不是沪深主板股票")
+    fee = raw.get("commission")
+    filled_at = raw.get("filled_at")
+    if source == "simulated":
+        if fee is not None or filled_at:
+            raise ValueError("模拟成交的费用和时间由系统记录")
+        if side == "BUY" and shares % 100:
+            raise ValueError(f"{inst} 模拟买入须为 100 股整数倍")
+    elif fee is not None and (not math.isfinite(float(fee)) or float(fee) < 0):
+        raise ValueError("费用无效")
+    return {"instrument": inst, "side": side, "shares": shares, "price": price, "source": source,
+            "commission": None if fee is None else float(fee), "filled_at": filled_at or None,
+            "name": str(raw.get("name") or ""), "reason": str(raw.get("reason") or "")}
+
+
 def execute_rebalance_orders(
     db: Session,
     orders: list[dict[str, Any]],
@@ -1206,156 +1491,170 @@ def execute_rebalance_orders(
     trade_date: str | None = None,
     signal_asof: str | None = None,
     account_key: str = DEFAULT_ACCOUNT,
+    source: str = "simulated",
+    idempotency_key: str | None = None,
+    release_id: str | None = None,
 ) -> dict[str, Any]:
-    """Commit executed sell/buy orders to positions, cash_balance, trade ledger, and NAV snapshot."""
-    cfg = get_or_create_config(db, account_key)
-    ind_map, _ = load_industry_map(auto_refresh=False)
-    tdate = (trade_date or date.today().isoformat()).strip()
+    """Book one batch atomically under the shared cash and holding rules.
+
+    Simulated fills take the system's live quote and are clipped to cash and
+    holdings; manual fills keep the user's price and are rejected when they
+    break a rule.
+    """
+    rows = [_normalize_order(o, source) for o in orders]
+    if not rows:
+        raise ValueError("没有订单")
+    now = _now()
+    tdate = (trade_date or now.date().isoformat()).strip()
+    if _parse_stamp(tdate, "%Y-%m-%d", "trade_date").date() > now.date():
+        raise ValueError("trade_date 不能晚于今天")
     asof = (signal_asof or tdate).strip()
+    for o in rows:
+        if o["filled_at"]:
+            at = _parse_stamp(o["filled_at"], "%Y-%m-%d %H:%M:%S", "filled_at")
+            if at > now or at.strftime("%Y-%m-%d") != tdate:
+                raise ValueError(f"{o['instrument']} 成交时间须在 {tdate} 且不晚于当前")
+    ident = [tdate, asof, [{k: o[k] for k in ("instrument", "side", "shares", "price", "source", "commission",
+                                               "filled_at")} for o in rows]]
+    if release_id:
+        ident.append(release_id)
+    fingerprint = hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()
+    key = idempotency_key or (f"auto:{fingerprint[:40]}" if any(o["source"] == "simulated" for o in rows) else None)
 
-    # Execute SELL orders before BUY orders so proceeds fund buys
-    ordered = sorted(orders, key=lambda o: 0 if str(o.get("side", "")).upper() == "SELL" else 1)
-    executed: list[dict[str, Any]] = []
-    cash = float(cfg.cash_balance)
+    with _LEDGER_LOCK:
+        try:
+            cfg = get_config(db, account_key)
+            if cfg is None:
+                raise ValueError("账户尚未初始化，请先保存账户配置")
+            db.refresh(cfg)
+            if key:
+                prior = (db.query(PortfolioTrade)
+                         .filter(PortfolioTrade.account_key == account_key, PortfolioTrade.dedupe_key == key)
+                         .order_by(PortfolioTrade.id).all())
+                if prior:
+                    if any(t.request_hash != fingerprint for t in prior):
+                        raise LedgerConflict("该去重键已用于另一批订单")
+                    return {"ok": True, "duplicate": True, "dedupe_key": key, "executed_count": 0,
+                            "executed": [_trade_dict(t) for t in prior], "skipped": [],
+                            "cash_balance": round(float(cfg.cash_balance), 2), "total_equity": None,
+                            "position_count": len(_open_positions(db, account_key))}
+            release = _booked_release(release_id, simulated=any(o["source"] == "simulated" for o in rows))
+            return _book(db, cfg, rows, tdate=tdate, asof=asof, key=key, fingerprint=fingerprint, now=now,
+                         release=release)
+        except Exception:
+            db.rollback()
+            raise
 
-    for raw in ordered:
-        side = str(raw.get("side") or "").upper()
-        if side not in {"BUY", "SELL"}:
-            raise ValueError(f"Unsupported side: {side}")
-        inst = normalize_instrument(str(raw.get("instrument") or ""))
-        shares = int(raw.get("shares") or 0)
-        price = float(raw.get("price") or 0.0)
-        if not inst or shares <= 0 or price <= 0:
+
+def _booked_release(release_id: str | None, *, simulated: bool) -> str | None:
+    """Bind fills to the reviewed plan; simulated ones need that plan to still be current."""
+    cur = _release_id()
+    if not release_id or release_id == cur:
+        return cur
+    if simulated:
+        raise LedgerConflict("信号版本已更新，请重新计算后再记录模拟成交")
+    from app.services.production.publication import PublishError, open_release
+
+    if Path(release_id).name != release_id or release_id.startswith("."):
+        raise ValueError("无效的信号版本")
+    try:
+        return open_release(load_pipeline_config(), release_id).release_id
+    except PublishError as e:
+        raise ValueError(f"未知的信号版本：{release_id}") from e
+
+
+def _book(db: Session, cfg: PortfolioConfig, rows: list[dict[str, Any]], *, tdate: str, asof: str,
+          key: str | None, fingerprint: str, now: datetime, release: str | None) -> dict[str, Any]:
+    account_key = cfg.account_key
+    ind_map, _ = load_industry_map(auto_refresh=False)
+    held = {p.instrument: p for p in _open_positions(db, account_key)}
+    insts = list(dict.fromkeys([o["instrument"] for o in rows] + list(held)))
+    quotes, pricing = executable_quotes(insts, fresh=True)
+
+    for o in rows:
+        if o["source"] != "simulated":
             continue
+        info = pricing[o["instrument"]]
+        if not info["executable"]:
+            raise ValueError(f"{o['instrument']} 无法模拟成交：{info['reason']}")
+        if str(info["price_time"])[:10] != tdate:
+            raise ValueError(f"{o['instrument']} 报价日期 {str(info['price_time'])[:10]} 与成交日 {tdate} 不符")
+        chg = (quotes.get(o["instrument"]) or {}).get("change")
+        if chg is not None and math.isfinite(float(chg)):
+            if o["side"] == "BUY" and float(chg) >= LIMIT_UP_THRESHOLD:
+                raise ValueError(f"{o['instrument']} 涨停，无法模拟买入")
+            if o["side"] == "SELL" and float(chg) <= LIMIT_DOWN_THRESHOLD:
+                raise ValueError(f"{o['instrument']} 跌停，无法模拟卖出")
 
+    cash = round(float(cfg.cash_balance), 2)
+    trades: list[PortfolioTrade] = []
+    clipped: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    for o in sorted(rows, key=lambda x: 0 if x["side"] == "SELL" else 1):
+        inst, side, sim = o["instrument"], o["side"], o["source"] == "simulated"
+        pos = held.get(inst)
+        price = float(pricing[inst]["price"]) if sim else o["price"]
+        try:
+            fill = settle(side, o["shares"], price, cash=cash, held=pos.shares if pos else 0, clip=sim,
+                          fee=o["commission"])
+        except ValueError as e:
+            raise ValueError(f"{inst}: {e}") from e
+        if fill is None:
+            skipped.append({"instrument": inst, "side": side,
+                            "reason": "现金不足一手" if side == "BUY" else "无可卖持仓"})
+            continue
+        if fill.clipped:
+            clipped.append({"instrument": inst, "side": side, "requested": o["shares"], "filled": fill.shares})
         ind = get_industry(inst, ind_map)
-        name = str(raw.get("name") or (ind_map.get(inst) or {}).get("name") or inst)
-        reason = str(raw.get("reason") or ("周频调仓卖出" if side == "SELL" else "周频调仓买入"))
-        amt = round(shares * price, 2)
-        fee_rate = SELL_FEE_RATE if side == "SELL" else BUY_FEE_RATE
-        commission = round(max(5.0, amt * fee_rate), 2)
-
-        pos = (
-            db.query(PortfolioPosition)
-            .filter(
-                PortfolioPosition.account_key == account_key,
-                PortfolioPosition.instrument == inst,
-            )
-            .first()
-        )
-
+        name = (o["name"] or (quotes.get(inst) or {}).get("name") or (ind_map.get(inst) or {}).get("name") or inst)[:64]
         if side == "SELL":
-            if pos is None or pos.shares <= 0:
-                continue
-            sell_shares = min(shares, pos.shares)
-            amt = round(sell_shares * price, 2)
-            commission = round(max(5.0, amt * SELL_FEE_RATE), 2)
-            pos.shares -= sell_shares
+            pos.shares -= fill.shares
             pos.last_rebalance_date = tdate
             if pos.shares <= 0:
                 db.delete(pos)
-            cash += amt - commission
-            shares = sell_shares
+                del held[inst]
+        elif pos is None:
+            pos = PortfolioPosition(account_key=account_key, instrument=inst, name=name, shares=fill.shares,
+                                    avg_cost=price, entry_date=tdate, last_rebalance_date=tdate,
+                                    l1_industry=ind["l1"], l2_industry=ind["l2"], notes="")
+            db.add(pos)
+            held[inst] = pos
         else:
-            if pos is None:
-                pos = PortfolioPosition(
-                    account_key=account_key,
-                    instrument=inst,
-                    name=name,
-                    shares=shares,
-                    avg_cost=price,
-                    entry_date=tdate,
-                    last_rebalance_date=tdate,
-                    l1_industry=ind["l1"],
-                    l2_industry=ind["l2"],
-                    notes="",
-                )
-                db.add(pos)
-            else:
-                total_cost = pos.shares * pos.avg_cost + shares * price
-                pos.shares += shares
-                pos.avg_cost = round(total_cost / max(pos.shares, 1), 4)
-                pos.last_rebalance_date = tdate
-                pos.l1_industry = ind["l1"]
-                pos.l2_industry = ind["l2"]
-            cash = max(0.0, cash - amt - commission)
-
-        tr = PortfolioTrade(
-            account_key=account_key,
-            trade_date=tdate,
-            instrument=inst,
-            name=name,
-            side=side,
-            shares=shares,
-            price=price,
-            amount=amt,
-            commission=commission,
-            reason=reason,
-            signal_asof=asof,
+            total_cost = pos.shares * pos.avg_cost + fill.amount
+            pos.shares += fill.shares
+            pos.avg_cost = round(total_cost / pos.shares, 4)
+            pos.last_rebalance_date = tdate
+            pos.l1_industry, pos.l2_industry = ind["l1"], ind["l2"]
+        cash = fill.cash_after
+        t = PortfolioTrade(
+            account_key=account_key, trade_date=tdate, instrument=inst, name=name, side=side, shares=fill.shares,
+            price=price, amount=fill.amount, commission=fill.fee, signal_asof=asof,
+            reason=(o["reason"] or ("周频调仓卖出" if side == "SELL" else "周频调仓买入"))[:128],
+            source=o["source"], price_source=pricing[inst]["price_source"] if sim else "user_input",
+            price_time=pricing[inst]["price_time"] if sim else (o["filled_at"] or None),
+            filled_at=stamp if sim else o["filled_at"], fee_source="user_input" if o["commission"] is not None else "estimated",
+            dedupe_key=key, request_hash=fingerprint, release_id=release,
         )
-        db.add(tr)
-        executed.append(
-            {
-                "instrument": inst,
-                "name": name,
-                "side": side,
-                "shares": shares,
-                "price": price,
-                "amount": amt,
-                "commission": commission,
-                "reason": reason,
-            }
-        )
+        db.add(t)
+        trades.append(t)
+    if not trades:
+        raise ValueError("没有可成交的订单：" + "；".join(f"{x['instrument']} {x['reason']}" for x in skipped))
 
-    cfg.cash_balance = round(cash, 2)
+    cfg.cash_balance = cash
     db.flush()
-
-    # Record NAV snapshot after execution
-    open_positions = (
-        db.query(PortfolioPosition)
-        .filter(PortfolioPosition.account_key == account_key, PortfolioPosition.shares > 0)
-        .all()
-    )
-    price_lookup = {normalize_instrument(str(o.get("instrument", ""))): float(o.get("price") or 0) for o in orders}
-    mv = 0.0
-    for p in open_positions:
-        px = price_lookup.get(p.instrument) or p.avg_cost
-        mv += p.shares * px
-    total_eq = round(cfg.cash_balance + mv, 2)
-
-    snap = (
-        db.query(PortfolioNavSnapshot)
-        .filter(
-            PortfolioNavSnapshot.account_key == account_key,
-            PortfolioNavSnapshot.snap_date == tdate,
-        )
-        .first()
-    )
-    if snap:
-        snap.total_equity = total_eq
-        snap.cash_balance = cfg.cash_balance
-        snap.market_value = round(mv, 2)
-        snap.position_count = len(open_positions)
+    positions = list(held.values())
+    marks = _marks(pricing, list(held))
+    if tdate == now.date().isoformat():
+        nav = _write_nav(db, account_key, tdate, cash, positions, marks)
     else:
-        db.add(
-            PortfolioNavSnapshot(
-                account_key=account_key,
-                snap_date=tdate,
-                total_equity=total_eq,
-                cash_balance=cfg.cash_balance,
-                market_value=round(mv, 2),
-                position_count=len(open_positions),
-            )
-        )
-
+        nav = {"ok": False, "reason": "backdated_trade", "message": "补录历史成交不改写净值快照"}
     db.commit()
     return {
-        "ok": True,
-        "executed_count": len(executed),
-        "executed": executed,
-        "cash_balance": cfg.cash_balance,
-        "total_equity": total_eq,
-        "position_count": len(open_positions),
+        "ok": True, "duplicate": False, "dedupe_key": key, "executed_count": len(trades),
+        "executed": [_trade_dict(t) for t in trades], "skipped": skipped, "clipped": clipped,
+        "cash_balance": cash, "total_equity": nav.get("total_equity"), "position_count": len(positions),
+        "nav_snapshot": nav,
     }
 
 
@@ -1366,9 +1665,13 @@ def get_portfolio_dashboard(
     account_key: str = DEFAULT_ACCOUNT,
 ) -> dict[str, Any]:
     """Assemble full实战执行台 payload in one fast backend call."""
-    cfg = get_or_create_config(db, account_key)
+    cfg = get_config(db, account_key) or _default_config(account_key)
+    preview = cfg.id is None
+    release_id = _release_id()
     asof, ranked_rows = load_latest_signal_rankings()
-    ind_map, ind_meta = load_industry_map(auto_refresh=True)
+    if _release_id() != release_id:
+        release_id, asof, ranked_rows = load_signal_snapshot()
+    ind_map, ind_meta = load_industry_map(auto_refresh=False)
 
     pos_rows = (
         db.query(PortfolioPosition)
@@ -1392,9 +1695,10 @@ def get_portfolio_dashboard(
     # Collect candidate + held instruments for price/vol lookups
     quote_pool = plan_quote_pool(ranked_rows, [p["instrument"] for p in positions], int(cfg.topk))
 
-    quotes = _fetch_sina_quotes_many(quote_pool) if quote_pool else {}
-    missing_price_insts = [i for i in quote_pool if not (quotes.get(i) or {}).get("close")]
-    fallback_prices = _load_fallback_qlib_prices(missing_price_insts, asof) if missing_price_insts else {}
+    quotes, pricing = executable_quotes(quote_pool, fresh=live_check)
+    missing_price_insts = [i for i in quote_pool if not pricing[i]["price"]]
+    refs = _load_reference_prices(missing_price_insts, asof) if missing_price_insts else {}
+    fallback_prices = {i: v["price"] for i, v in refs.items()}
 
     vol_map = load_vol_20d(quote_pool, asof)
     regime = compute_regime_exposure(
@@ -1420,6 +1724,9 @@ def get_portfolio_dashboard(
         live_check=live_check,
         signal_asof=asof,
         rebalance_weekday=int(cfg.rebalance_weekday),
+        pricing=pricing,
+        reference_times={i: v["time"] for i, v in refs.items()},
+        preview=preview,
     )
 
     # Attach zero-lookahead pre-trade fundamental + 7-day event/announcement risk badges
@@ -1476,22 +1783,7 @@ def get_portfolio_dashboard(
         .limit(30)
         .all()
     )
-    trade_history = [
-        {
-            "id": t.id,
-            "trade_date": t.trade_date,
-            "instrument": t.instrument,
-            "name": t.name,
-            "side": t.side,
-            "shares": t.shares,
-            "price": round(float(t.price), 3),
-            "amount": round(float(t.amount), 2),
-            "commission": round(float(t.commission), 2),
-            "reason": t.reason,
-            "signal_asof": t.signal_asof,
-        }
-        for t in trades
-    ]
+    trade_history = [_trade_dict(t) for t in trades]
 
     snaps = (
         db.query(PortfolioNavSnapshot)
@@ -1515,9 +1807,13 @@ def get_portfolio_dashboard(
 
     shadow = _load_shadow_curves()
 
+    plan["release_id"] = release_id
     return {
+        "release_id": release_id,
+        "cache": {"state": "live" if live_check else "computed",
+                  "computed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "age_sec": 0.0, "error": None},
         "config": config_to_dict(cfg),
-        "presets": list(STRATEGY_PRESETS.values()),
+        "presets": presets_with_evidence(),
         "industry_meta": ind_meta,
         "regime": regime,
         "plan": plan,
@@ -1525,6 +1821,75 @@ def get_portfolio_dashboard(
         "account_nav": account_nav,
         "shadow": shadow,
     }
+
+
+def dashboard_key(db: Session, account_key: str = DEFAULT_ACCOUNT) -> str:
+    """Changes with the release, the account, its positions and ledger, and the day."""
+    from app.services import board_cache as bc
+    from app.services.industry_service import industry_cache_path
+    from app.services.production.research_store import locate
+
+    cfg = get_config(db, account_key)
+    pos = sorted((p.instrument, p.shares, p.avg_cost, p.entry_date, p.name, p.notes, p.l1_industry, p.l2_industry)
+                 for p in _open_positions(db, account_key))
+    trade = (db.query(PortfolioTrade.id, PortfolioTrade.request_hash)
+             .filter(PortfolioTrade.account_key == account_key).order_by(PortfolioTrade.id.desc()).first())
+    snap = (db.query(PortfolioNavSnapshot.snap_date, PortfolioNavSnapshot.total_equity,
+                     PortfolioNavSnapshot.position_count)
+            .filter(PortfolioNavSnapshot.account_key == account_key)
+            .order_by(PortfolioNavSnapshot.snap_date.desc()).first())
+    conf = load_pipeline_config()
+    reports = [bc.file_stamp(locate(conf, "state_dir", "last_weekly_replay.json"))]
+    shadow = locate(conf, "report_dir", "portfolio_topk_dropout")
+    reports += [bc.file_stamp(shadow / n) for n in ("report_normal.pkl", "report_normal_1day.pkl")]
+    return f"dashboard:v1:{account_key}:" + bc.fingerprint(
+        str(db.get_bind().engine.url), bc.release_key(), config_to_dict(cfg) if cfg else None, pos,
+        list(trade or ()), list(snap or ()), date.today().isoformat(), latest_open_session(),
+        bc.file_stamp(industry_cache_path()), reports)
+
+
+def _prices_still_valid(view: dict[str, Any]) -> bool:
+    """A cached order may only be shown while its quote would still classify as executable."""
+    now = _now()
+    session = latest_open_session(now)
+    plan = view.get("plan") or {}
+    for o in (*plan.get("sells", []), *plan.get("buys", []), *plan.get("holds", [])):
+        if o.get("executable") and o.get("price_source") == "sina_quote":
+            quote = {"close": o.get("price"), "quote_time": o.get("price_time")}
+            if not classify_quote(quote, session=session, now=now)["executable"]:
+                return False
+    return True
+
+
+def cached_dashboard(db: Session, *, live_check: bool = False, refresh: bool = False,
+                     account_key: str = DEFAULT_ACCOUNT) -> dict[str, Any]:
+    """Desk view through the board cache; the live check always fetches its own quotes."""
+    from app.services import board_cache as bc
+
+    if live_check:
+        return get_portfolio_dashboard(db, live_check=True, account_key=account_key)
+    key = dashboard_key(db, account_key)
+    if not refresh:
+        hit = bc.cache_get(key)
+        stale = hit is None
+        if stale:
+            hit = bc.cache_get(key, allow_stale=True)
+        if hit is not None and _prices_still_valid(hit):
+            if stale:
+                bind = db.get_bind()
+
+                def rebuild() -> None:
+                    with Session(bind=bind) as s:
+                        cached_dashboard(s, refresh=True, account_key=account_key)
+
+                bc.refresh_in_background(key, rebuild, "dashboard-swr")
+            return {**hit, "cache": bc.cache_meta(key, hit=True, stale=stale)}
+    out = get_portfolio_dashboard(db, live_check=False, account_key=account_key)
+    db.expire_all()
+    if dashboard_key(db, account_key) == key:
+        bc.cache_set(key, out)
+        out["cache"] = bc.cache_meta(key, hit=False)
+    return out
 
 
 def get_universe_rankings(
@@ -1536,7 +1901,7 @@ def get_universe_rankings(
     """Return latest main-board Top-N rankings enriched with industry, vol & live price."""
     limit = max(5, min(100, int(limit)))
     asof, ranked_rows = load_latest_signal_rankings()
-    ind_map, ind_meta = load_industry_map(auto_refresh=True)
+    ind_map, ind_meta = load_industry_map(auto_refresh=False)
     top_rows = ranked_rows[:limit]
     insts = [r["instrument"] for r in top_rows]
     quotes = _fetch_sina_quotes_many(insts) if insts else {}
@@ -1589,67 +1954,30 @@ def record_daily_nav_snapshot(
     account_key: str = DEFAULT_ACCOUNT,
 ) -> dict[str, Any]:
     """Idempotently record today's account equity, cash, positions & benchmark close."""
-    cfg = get_or_create_config(db, account_key)
+    cfg = get_config(db, account_key)
+    if cfg is None:
+        return {"ok": False, "skipped": True, "reason": "account_not_initialized", "message": "账户尚未初始化"}
     asof, _ = load_latest_signal_rankings()
-    sdate = (snap_date or asof or date.today().isoformat()).strip()
+    sdate = (snap_date or asof or _now().date().isoformat()).strip()
 
-    open_positions = (
-        db.query(PortfolioPosition)
-        .filter(PortfolioPosition.account_key == account_key, PortfolioPosition.shares > 0)
-        .all()
-    )
-    insts = [p.instrument for p in open_positions]
-    quotes = _fetch_sina_quotes_many(insts + ["SH000300"]) if insts else _fetch_sina_quotes_many(["SH000300"])
-    missing = [i for i in insts if not (quotes.get(i) or {}).get("close")]
-    fallbacks = _load_fallback_qlib_prices(missing, sdate) if missing else {}
-
-    mv = 0.0
-    for p in open_positions:
-        px = float((quotes.get(p.instrument) or {}).get("close") or fallbacks.get(p.instrument) or p.avg_cost or 0.0)
-        mv += p.shares * px
-
-    total_eq = round(float(cfg.cash_balance) + mv, 2)
-    bench_close = (quotes.get("SH000300") or {}).get("close")
+    positions = _open_positions(db, account_key)
+    insts = [p.instrument for p in positions]
+    quotes, _pricing = executable_quotes([*insts, "SH000300"])
+    marks = {i: float(quotes[i]["close"]) for i in insts
+             if (quotes.get(i) or {}).get("close") and str(quotes[i].get("quote_time") or "")[:10] == sdate}
+    session = latest_open_session()
+    bench = quotes.get("SH000300") or {}
+    bench_close = bench.get("close") if str(bench.get("quote_time") or "")[:10] == sdate else None
+    if sdate != session and insts:
+        refs = _load_reference_prices(insts, sdate)
+        marks = {i: v["price"] for i, v in refs.items() if v["time"] == sdate}
     shadow = _load_shadow_curves()
-    shadow_nav = None
-    if shadow.get("curves"):
-        shadow_nav = shadow["curves"][-1].get("strategy_nav")
-
-    snap = (
-        db.query(PortfolioNavSnapshot)
-        .filter(
-            PortfolioNavSnapshot.account_key == account_key,
-            PortfolioNavSnapshot.snap_date == sdate,
-        )
-        .first()
-    )
-    if snap:
-        snap.total_equity = total_eq
-        snap.cash_balance = round(float(cfg.cash_balance), 2)
-        snap.market_value = round(mv, 2)
-        snap.position_count = len(open_positions)
-        snap.benchmark_close = float(bench_close) if bench_close else snap.benchmark_close
-        snap.shadow_nav = float(shadow_nav) if shadow_nav else snap.shadow_nav
-    else:
-        db.add(
-            PortfolioNavSnapshot(
-                account_key=account_key,
-                snap_date=sdate,
-                total_equity=total_eq,
-                cash_balance=round(float(cfg.cash_balance), 2),
-                market_value=round(mv, 2),
-                position_count=len(open_positions),
-                benchmark_close=float(bench_close) if bench_close else None,
-                shadow_nav=float(shadow_nav) if shadow_nav else None,
-            )
-        )
+    shadow_nav = next((c.get("strategy_nav") for c in reversed(shadow.get("curves") or []) if c.get("date") == sdate),
+                      None)
+    res = _write_nav(db, account_key, sdate, float(cfg.cash_balance), positions, marks,
+                     benchmark_close=bench_close, shadow_nav=shadow_nav)
+    if not res["ok"]:
+        db.rollback()
+        return res
     db.commit()
-    return {
-        "ok": True,
-        "snap_date": sdate,
-        "total_equity": total_eq,
-        "cash_balance": round(float(cfg.cash_balance), 2),
-        "market_value": round(mv, 2),
-        "position_count": len(open_positions),
-        "benchmark_close": bench_close,
-    }
+    return {**res, "benchmark_close": bench_close}

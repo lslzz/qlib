@@ -1,5 +1,4 @@
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,8 +19,9 @@ from app.api import (
     watchlist,
     workflows,
 )
-from app.core.config import settings as app_settings
+from app.core.config import STORAGE_DIR, settings as app_settings
 from app.db.database import SessionLocal, create_tables
+from app.spa import mount_spa
 from app.services.settings_store import (
     DEFAULT_MLFLOW_TRACKING_URI,
     get_mlflow_tracking_uri,
@@ -29,7 +29,7 @@ from app.services.settings_store import (
 )
 from app.services.workflow_service import create_default_templates
 
-_REPORT_DIR = Path(__file__).resolve().parents[2] / "storage" / "production" / "reports"
+_REPORT_DIR = STORAGE_DIR / "production" / "reports"
 
 
 @asynccontextmanager
@@ -81,3 +81,5 @@ app.mount(
     StaticFiles(directory=str(_REPORT_DIR)),
     name="production_artifacts",
 )
+
+mount_spa(app)

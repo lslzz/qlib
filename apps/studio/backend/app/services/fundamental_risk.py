@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.core.config import PROJECT_ROOT
+from app.core.config import STORAGE_DIR
 from app.services.industry_service import normalize_instrument
 from app.services.production.config import load_pipeline_config
 
@@ -38,7 +38,7 @@ def _cache_file() -> Path:
         cfg = load_pipeline_config()
         state_dir = Path(cfg["paths"]["state_dir"])
     except Exception:
-        state_dir = PROJECT_ROOT / "storage" / "production" / "state"
+        state_dir = STORAGE_DIR / "production" / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     return state_dir / "fundamental_risk_cache.json"
 

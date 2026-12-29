@@ -219,6 +219,9 @@ def test_build_handler_dataset_uses_effective_segments_for_fit_and_dataset(tmp_p
     import qlib.contrib.data.handler as qh
     import qlib.data.dataset as qd
 
+    # Bind subclasses to the real Alpha158 before patching it, or they keep FakeHandler as base.
+    import app.services.production.handlers  # noqa: F401
+
     monkeypatch.setattr(qh, "Alpha158", FakeHandler)
     monkeypatch.setattr(qd, "DatasetH", FakeDatasetH)
 
@@ -288,7 +291,7 @@ def test_rolling_online_routine_refuses_manager_from_other_contract(tmp_path, mo
 
     assert out["ok"] is False
     assert out["error"].startswith("time_contract_mismatch")
-    assert out["expected_contract"] == {"protocol": tc.PROTOCOL, "label": cfg["label"]["expression"]}
+    assert out["expected_contract"] == {"protocol": tc.PROTOCOL, "label": cfg["label"]["expression"], "hook": "strict_rolling_v1"}
     assert path.read_bytes() == before
 
 

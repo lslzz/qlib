@@ -11,6 +11,7 @@ import pandas as pd
 import yaml
 
 from app.services.production.config import load_pipeline_config
+from app.services.production.factor_contract import FactorRejected, base_feature_exposure, validate_factor
 
 
 def _eval_one_factor(
@@ -27,12 +28,15 @@ def _eval_one_factor(
     from qlib.constant import REG_CN
     from qlib.data import D
 
+    from app.services.production.time_contract import label_future_offsets
+
+    horizon = label_future_offsets(label_expr)[1]
     qlib.init(provider_uri=provider_uri, region=REG_CN)
     cal = D.calendar()
-    if len(cal) < lookback_days + 5:
+    if len(cal) < lookback_days + horizon + 1:
         return {"name": name, "passed": False, "reason": "calendar too short"}
-    end = str(pd.Timestamp(cal[-1]).date())
-    start = str(pd.Timestamp(cal[-(lookback_days + 5)]).date())
+    end = str(pd.Timestamp(cal[-1 - horizon]).date())
+    start = str(pd.Timestamp(cal[-1 - horizon - lookback_days + 1]).date())
     inst = D.instruments(instruments)
     feat = D.features(inst, [expression, label_expr], start_time=start, end_time=end, freq="day")
     if feat is None or feat.empty:
@@ -50,7 +54,10 @@ def _eval_one_factor(
     if ics.empty:
         return {"name": name, "expression": expression, "passed": False, "reason": "no ic days"}
     ic_mean = float(ics.mean())
-    icir = float(ic_mean / (float(ics.std(ddof=0)) or 1e-12))
+    std = float(ics.std(ddof=1)) if len(ics) >= 2 else 0.0
+    if not std > 1e-12:
+        return {"name": name, "expression": expression, "passed": False, "reason": "icir_undefined"}
+    icir = ic_mean / std
     # better coverage: fraction of days with enough names
     day_n = feat.groupby(level="datetime").size()
     coverage = float((day_n >= 50).mean()) if len(day_n) else 0.0
@@ -66,6 +73,7 @@ def _eval_one_factor(
         "icir": round(icir, 6),
         "coverage": round(coverage, 4),
         "n_days": int(len(ics)),
+        "window": [start, end],
         "passed": bool(passed),
         "reason": "ok" if passed else "gate_failed",
     }
@@ -79,10 +87,26 @@ def run_factor_gates(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     cands = yaml.safe_load(cand_path.read_text(encoding="utf-8")) or {}
     factors = cands.get("factors") or []
     gates = cfg.get("factor_gates") or {}
+    from app.services.production.factor_promote import data_version, quarantine_reason
+
+    version = data_version(cfg)
     results = []
     for f in factors:
+        if not isinstance(f, dict):
+            continue
         try:
-            results.append(
+            spec = validate_factor(f.get("expression") or "")
+        except FactorRejected as e:
+            results.append({"name": f.get("name"), "expression": f.get("expression"), "passed": False,
+                            "reason": str(e)})
+            continue
+        held = quarantine_reason(cfg, str(f.get("name") or ""), spec.expression)
+        if held:
+            results.append({"name": f.get("name"), "expression": spec.expression, "factor_id": spec.factor_id,
+                            "passed": False, "reason": held})
+            continue
+        try:
+            row = (
                 _eval_one_factor(
                     name=f.get("name") or "unnamed",
                     expression=f["expression"],
@@ -93,13 +117,18 @@ def run_factor_gates(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
                     gates=gates,
                 )
             )
+            results.append({**row, "factor_id": spec.factor_id, "fields": list(spec.fields),
+                            "data_version": version, "evidence": "research:single_window_ic"})
         except Exception as e:
             results.append({"name": f.get("name"), "passed": False, "reason": str(e)})
+    caps = (cfg.get("capabilities") or {}).get("factor_promote") or {}
     accepted = [r for r in results if r.get("passed")]
     rejected = [r for r in results if not r.get("passed")]
     out = {
         "evaluated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "gates": gates,
+        "data_version": version,
+        "base_features_on_quarantined_fields": base_feature_exposure(list(caps.get("quarantine_fields") or [])),
         "accepted": accepted,
         "rejected": rejected,
         "factors": results,

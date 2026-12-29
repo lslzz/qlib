@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 
-from app.services.board_cache import (
-    cache_begin_refresh,
-    cache_end_refresh,
-    cache_get,
-    cache_set,
-)
+from app.services.board_cache import cache_get, cache_meta, cache_set, fingerprint, refresh_in_background, release_key
 from app.services.decision_service import load_latest_day_scores
 from app.services.ensemble_lite import evaluate_from_closes, price_position_52w
 from app.services.leader_service import (
@@ -33,15 +28,20 @@ from app.services.market_state import get_market_state
 from app.services.money_flow import fetch_money_flow
 from app.services.prediction_tracker import (
     append_predictions,
-    backfill_prediction_outcomes,
     learning_stats,
 )
-from app.services.probability_calibrate import calibrate_from_percentile
+from app.services.probability_calibrate import (
+    calibrate_from_percentile,
+    load_history,
+    probability_event,
+    provider_days,
+    ret5_evidence,
+)
 from app.services.relative_strength import compute_relative_strength, load_benchmark_closes
 from app.services.retrospective import evaluate_score_retrospective
 from app.services.rule_health import qlib_top_rule_health
 from app.services.short_horizon import estimate_next_day_up_probability
-from app.services.signal_gate import resolve_action
+from app.services.signal_gate import diagnosis_label, intent, intent_from_plan, resolve_action
 from app.services.trading_constraints import evaluate_constraints
 from app.services.watchlist_store import list_watchlist, prune_non_tradeable
 
@@ -80,11 +80,11 @@ def _build_advice(
     mf_label: str | None,
     mkt_label: str | None,
 ) -> str:
-    parts = [f"【{name}】主结论 {stance}（{gate.get('detail')}）"]
+    parts = [f"【{name}】{stance}（{gate.get('detail')}）"]
     if mkt_label:
         parts.append(mkt_label)
     if pct is not None:
-        parts.append(f"Qlib 池内分位 {pct:.0f}%")
+        parts.append(f"Qlib 全截面分位 {pct:.0f}%")
     if horizon.get("headline"):
         parts.append(horizon["headline"])
     if rs_label:
@@ -121,6 +121,16 @@ def _load_focus_snapshot(asof: str, instruments: list[str]) -> dict[str, pd.Data
     return out
 
 
+def _asof_return(closes: pd.Series | None, asof: str | None) -> float | None:
+    """Close-to-close return of ``asof`` itself; ``None`` when that bar is missing."""
+    if closes is None or not asof:
+        return None
+    s = closes.dropna()
+    if len(s) < 2 or str(pd.Timestamp(s.index[-1]).date()) != str(asof)[:10]:
+        return None
+    return _safe_ret(s, 1)
+
+
 def _analyze_one(
     *,
     inst: str,
@@ -140,6 +150,7 @@ def _analyze_one(
     board_banners: list[str],
     live_quote: dict[str, Any] | None = None,
     money_flow_pre: dict[str, Any] | None = None,
+    evidence: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     live = live_quote if live_quote is not None else _fetch_sina_quote(inst)
     name = live.get("name") or name_hint or inst
@@ -195,7 +206,6 @@ def _analyze_one(
             "latest_main_net": None,
             "five_day_main_net": None,
         }
-    calib = calibrate_from_percentile(pct)
     retro = evaluate_score_retrospective(closes)
     health = (
         qlib_top_rule_health(tracking_uri, inst, closes)
@@ -213,9 +223,11 @@ def _analyze_one(
     }
 
     quality = 50.0 if pct is None else float(pct)
-    horizon = estimate_next_day_up_probability(
+    # Events are anchored at the asof close, whatever the later live quote says.
+    day_ret = _asof_return(closes, asof)
+    heur = estimate_next_day_up_probability(
         {
-            "ret_1d": (change or 0.0) * 100.0,
+            "ret_1d": (day_ret or 0.0) * 100.0,
             "ret_5d": (ret5 or 0.0) * 100.0,
             "rsi14": ensemble.get("rsi14") or 50.0,
             "vol_ratio": vol_ratio or 1.0,
@@ -232,15 +244,15 @@ def _analyze_one(
             "qlib_score": score,
         }
     )
-    horizon = {
-        **horizon,
-        "up_probability": calib.get("up_probability", horizon.get("up_probability")),
-        "down_probability": calib.get("down_probability", horizon.get("down_probability")),
-        "flat_probability": calib.get("flat_probability", horizon.get("flat_probability")),
-        "calibration_method": f"{horizon.get('calibration_method')}+{calib.get('calibration_method')}",
-        "confidence": calib.get("confidence") or horizon.get("confidence"),
-        "note": f"{horizon.get('note')}；{calib.get('note')}",
-    }
+    ev_ctx = evidence or {}
+    hist, cal = ev_ctx.get("history"), ev_ctx.get("calendar")
+    gen = ev_ctx.get("generated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    horizon = probability_event("up_1d", heur["p_up_raw"] if day_ret is not None else None, asof=asof,
+                                engine_version="heuristic_v1+qlib", history=hist, calendar=cal, generated_at=gen,
+                                data_quality="ok" if pct is not None else "no_model_score")
+    calib = calibrate_from_percentile(pct, asof=asof, history=hist, calendar=cal, generated_at=gen)
+    rank_ev = ret5_evidence(pct, asof=asof, model_version=ev_ctx.get("model_version"), generated_at=gen)
+    events = {"up_1d": horizon, "up_5d": calib, "ret5_rank": rank_ev}
 
     constraints = evaluate_constraints(
         name=name, instrument=inst, change=change, vol_ratio=vol_ratio
@@ -267,7 +279,7 @@ def _analyze_one(
 
     advice = _build_advice(
         name,
-        gate["stance"],
+        diagnosis_label(gate),
         gate,
         horizon,
         pct,
@@ -298,9 +310,13 @@ def _analyze_one(
         "qlib_bias": bias,
         "qlib_bias_label": _bias_label(bias),
         "stance": gate["stance"],
+        "diagnosis": diagnosis_label(gate),
         "gate": gate.get("gate"),
         "gate_detail": gate.get("detail"),
         "horizon": horizon,
+        "price_source": "sina_quote" if live.get("close") is not None else ("qlib_adjusted_close" if close is not None else None),
+        "price_time": live.get("quote_time") if live.get("close") is not None else (
+            str(pd.Timestamp(closes.dropna().index[-1]).date()) if close is not None else None),
         "ensemble": {
             "side": ensemble.get("side"),
             "strength": ensemble.get("strength"),
@@ -316,6 +332,7 @@ def _analyze_one(
             "label": mf.get("label"),
         },
         "calibration": calib,
+        "events": events,
         "retrospective": retro,
         "rule_health": health,
         "constraints": constraints,
@@ -340,6 +357,12 @@ def _analyze_one(
             "direction_probability": horizon.get("direction_probability"),
             "quality_score": quality,
             "source": source,
+            "release_id": ev_ctx.get("release_id"),
+            "model_version": ev_ctx.get("model_version"),
+            "generated_at": gen,
+            "events": {k: {f: e.get(f) for f in ("raw_p_up", "calibrated_p_up", "p_up", "engine_version",
+                                                 "calibration_version", "outcome_field", "data_quality")}
+                       for k, e in events.items() if k != "ret5_rank"},
         }
     return row, log_row
 
@@ -366,36 +389,145 @@ def _annotate_cached(payload: dict[str, Any], *, stale: bool = False) -> dict[st
 def get_focus_board(
     tracking_uri: str,
     tag: str | None = None,
-    log_preds: bool = True,
     refresh: bool = False,
+    db: Any = None,
 ) -> dict[str, Any]:
-    cache_key = f"focus:{tracking_uri}:{tag or ''}"
-    if not refresh:
-        fresh = cache_get(cache_key, allow_stale=False)
-        if fresh is not None:
-            return _annotate_cached(fresh, stale=False)
-        stale = cache_get(cache_key, allow_stale=True)
-        if stale is not None:
-            if cache_begin_refresh(cache_key):
-                def _bg() -> None:
-                    try:
-                        get_focus_board(
-                            tracking_uri, tag=tag, log_preds=log_preds, refresh=True
-                        )
-                    finally:
-                        cache_end_refresh(cache_key)
+    """Read-only view; recording predictions is ``record_focus_predictions``.
 
-                threading.Thread(target=_bg, daemon=True, name="focus-swr").start()
-            return _annotate_cached(stale, stale=True)
+    Account actions appear only when ``db`` holds an initialized account.
+    """
+    board, _ = _focus_board(tracking_uri, tag=tag, refresh=refresh)
+    return with_account_intent(board, db)
 
-    pruned = prune_non_tradeable()
+
+def _strategy_snapshot(pred: dict[str, Any]) -> dict[str, Any]:
+    """The desk's ranking of the same release the diagnosis reads."""
+    from app.services import rebalance_service as rs
+
+    release_id = pred.get("release_id")
+    if not any(str(w) == "source=production_signal" for w in pred.get("warnings") or []) and not release_id:
+        return {"state": "unavailable", "release_id": release_id, "asof": None, "size": 0, "ranks": {}}
+    try:
+        rid, asof, rows = rs.load_signal_snapshot(release_id)
+    except Exception:
+        rid, asof, rows = release_id, None, []
+    state = "ok" if rows and rid == release_id else "unavailable"
+    ranks = {r["instrument"]: r for r in rows} if state == "ok" else {}
+    return {"state": state, "release_id": rid, "asof": asof, "size": len(ranks), "ranks": ranks}
+
+
+def _attach_strategy(row: dict[str, Any], snap: dict[str, Any]) -> None:
+    r = snap["ranks"].get(row["instrument"])
+    if snap["state"] != "ok":
+        status = "unknown"
+    elif r:
+        status = "ranked"
+    else:
+        status = "out_of_pool" if row.get("model_score") is not None else "no_signal"
+    row["strategy"] = {"status": status, "pool": "执行台主板候选池", "release_id": snap["release_id"],
+                       "asof": snap["asof"], "rank": r["rank"] if r else None,
+                       "percentile": r["percentile"] if r else None, "size": snap["size"]}
+
+
+def _rows(board: dict[str, Any]) -> list[dict[str, Any]]:
+    return [*board.get("leaders", []), *board.get("watchlist_items", [])]
+
+
+def with_account_intent(board: dict[str, Any], db: Any = None) -> dict[str, Any]:
+    """Overlay the desk plan on a copy of the diagnostic board."""
+    out = {**board, "leaders": [dict(x) for x in board.get("leaders") or []],
+           "watchlist_items": [dict(x) for x in board.get("watchlist_items") or []]}
+    out["items"] = out["watchlist_items"]
+    release_id = board.get("release_id")
+    context: dict[str, Any] = {"state": "no_context", "release_id": release_id}
+    plan: dict[str, Any] | None = None
+    blocker = intent("no_context", "尚未初始化执行台账户，只展示排名与诊断证据")
+    if db is not None:
+        try:
+            from app.services import rebalance_service as rs
+
+            if rs.get_config(db) is not None:
+                desk = rs.cached_dashboard(db)
+                candidate = desk.get("plan") or {}
+                context.update(release_id=desk.get("release_id"), checked_at=candidate.get("checked_at"),
+                               signal_asof=candidate.get("signal_asof"), schedule=candidate.get("schedule"),
+                               cache=desk.get("cache"))
+                same = desk.get("release_id") == release_id and candidate.get("signal_asof") == board.get("asof")
+                if candidate.get("signal_asof") and same:
+                    plan, context["state"] = candidate, "ok"
+                else:
+                    context["state"] = "unavailable"
+                    blocker = intent("unavailable", "执行台计划与诊断使用的信号版本不一致"
+                                     if candidate.get("signal_asof") else "执行台没有可用信号")
+        except Exception as e:
+            context["state"] = "unavailable"
+            blocker = intent("unavailable", f"执行台计划暂不可用：{type(e).__name__}")
+    for row in _rows(out):
+        strategy = (row.get("strategy") or {}).get("status")
+        row["account_intent"] = (intent_from_plan(row["instrument"], plan, in_pool=strategy == "ranked",
+                                                  has_score=row.get("model_score") is not None)
+                                 if plan is not None else dict(blocker))
+    out["account_context"] = context
+    return out
+
+
+def _refresh_quotes(board: dict[str, Any]) -> dict[str, Any]:
+    rows = _rows(board)
+    insts = list(dict.fromkeys(r["instrument"] for r in rows))
+    try:
+        quotes = _fetch_sina_quotes_many(insts) if insts else {}
+    except Exception:
+        return board
+
+    def fresh(r: dict[str, Any]) -> dict[str, Any]:
+        q = quotes.get(r["instrument"]) or {}
+        if q.get("close") is None or q.get("quote_time") in (None, r.get("price_time")):
+            return r
+        return {**r, "close": round(float(q["close"]), 3),
+                "change": round(float(q.get("change") or 0.0), 4), "price_source": "sina_quote",
+                "price_time": q["quote_time"]}
+
+    watch = [fresh(r) for r in board.get("watchlist_items") or []]
+    return {**board, "leaders": [fresh(r) for r in board.get("leaders") or []], "watchlist_items": watch,
+            "items": watch}
+
+
+def focus_key(tracking_uri: str, tag: str | None, watch: list[dict[str, Any]] | None = None,
+              release: str | None = None) -> str:
+    """Keyed by signal release and the exact watchlist membership."""
+    if watch is None:
+        watch = [w for w in list_watchlist(tag) if _tradeable_for_user(w.get("instrument") or "")]
+    members = fingerprint([(w.get("instrument"), w.get("name"), w.get("tag")) for w in watch])
+    return f"focus:v3:{tracking_uri}:{tag or ''}:{release or release_key()}:{members}"
+
+
+def _focus_board(
+    tracking_uri: str,
+    tag: str | None = None,
+    refresh: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     watch = [w for w in list_watchlist(tag) if _tradeable_for_user(w.get("instrument") or "")]
+    release = release_key()
+    cache_key = focus_key(tracking_uri, tag, watch, release)
+    if not refresh:
+        hit = cache_get(cache_key, allow_stale=False)
+        stale = hit is None
+        if stale:
+            hit = cache_get(cache_key, allow_stale=True)
+            if hit is not None:
+                refresh_in_background(cache_key, lambda: _focus_board(tracking_uri, tag=tag, refresh=True),
+                                      "focus-swr")
+        if hit is not None:
+            out = _refresh_quotes(_annotate_cached(hit, stale=stale))
+            out["cache"] = cache_meta(cache_key, hit=True, stale=stale)
+            return out, []
+
     warnings: list[str] = []
-    if pruned:
-        warnings.append(f"已移除无权买入标的: {', '.join(pruned)}")
 
     # 与主页完全同一套选股：最多 2 只主板龙头（仅当日展示，永不写入自选）
     leader_board = get_leader_board(tracking_uri, topk=2, refresh=refresh)
+    if leader_board.get("stale"):
+        leader_board = get_leader_board(tracking_uri, topk=2, refresh=True)
     warnings.extend(leader_board.get("warnings") or [])
     leader_cands = [
         c for c in (leader_board.get("candidates") or []) if _tradeable_for_user(c.get("instrument") or "")
@@ -408,7 +540,7 @@ def get_focus_board(
     pred = load_latest_day_scores(tracking_uri)
     warnings.extend(pred.get("warnings") or [])
     scores: dict[str, float] = pred.get("scores") or {}
-    asof = leader_board.get("asof") or pred.get("asof")
+    asof = pred.get("asof") or leader_board.get("asof")
     run_id = leader_board.get("run_id") or pred.get("run_id")
     all_score_vals = list(scores.values())
     market = leader_board.get("market_state") or get_market_state(asof)
@@ -456,6 +588,9 @@ def get_focus_board(
                 money_flows[inst] = dict(missing_mf)
                 fut.cancel()
 
+    evidence = {"history": load_history(), "calendar": provider_days(),
+                "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "release_id": pred.get("release_id"), "model_version": pred.get("model_version")}
     analyzed: dict[str, dict[str, Any]] = {}
     log_rows: list[dict[str, Any]] = []
     board_banners: list[str] = []
@@ -481,6 +616,7 @@ def get_focus_board(
             board_banners=board_banners,
             live_quote=live_quotes.get(inst),
             money_flow_pre=money_flows.get(inst),
+            evidence=evidence,
         )
         analyzed[f"watch:{inst}"] = row
         analyzed[inst] = row
@@ -523,6 +659,7 @@ def get_focus_board(
             board_banners=board_banners,
             live_quote=live_quotes.get(inst),
             money_flow_pre=money_flows.get(inst),
+            evidence=evidence,
         )
         for c in leader_cands:
             if c["instrument"] == inst:
@@ -542,19 +679,13 @@ def get_focus_board(
         if f"watch:{w['instrument']}" in analyzed
     ]
 
-    if log_preds and log_rows:
-        try:
-            append_predictions(log_rows)
-        except Exception as e:
-            warnings.append(f"tracker log failed: {e}")
+    snapshot = _strategy_snapshot(pred)
+    for row in leaders + watch_items:
+        _attach_strategy(row, snapshot)
 
     learn = {"logged": 0, "filled": 0, "note": ""}
     try:
-        bf = backfill_prediction_outcomes()
         learn = learning_stats()
-        # keep learning in payload; don't spam yellow warning list
-        if bf.get("error"):
-            warnings.append(f"自学习回填失败: {bf['error']}")
     except Exception as e:
         warnings.append(f"self-learn failed: {e}")
 
@@ -608,6 +739,7 @@ def get_focus_board(
     result = {
         "asof": asof,
         "run_id": run_id,
+        "release_id": pred.get("release_id"),
         "universe": "当日主板龙头（临时）+ 主板自选（每日分析）",
         "note": (
             "自选只保留可买主板，每天都会完整分析；"
@@ -623,5 +755,46 @@ def get_focus_board(
         "warnings": warnings,
         "cached": False,
     }
-    cache_set(cache_key, result)
-    return result
+    rid = pred.get("release_id")
+    if release == release_key() and (rid is None or rid == release):
+        cache_set(cache_key, result)
+    return {**result, "stale": False, "cache": cache_meta(cache_key, hit=False)}, log_rows
+
+
+def record_focus_predictions(tracking_uri: str, *, job: str, now: datetime | None = None) -> dict[str, Any]:
+    """Record the focus events of one session; the first record of a day is kept.
+
+    Refuses once the next session has opened, so a late run cannot log a
+    prediction for an event that has already begun.
+    """
+    from app.core.config import DEFAULT_QLIB_DATA_PATH
+    from app.services.production.publication import effective_from
+
+    if not str(job or "").strip():
+        raise ValueError("job identity required")
+    now = now or datetime.now()
+    removed = prune_non_tradeable()
+    board, rows = _focus_board(tracking_uri, refresh=True)
+    asof = board.get("asof")
+    out = {"ok": False, "job": job, "asof": asof, "release_id": board.get("release_id"),
+           "candidates": len(rows), "added": 0, "pruned_watchlist": removed}
+    if not asof:
+        return {**out, "reason": "no_signal"}
+    day = str(asof)[:10]
+    start = f"{day} 15:00:00"
+    opens = effective_from({"paths": {"provider_uri": str(DEFAULT_QLIB_DATA_PATH)}}, start, day)
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    if not (start <= stamp < opens):
+        return {**out, "skipped": True, "reason": f"outside_recording_window:{start}..{opens}"}
+    out["added"] = append_predictions([{**r, "recorded_by": job} for r in rows])
+    out["ok"] = True
+    return out
+
+
+def record_daily_focus(*, job: str = "daily_pipeline") -> dict[str, Any]:
+    import os
+
+    from app.core.config import DEFAULT_MLFLOW_DIR
+
+    uri = os.environ.get("MLFLOW_TRACKING_URI") or f"file:{DEFAULT_MLFLOW_DIR}"
+    return record_focus_predictions(uri, job=job)

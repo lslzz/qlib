@@ -37,7 +37,7 @@ capabilities:
     loop_n: 1
     step_n: 1
     # Flow: rdagent fin_factor → harvest → factor_candidates.yaml → factor_gates → (optional) handler
-  rolling_online:   # #1
+  rolling_online:   # #1 research candidate only; outputs live in research/rolling
     enabled: true
     rolling_step: 40
     experiment_name: studio_rolling_online
@@ -243,8 +243,7 @@ online:
   mode: auto
   retrain_weekday: 6
   max_signal_age_days: 2
-  # Dream-5 champion beats single-LGB rolling_online; update champion directly on daily runs
-  # (~2m vs ~15m). Weekly capabilities/CLI `rolling-online` remains available.
+  # Kept for compatibility; the daily update never runs rolling.
   prefer_rolling_online: false
 
 # Champion/challenger evolution (inspired by Online Serving + gated promote)
@@ -271,11 +270,38 @@ evolution:
   weekly_label_ab: true
   weekly_alpha360_challenger: true
   weekly_dynamic_bench: true
-  # Run heavy weekly stages sequentially in isolated child processes capped at 85% RAM
-  # so each stage returns 100% of its memory to the OS on exit and cannot freeze the host.
-  capabilities_subprocess_isolation: true
+  # Heavy stages run one at a time on the research lane. Each gets the smaller of this cap
+  # and (available RAM - reserve); without cgroup isolation or enough RAM the stage is skipped.
   capabilities_memory_high_pct: 80
   capabilities_memory_max_pct: 85
+  isolation:
+    reserve_gb: 3
+    min_memory_gb: 4
+    swap_max_gb: 2
+    timeout_sec: 7200
+    grace_sec: 20
+    stages:
+      apply_hyperparam: {timeout_sec: 300, min_memory_gb: 1}
+      interpret: {timeout_sec: 1800, min_memory_gb: 1}
+      official_report: {timeout_sec: 1800}
+      portfolio: {timeout_sec: 5400}
+      hyperparam: {timeout_sec: 10800}
+      challenger: {timeout_sec: 10800, min_memory_gb: 8}
+      alpha360: {timeout_sec: 10800, min_memory_gb: 8}
+      label_ab: {timeout_sec: 10800}
+      ddgda: {timeout_sec: 14400, min_memory_gb: 8}
+      rolling_online: {timeout_sec: 10800}
+
+ops:
+  lock_wait_sec: 21600
+  run_timeout_sec: 14400
+  prewarm_after_daily: true
+  prewarm_timeout_sec: 600
+  freshness:
+    data_deadline: "2130"
+    daily_grace: "2130"
+    # Upstream releases often arrive one session late; set 0 to fail on any lag.
+    allowed_lag_sessions: 1
 
 loop:
   backfill_on_daily: true

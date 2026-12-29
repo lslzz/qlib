@@ -15,8 +15,13 @@ import yaml
 
 from app.services.production.common import dump_json, state_path
 from app.services.production.config import load_pipeline_config
+from app.services.production.factor_contract import FactorRejected, factor_problem, validate_factor
 
-_LOOKAHEAD = re.compile(r"Ref\s*\(\s*\$\w+\s*,\s*-\d+", re.I)
+
+def data_version(cfg: dict[str, Any]) -> str | None:
+    from app.services.production.publication import data_version as _dv
+
+    return _dv(cfg)
 
 
 def promoted_path(cfg: dict[str, Any] | None = None) -> Path:
@@ -53,6 +58,14 @@ def quarantine_reason(cfg: dict[str, Any], name: str, expression: str) -> str | 
     caps = _promote_caps(cfg)
     if name in {str(n).strip() for n in caps.get("quarantine_names") or []}:
         return "quarantined_name"
+    held = {str(i) for i in caps.get("quarantine_ids") or []}
+    if held:
+        try:
+            fid = validate_factor(expression).factor_id
+        except FactorRejected:
+            fid = None
+        if fid in held:
+            return f"quarantined_id:{fid}"
     for field in caps.get("quarantine_fields") or []:
         token = "$" + str(field).strip().lstrip("$")
         if re.search(re.escape(token) + r"(?![A-Za-z0-9_])", expression or ""):
@@ -78,39 +91,56 @@ def load_extra_features(
         return []
     if not caps.get("use_promoted_handler", True):
         return []
-    allow = {str(n).strip() for n in names} if names is not None else None
-    out: list[dict[str, str]] = []
-    for f in load_promoted(cfg).get("factors") or []:
-        if not isinstance(f, dict):
-            continue
-        name, expr = f.get("name"), f.get("expression")
-        if not (isinstance(name, str) and isinstance(expr, str) and name and expr):
-            continue
-        if allow is not None and name not in allow:
-            continue
-        if allow is None and quarantine_reason(cfg, name, expr):
-            continue
-        out.append({"name": name, "expression": expr})
-    if allow is not None:
-        by_name = {e["name"]: e for e in out}
-        missing = [n for n in names if n not in by_name]  # type: ignore[union-attr]
+    reg = load_promoted(cfg)
+    parked = {str(x).strip() for x in reg.get("parked") or [] if isinstance(x, str)}
+    rows = [f for f in reg.get("factors") or []
+            if isinstance(f, dict) and isinstance(f.get("name"), str) and isinstance(f.get("expression"), str)
+            and f["name"] and f["expression"]]
+    if names is not None:
+        by_name = {f["name"]: f for f in rows}
+        missing = [n for n in names if n not in by_name]
         if missing:
             raise ValueError(f"pinned extra features missing from promoted registry: {missing}")
-        out = [by_name[n] for n in names]  # type: ignore[union-attr]
-    return out
+        out = []
+        for n in names:
+            f = by_name[n]
+            _check_identity(f)
+            out.append({"name": n, "expression": f["expression"]})
+        return out
+    return [{"name": f["name"], "expression": f["expression"]} for f in rows if _held_back(cfg, f, parked) is None]
+
+
+def _check_identity(f: dict[str, Any]) -> None:
+    spec = validate_factor(f["expression"])
+    if f.get("factor_id") and f["factor_id"] != spec.factor_id:
+        raise FactorRejected(f"identity_mismatch:{f.get('name')}")
+
+
+def _held_back(cfg: dict[str, Any], f: dict[str, Any], parked: set[str]) -> str | None:
+    name, expr = str(f.get("name") or ""), str(f.get("expression") or "")
+    held = quarantine_reason(cfg, name, expr)
+    if held:
+        return held
+    try:
+        _check_identity({**f, "name": name, "expression": expr})
+    except FactorRejected as e:
+        return str(e)
+    return "parked" if name in parked else None
 
 
 def quarantined_factors(cfg: dict[str, Any] | None = None) -> list[dict[str, str]]:
     """Promoted factors currently held back from new training, with reasons."""
     cfg = cfg or load_pipeline_config()
+    reg = load_promoted(cfg)
+    parked = {str(x).strip() for x in reg.get("parked") or [] if isinstance(x, str)}
     out: list[dict[str, str]] = []
-    for f in load_promoted(cfg).get("factors") or []:
+    for f in reg.get("factors") or []:
         if not isinstance(f, dict):
             continue
-        name, expr = str(f.get("name") or ""), str(f.get("expression") or "")
-        reason = quarantine_reason(cfg, name, expr)
+        reason = _held_back(cfg, f, parked)
         if reason:
-            out.append({"name": name, "expression": expr, "reason": reason})
+            out.append({"name": str(f.get("name") or ""), "expression": str(f.get("expression") or ""),
+                        "reason": reason})
     return out
 
 
@@ -131,12 +161,6 @@ def signal_meta_extra_names(cfg: dict[str, Any] | None = None) -> list[str] | No
             return list(extras)
     except Exception:
         return None
-    return None
-
-
-def _reject_lookahead(expr: str) -> str | None:
-    if _LOOKAHEAD.search(expr or ""):
-        return "lookahead_ref_negative"
     return None
 
 
@@ -185,11 +209,16 @@ def promote_accepted_factors(
         for x in (existing.get("parked") or [])
         if isinstance(x, str) and str(x).strip()
     }
-    by_expr = {
-        str(f.get("expression")): f
-        for f in existing.get("factors") or []
-        if isinstance(f, dict) and f.get("expression")
-    }
+    by_id: set[str] = set()
+    by_name: set[str] = set()
+    for f in existing.get("factors") or []:
+        if not isinstance(f, dict):
+            continue
+        by_name.add(str(f.get("name") or ""))
+        try:
+            by_id.add(validate_factor(str(f.get("expression") or "")).factor_id)
+        except FactorRejected:
+            pass
     added: list[str] = []
     skipped: list[dict[str, str]] = []
     for row in selected:
@@ -198,19 +227,31 @@ def promote_accepted_factors(
         if name in parked:
             skipped.append({"name": name, "reason": "parked"})
             continue
-        bad = _reject_lookahead(expr) or quarantine_reason(cfg, name, expr)
-        if bad:
-            skipped.append({"name": name, "reason": bad})
+        if row.get("family") == "industry_relative" or row.get("usage") == "research_only":
+            skipped.append({"name": name, "reason": "research_only:needs_point_in_time_industry"})
             continue
         if not name or not expr:
             skipped.append({"name": name or "?", "reason": "empty"})
             continue
-        if expr in by_expr:
+        bad = factor_problem(expr) or quarantine_reason(cfg, name, expr)
+        if bad:
+            skipped.append({"name": name, "reason": bad})
+            continue
+        spec = validate_factor(expr)
+        if row.get("factor_id") and row["factor_id"] != spec.factor_id:
+            skipped.append({"name": name, "reason": "identity_mismatch"})
+            continue
+        if spec.factor_id in by_id:
             skipped.append({"name": name, "reason": "already_promoted"})
+            continue
+        if name in by_name:
+            skipped.append({"name": name, "reason": "name_conflict"})
             continue
         entry = {
             "name": name,
             "expression": expr,
+            **spec.to_dict(),
+            "data_version": row.get("data_version") or data_version(cfg),
             "description": str(row.get("description") or ""),
             "ic_mean": row.get("ic_mean"),
             "icir": row.get("icir"),
@@ -221,14 +262,19 @@ def promote_accepted_factors(
             "source": "accepted_factors",
         }
         existing.setdefault("factors", []).append(entry)
-        by_expr[expr] = entry
+        by_id.add(spec.factor_id)
+        by_name.add(name)
         added.append(name)
 
-    existing["version"] = int(existing.get("version") or 0) + (1 if added else 0)
-    existing["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    existing["reviewer"] = reviewer
     path = promoted_path(cfg)
-    path.write_text(yaml.safe_dump(existing, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    existing["version"] = int(existing.get("version") or 0) + (1 if added else 0)
+    existing.setdefault("factors", [])
+    if added:
+        existing["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        existing["reviewer"] = reviewer
+        tmp = path.with_suffix(".yaml.tmp")
+        tmp.write_text(yaml.safe_dump(existing, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        tmp.replace(path)
     dump_json(
         state_path(cfg, "last_factor_promote.json"),
         {"ok": True, "added": added, "skipped": skipped, "n_total": len(existing["factors"]), "path": str(path)},

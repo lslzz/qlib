@@ -13,7 +13,7 @@
 #
 # Release download is resumable; the tarball is validated + audited out-of-place before
 # an atomic swap. Freshness status: $STATE_DIR/data_update_status.json.
-# Optional alert webhook (Feishu/WeCom text): QLIB_DATA_ALERT_WEBHOOK_URL.
+# Optional alert webhook: QLIB_OPS_ALERT_WEBHOOK_URL or QLIB_DATA_ALERT_WEBHOOK_URL.
 set -euo pipefail
 
 QLIB_ROOT="${QLIB_ROOT:-/data/ai/qlib}"
@@ -24,7 +24,7 @@ WORKDIR="${QLIB_UPDATE_WORKDIR:-$QLIB_ROOT/.qlib/update_workdir}"
 STATE_DIR="${QLIB_UPDATE_STATE:-$QLIB_ROOT/.qlib/update_state}"
 LOG_DIR="${QLIB_UPDATE_LOG:-$QLIB_ROOT/apps/studio/logs}"
 STATE_FILE="$STATE_DIR/last_release_tag"
-LOCK_FILE="$STATE_DIR/daily_cn_data_update.lock"
+UPDATE_LOCK="$STATE_DIR/daily_cn_data_update.lock"
 KEEP_BACKUPS="${QLIB_KEEP_BACKUPS:-2}"
 QRUN_YAML="$QLIB_ROOT/examples/benchmarks/LightGBM/workflow_config_lightgbm_Alpha158_latest.yaml"
 STUDIO_YAML="$QLIB_ROOT/apps/studio/configs/qlib_templates/lightgbm_Alpha158_latest.yaml"
@@ -55,6 +55,13 @@ for arg in "$@"; do
   esac
 done
 
+# Without the wrapper this script still has to own the core lock.
+if [[ -z "${QLIB_JOB_RUN_ID:-}" ]]; then
+  S="$QLIB_ROOT/apps/studio/scripts"
+  QLIB_PYTHON="$VENV/bin/python" LOCK_FILE="${QLIB_PIPELINE_LOCK:-}" exec "$S/run_when_pipeline_idle.sh" \
+    "$S/daily_cn_data_update.sh" "$@"
+fi
+
 mkdir -p "$WORKDIR" "$STATE_DIR" "$LOG_DIR" "$DATA_ROOT"
 STAMP="$(date '+%Y%m%d_%H%M%S')"
 LOG_FILE="$LOG_DIR/daily_cn_data_update_${STAMP}.log"
@@ -75,24 +82,24 @@ mkdir -p "$SCRATCH_DIR"
 trap 'rm -rf "$SCRATCH_DIR"' EXIT
 export TMPDIR="$SCRATCH_DIR" JOBLIB_TEMP_FOLDER="$SCRATCH_DIR"
 
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-  log "Another update is running (lock: $LOCK_FILE); exit"
-  exit 0
-fi
+SCRIPTS="$QLIB_ROOT/apps/studio/scripts"
+export QLIB_PYTHON="$VENV/bin/python"
+stage() {
+  [[ -n "${QLIB_JOB_RUN_ID:-}" ]] || return 0
+  timeout 30 "$VENV/bin/python" "$SCRIPTS/ops.py" stage "$1" >/dev/null 2>&1 || true
+}
+alert() {
+  local stage_name="$1" reason="$2" target="$3" msg="$4"
+  log "ALERT: $msg"
+  "$SCRIPTS/alert.sh" "$stage_name" "$reason" "$msg" --target "$target" --title "[qlib cn_data] ${reason}" \
+    >/dev/null || true
+}
 
-# If a heavy production_pipeline (e.g. DDG-DA) is still running, postpone.
-WAIT_IDLE="${QLIB_ROOT}/apps/studio/scripts/run_when_pipeline_idle.sh"
-if [[ -x "$WAIT_IDLE" ]]; then
-  busy="$(pgrep -f '/data/ai/qlib/\.venv/bin/python .*/production_pipeline\.py' 2>/dev/null || true)"
-  # Ignore ourselves if somehow matched; daily script is bash, not the python pipeline.
-  if [[ -n "$busy" ]]; then
-    log "Heavy pipeline running (pids: $(echo "$busy" | tr '\n' ' ')); waiting until idle before daily work"
-    # Already holding flock; wait inline so cron start is effectively postponed.
-    MAX_WAIT_SEC="${MAX_WAIT_SEC:-21600}" POLL_SEC="${POLL_SEC:-60}" \
-      "$WAIT_IDLE" /bin/true
-    log "Pipeline idle; continue daily update"
-  fi
+
+exec 8>"$UPDATE_LOCK"
+if ! flock -n 8; then
+  log "Another update is running (lock: $UPDATE_LOCK); exit"
+  exit 0
 fi
 
 fetch_json() {
@@ -149,16 +156,6 @@ set_status() {
     --file "$STATUS_FILE" "$@" >/dev/null || log "WARN: cannot write $STATUS_FILE"
 }
 
-alert() {
-  local msg="[qlib cn_data] $*"
-  log "ALERT: $msg"
-  [[ -n "${QLIB_DATA_ALERT_WEBHOOK_URL:-}" ]] || return 0
-  local body
-  body="$("$VENV/bin/python" -c 'import json,sys; m=sys.argv[1]; print(json.dumps({"msg_type":"text","content":{"text":m},"msgtype":"text","text":{"content":m}}, ensure_ascii=False))' "$msg")"
-  curl -fsS -m 15 -H 'Content-Type: application/json' -d "$body" "$QLIB_DATA_ALERT_WEBHOOK_URL" >/dev/null \
-    || log "WARN: alert webhook failed"
-}
-
 patch_yaml_end() {
   local yaml="$1" end="$2"
   [[ -f "$yaml" ]] || { log "WARN: missing yaml $yaml"; return 0; }
@@ -184,6 +181,7 @@ else:
 PY
 }
 
+stage data_update
 RUN_MODE="daily"
 [[ "$RETRY_RELEASE" -eq 1 ]] && RUN_MODE="retry"
 log "==== daily cn_data update start (mode=$RUN_MODE) ===="
@@ -286,32 +284,35 @@ fi
 # (avoid patching an incomplete session before close).
 TODAY="$(date '+%Y-%m-%d')"
 DOW="$(date '+%u')"  # 1=Mon .. 5=Fri
-PATCH_UNTIL="$TODAY"
-# Before 16:00 local, only catch up through previous calendar day.
-if [[ "$(date '+%H%M')" < "1600" ]]; then
-  PATCH_UNTIL="$("$VENV/bin/python" - <<'PY'
-from datetime import date, timedelta
-d = date.today() - timedelta(days=1)
-while d.weekday() >= 5:
-    d -= timedelta(days=1)
-print(d.isoformat())
-PY
-)"
-fi
 # Releases normally trail by one session; only a lag beyond that is "stale".
-LAG_FLOOR="$("$VENV/bin/python" - "$PATCH_UNTIL" <<'PY'
+read -r PATCH_UNTIL LAG_FLOOR CAL_SOURCE < <("$VENV/bin/python" - "$CN_DATA/calendars/day_future.txt" <<'PY'
 import sys
-from datetime import date, timedelta
-d = date.fromisoformat(sys.argv[1]) - timedelta(days=1)
-while d.weekday() >= 5:
-    d -= timedelta(days=1)
-print(d.isoformat())
+from datetime import datetime, timedelta
+from pathlib import Path
+now = datetime.now()
+upto = now.date() if now.hour >= 16 else now.date() - timedelta(days=1)
+cal = Path(sys.argv[1])
+days = cal.read_text().split() if cal.is_file() else []
+if days and days[-1] >= now.date().isoformat():
+    past = [d for d in days if d <= upto.isoformat()]
+    print(past[-1], past[-2], "calendar")
+else:
+    def back(d):
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+        return d
+    t = back(upto)
+    print(t, back(t - timedelta(days=1)), "weekdays")
 PY
-)"
+)
+if [[ "$CAL_SOURCE" != "calendar" ]]; then
+  log "WARN: no future trading calendar; falling back to weekdays"
+fi
 if [[ "$DOW" -le 5 && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" && "$ALLOW_SINA" -eq 0 ]]; then
   if [[ "$CAL_END" < "$LAG_FLOOR" ]]; then
     set_status status=stale reason="${RELEASE_ERROR:-release_lag}" calendar_end="$CAL_END" expected="$PATCH_UNTIL" tag="$(cat "$STATE_FILE" 2>/dev/null || true)"
-    alert "数据停更：calendar_end=$CAL_END，期望 $PATCH_UNTIL，原因 ${RELEASE_ERROR:-release_lag}；未做 Sina 补丁（需要时加 --allow-sina-patch）"
+    alert data.stale "${RELEASE_ERROR:-release_lag}" "$PATCH_UNTIL" \
+      "数据停更：calendar_end=$CAL_END，期望 $PATCH_UNTIL，原因 ${RELEASE_ERROR:-release_lag}；未做 Sina 补丁（需要时加 --allow-sina-patch）"
   else
     set_status status=lagging reason="${RELEASE_ERROR:-release_lag}" calendar_end="$CAL_END" expected="$PATCH_UNTIL" tag="$(cat "$STATE_FILE" 2>/dev/null || true)"
     log "calendar_end=$CAL_END trails $PATCH_UNTIL by one session (normal release lag); no interim patch"
@@ -356,8 +357,12 @@ elif [[ "$DOW" -le 5 && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" ]]; then
 elif [[ -n "$CAL_END" && ! "$CAL_END" < "$PATCH_UNTIL" ]] || [[ "$DOW" -gt 5 ]]; then
   set_status status=ok calendar_end="$CAL_END" tag="$(cat "$STATE_FILE" 2>/dev/null || true)" release_error="$RELEASE_ERROR"
 fi
+if [[ -n "$CAL_END" && ! "$CAL_END" < "$LAG_FLOOR" ]]; then
+  "$SCRIPTS/alert.sh" --resolve data.stale >/dev/null || true
+fi
 
 # Align csi*/all instrument ends with calendar (avoid stale prediction pool).
+stage instruments_sync
 log "sync instrument ends"
 (
   cd "$QLIB_ROOT/apps/studio"
@@ -379,34 +384,26 @@ EVOLVE_ARGS=(evolve-daily)
 if [[ "$SKIP_CHALLENGER" -eq 1 ]]; then
   EVOLVE_ARGS+=(--skip-challenger)
 fi
-log "production_pipeline ${EVOLVE_ARGS[*]}"
-if ! (
-  cd "$QLIB_ROOT/apps/studio"
-  export PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}"
-  export MLFLOW_TRACKING_URI="file:${QLIB_ROOT}/examples/mlruns"
-  "$VENV/bin/python" scripts/production_pipeline.py "${EVOLVE_ARGS[@]}"
-); then
-  log "WARN: evolve-daily failed; fallback evolve-daily --skip-challenger"
-  if ! (
+run_pipeline() {
+  (
     cd "$QLIB_ROOT/apps/studio"
     export PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}"
-    export MLFLOW_TRACKING_URI="file:${QLIB_ROOT}/examples/mlruns"
-    "$VENV/bin/python" scripts/production_pipeline.py evolve-daily --skip-challenger
-  ); then
-    log "WARN: production_pipeline failed; fallback qrun"
-    cd "$QLIB_ROOT/examples"
-    qrun "$QRUN_YAML"
-    (
-      cd "$QLIB_ROOT/apps/studio/backend"
-      export PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}"
-      "$VENV/bin/python" - <<'PY'
-from app.services.board_cache import cache_clear
-from app.services.prediction_tracker import backfill_prediction_outcomes, learning_stats
-cache_clear()
-print("backfill", backfill_prediction_outcomes())
-print("stats", learning_stats())
-PY
-    )
-  fi
+    "$VENV/bin/python" scripts/production_pipeline.py "$@" 8>&-
+  )
+}
+log "production_pipeline ${EVOLVE_ARGS[*]}"
+RC=0
+run_pipeline "${EVOLVE_ARGS[@]}" || RC=$?
+if [[ "$RC" -ne 0 ]]; then
+  log "WARN: evolve-daily failed (exit $RC); fallback evolve-daily --skip-challenger"
+  RC=0
+  run_pipeline evolve-daily --skip-challenger || RC=$?
 fi
+if [[ "$RC" -ne 0 ]]; then
+  # The previous release stays live; an off-pipeline qrun would hide the failure.
+  alert daily.publication "exit_$RC" "${CAL_END:-$TODAY}" "日更未发布新信号（exit $RC），继续沿用上一版"
+  log "==== failed (evolve-daily exit $RC) data_updated=$DATA_UPDATED ===="
+  exit "$RC"
+fi
+"$SCRIPTS/alert.sh" --resolve daily.publication >/dev/null || true
 log "==== done (data + evolve-daily) data_updated=$DATA_UPDATED ===="

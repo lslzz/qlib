@@ -125,23 +125,25 @@ def evaluate_factor_dual_window(
     daily_ic.sort(key=lambda x: x[0])
     ic_df = pd.DataFrame(daily_ic, columns=["date", "ic", "rank_ic", "n"])
 
-    def _stats(sub: pd.DataFrame) -> dict[str, float]:
-        ic_m = float(sub["ic"].mean())
-        ic_s = float(sub["ic"].std(ddof=0)) or 1e-12
-        ric_m = float(sub["rank_ic"].mean())
-        ric_s = float(sub["rank_ic"].std(ddof=0)) or 1e-12
+    def _ratio(x: pd.Series) -> float | None:
+        v = float(x.std(ddof=1)) if len(x) >= 2 else 0.0
+        return round(float(x.mean()) / v, 4) if v > 1e-12 else None
+
+    def _stats(sub: pd.DataFrame) -> dict[str, Any]:
         return {
             "n_days": int(len(sub)),
-            "ic_mean": round(ic_m, 5),
-            "icir": round(ic_m / ic_s, 4),
-            "rank_ic_mean": round(ric_m, 5),
-            "rank_icir": round(ric_m / ric_s, 4),
+            "ic_mean": round(float(sub["ic"].mean()), 5),
+            "icir": _ratio(sub["ic"]),
+            "rank_ic_mean": round(float(sub["rank_ic"].mean()), 5),
+            "rank_icir": _ratio(sub["rank_ic"]),
         }
 
     long_sub = ic_df.tail(long_days)
     short_sub = ic_df.tail(short_days)
     s_long = _stats(long_sub)
     s_short = _stats(short_sub)
+    if s_long["icir"] is None:
+        return {"passed": False, "reason": "icir_undefined", "long_252d": s_long, "short_40d": s_short}
 
     corr_with_champ = None
     if champion_pred is not None and not champion_pred.empty:
@@ -184,10 +186,17 @@ def run_industry_and_microstructure_gate(cfg: dict[str, Any] | None = None) -> d
 
     cal = D.calendar()
     lookback = 310
-    end = str(pd.Timestamp(cal[-1]).date())
-    start = str(pd.Timestamp(cal[-min(len(cal), lookback)]).date())
-    instruments = D.instruments(cfg["market"]["instruments"])
+    from app.services.production.factor_contract import validate_factor
+    from app.services.production.factor_promote import data_version, quarantine_reason
+    from app.services.production.time_contract import label_future_offsets
+
     label_expr = cfg["label"]["expression"]
+    horizon = label_future_offsets(label_expr)[1]
+    if len(cal) <= horizon + 30:
+        return {"ok": False, "error": "calendar too short"}
+    end = str(pd.Timestamp(cal[-1 - horizon]).date())
+    start = str(pd.Timestamp(cal[-min(len(cal), lookback + horizon)]).date())
+    instruments = D.instruments(cfg["market"]["instruments"])
 
     base_df = D.features(
         instruments,
@@ -222,11 +231,18 @@ def run_industry_and_microstructure_gate(cfg: dict[str, Any] | None = None) -> d
     results: list[dict[str, Any]] = []
     for name, ser in ind_factors.items():
         ev = evaluate_factor_dual_window(ser, base_df["label"], champion_pred=champ_series)
-        results.append({"name": name, "family": "industry_relative", "expression": None, **ev})
+        results.append({"name": name, "family": "industry_relative", "expression": None, **ev,
+                        "usage": "research_only", "limitation": "industry map is a current snapshot, not point-in-time"})
 
     # Also test Qlib-expression microstructure candidates
     for cand in QLIB_MICROSTRUCTURE_CANDIDATES:
         try:
+            spec = validate_factor(cand["expression"])
+            held = quarantine_reason(cfg, cand["name"], spec.expression)
+            if held:
+                results.append({"name": cand["name"], "family": "qlib_microstructure", "factor_id": spec.factor_id,
+                                "passed": False, "reason": held})
+                continue
             fdf = D.features(
                 instruments,
                 [cand["expression"], label_expr],
@@ -246,6 +262,7 @@ def run_industry_and_microstructure_gate(cfg: dict[str, Any] | None = None) -> d
                     "name": cand["name"],
                     "family": "qlib_microstructure",
                     "expression": cand["expression"],
+                    "factor_id": spec.factor_id,
                     "description": cand["description"],
                     **ev,
                 }
@@ -253,11 +270,14 @@ def run_industry_and_microstructure_gate(cfg: dict[str, Any] | None = None) -> d
         except Exception as exc:
             results.append({"name": cand["name"], "family": "qlib_microstructure", "passed": False, "reason": str(exc)})
 
-    results.sort(key=lambda r: (r.get("long_252d") or {}).get("icir", -99.0), reverse=True)
+    results.sort(key=lambda r: ((r.get("long_252d") or {}).get("icir") if (r.get("long_252d") or {}).get("icir")
+                                is not None else -99.0), reverse=True)
     out = {
         "ok": True,
         "evaluated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "window": {"start": start, "end": end},
+        "window_note": "short window is a subset of the long window",
+        "data_version": data_version(cfg),
         "passed": [r for r in results if r.get("passed")],
         "all_candidates": results,
     }

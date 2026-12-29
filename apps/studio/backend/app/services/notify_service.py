@@ -117,20 +117,29 @@ def build_webhook_payload(webhook_url: str, title: str, markdown_body: str) -> d
     return {"title": title, "text": markdown_body}
 
 
+def _alert_url(webhook_url: str | None = None) -> str:
+    return (webhook_url or os.environ.get("QLIB_OPS_ALERT_WEBHOOK_URL")
+            or os.environ.get("QLIB_DATA_ALERT_WEBHOOK_URL") or "").strip()
+
+
 def send_alert(
     title: str,
-    markdown_body: str,
+    markdown: str,
     *,
     webhook_url: str | None = None,
     timeout: int = 8,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Ops alert via ``QLIB_DATA_ALERT_WEBHOOK_URL``; returns ``sent=False`` when unset."""
-    url = (webhook_url or os.environ.get("QLIB_DATA_ALERT_WEBHOOK_URL") or "").strip()
+    """Ops alert on its own channel; never borrows the rebalance webhook."""
+    url = _alert_url(webhook_url)
+    if dry_run:
+        return {"ok": True, "sent": False, "dry_run": True, "configured": bool(url), "title": title,
+                "markdown": markdown}
     if not url:
         return {"ok": True, "sent": False, "reason": "webhook_not_configured"}
     if not (url.startswith("https://") or url.startswith("http://")):
         return {"ok": False, "sent": False, "reason": "invalid_webhook_url"}
-    payload = build_webhook_payload(url, title, markdown_body)
+    payload = build_webhook_payload(url, title, markdown)
     req = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -140,9 +149,18 @@ def send_alert(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
+            body = resp.read(2048)
     except Exception as e:
-        return {"ok": False, "sent": False, "reason": f"send_failed:{e}"}
-    return {"ok": 200 <= status < 300, "sent": True, "status_code": status}
+        return {"ok": False, "sent": False, "reason": f"send_failed:{type(e).__name__}"}
+    try:
+        reply = json.loads(body or b"{}")
+    except ValueError:
+        reply = {}
+    code = (reply.get("code") or reply.get("errcode") or 0) if isinstance(reply, dict) else 0
+    if code:
+        return {"ok": False, "sent": False, "reason": f"rejected:{code}", "status_code": status}
+    ok = 200 <= status < 300
+    return {"ok": ok, "sent": ok, "status_code": status}
 
 
 def send_rebalance_webhook(

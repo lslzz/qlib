@@ -11,15 +11,14 @@ import numpy as np
 import pandas as pd
 
 from app.services.production.config import load_pipeline_config
+from app.services.production.evaluation_contract import InsufficientSample, label_horizon, last_mature_date, normalize_index
 from app.services.production.universe import filter_pred_tradeable, is_tradeable
 
 
-def _load_pred(cfg: dict[str, Any]) -> pd.DataFrame:
+def _pinned_signal(cfg: dict[str, Any], cur: dict[str, Any]) -> pd.DataFrame:
     import pickle
 
-    from app.services.production.publication import current_signal_paths
-
-    path = current_signal_paths(cfg)["pred"]
+    path = cur["pred"]
     if not path.exists():
         raise FileNotFoundError(f"missing signal: {path}")
     with path.open("rb") as f:
@@ -27,6 +26,12 @@ def _load_pred(cfg: dict[str, Any]) -> pd.DataFrame:
     if isinstance(pred, pd.Series):
         pred = pred.to_frame(name="score")
     return pred
+
+
+def _load_pred(cfg: dict[str, Any]) -> pd.DataFrame:
+    from app.services.production.publication import current_signal_paths
+
+    return _pinned_signal(cfg, current_signal_paths(cfg))
 
 
 def _label_frame(cfg: dict[str, Any], start: str, end: str) -> pd.Series:
@@ -40,12 +45,14 @@ def _label_frame(cfg: dict[str, Any], start: str, end: str) -> pd.Series:
     df = D.features(instruments, [expr], start_time=start, end_time=end, freq="day")
     if df is None or df.empty:
         return pd.Series(dtype=float)
-    s = df.iloc[:, 0]
+    s = normalize_index(df.iloc[:, 0]).copy()
     s.name = "label"
     return s
 
 
 def compute_ic_metrics(pred: pd.DataFrame, label: pd.Series) -> dict[str, Any]:
+    if isinstance(label.index, pd.MultiIndex) and isinstance(pred.index, pd.MultiIndex):
+        pred, label = normalize_index(pred), normalize_index(label)
     aligned = pred["score"].align(label, join="inner")
     score, lab = aligned[0], aligned[1]
     if score.empty:
@@ -67,7 +74,7 @@ def compute_ic_metrics(pred: pd.DataFrame, label: pd.Series) -> dict[str, Any]:
         if s.empty:
             return None, None
         mean = float(s.mean())
-        std = float(s.std(ddof=0))
+        std = float(s.std(ddof=1)) if len(s) >= 2 else 0.0
         # One day or a constant IC series has no dispersion: ICIR is undefined, not huge.
         return mean, (mean / std if len(s) >= 2 and std > 1e-12 else None)
 
@@ -88,26 +95,44 @@ def topk_hit_rate(
     cfg: dict[str, Any],
     topk: int = 10,
 ) -> dict[str, Any]:
-    """Main-board only: fraction of days where mean label of TopK > 0."""
-    pred_t = filter_pred_tradeable(pred, cfg)
-    aligned = pred_t["score"].align(label, join="inner")
-    score, lab = aligned[0], aligned[1]
-    df = pd.DataFrame({"score": score, "label": lab}).dropna()
-    hits = 0
-    days = 0
-    for _, g in df.groupby(level="datetime"):
-        if len(g) < topk:
+    """Lock the TopK on decision-day eligibility and score, then settle their labels."""
+    pred_t = normalize_index(filter_pred_tradeable(pred, cfg))
+    score = pd.to_numeric(pred_t["score"], errors="coerce")
+    score = score[np.isfinite(score.to_numpy(dtype=float))]
+    if isinstance(label.index, pd.MultiIndex):
+        label = normalize_index(label)
+        # Rows of the label frame are that day's index members, whether or not their label exists.
+        score = score[score.index.isin(label.index)]
+    else:
+        score = score.iloc[0:0]
+    frame = score.rename("score").reset_index()
+    frame = frame.sort_values(["datetime", "score", "instrument"], ascending=[True, False, True], kind="mergesort")
+    sizes = frame.groupby("datetime")["score"].transform("size")
+    short_days = int(frame.loc[sizes < topk, "datetime"].nunique())
+    top = frame[sizes >= topk].groupby("datetime", sort=False).head(topk).set_index(["datetime", "instrument"])
+    top["label"] = label.reindex(top.index) if len(top) else pd.Series(dtype=float)
+    days = hits = 0
+    incomplete: list[str] = []
+    for dt, g in top.groupby(level="datetime"):
+        if g["label"].isna().any():
+            incomplete.append(str(pd.Timestamp(dt).date()))
             continue
-        top = g.nlargest(topk, "score")
         days += 1
-        if float(top["label"].mean()) > 0:
-            hits += 1
+        hits += int(float(g["label"].mean()) > 0)
+    n_top = int(len(top))
+    missing = int(top["label"].isna().sum()) if n_top else 0
     return {
         "topk": topk,
         "days": days,
         "hit_days": hits,
         "hit_rate": None if days == 0 else round(hits / days, 4),
+        "selected_days": days + len(incomplete),
+        "incomplete_days": len(incomplete),
+        "incomplete_dates": incomplete,
+        "skipped_days_under_topk": short_days,
+        "missing_label_rate": round(missing / n_top, 4) if n_top else None,
         "definition": "share of dates whose TopK mean label > 0 (not a per-stock hit or trade win rate)",
+        "selection": "decision-day members ranked by score then code; labels attached afterwards",
         "universe": "tradeable_main_board",
     }
 
@@ -153,7 +178,14 @@ def evaluate_pred_frame(
     else:
         pred_w = pred
     label = _label_frame(cfg, start, end)
+    if isinstance(pred_w.index, pd.MultiIndex):
+        pred_w = normalize_index(pred_w)
     metrics = compute_ic_metrics(pred_w, label)
+    if isinstance(label.index, pd.MultiIndex) and isinstance(pred_w.index, pd.MultiIndex):
+        in_universe = label.reindex(pred_w.index[pred_w.index.isin(label.index)])
+        n_in, n_labeled = int(len(in_universe)), int(in_universe.notna().sum())
+    else:
+        n_in = n_labeled = 0
     hit = topk_hit_rate(pred_w, label, cfg, topk=topk)
     metrics_mb = compute_ic_metrics(filter_pred_tradeable(pred_w, cfg), label)
     return {
@@ -163,19 +195,58 @@ def evaluate_pred_frame(
         "ic_all": metrics,
         "ic_main_board": metrics_mb,
         "topk_main_board": hit,
+        "sample": {
+            "pred_rows": int(len(pred_w)),
+            "universe_rows": int(len(label)),
+            "rows_in_universe": n_in,
+            "labeled_rows": n_labeled,
+            "universe_coverage": round(n_in / len(label), 4) if len(label) else None,
+            "label_coverage": round(n_labeled / n_in, 4) if n_in else None,
+            "universe": (cfg.get("market") or {}).get("instruments"),
+        },
+        "protocol": _protocol(cfg),
     }
 
 
+def _protocol(cfg: dict[str, Any]) -> dict[str, Any]:
+    try:
+        horizon = label_horizon(cfg)
+    except Exception:
+        horizon = None
+    return {"icir": "mean/std(ddof=1)", "label_horizon_sessions": horizon,
+            "note": "n_days counts correlated, overlapping-label dates, not independent samples"}
+
+
+def report_identity(cfg: dict[str, Any], cur: dict[str, Any]) -> dict[str, Any]:
+    """Bind a report to the one release its numbers were computed from."""
+    from app.services.production.publication import data_version, history_classes, label_id, open_release
+
+    out: dict[str, Any] = {"release_id": cur.get("release_id"), "evaluation_label_id": label_id(cfg.get("label")),
+                           "evaluation_data_version": data_version(cfg)}
+    if cur.get("release_id"):
+        rel = open_release(cfg, cur["release_id"])
+        for k in ("model_version", "data_version", "label_id", "asof", "published_at", "effective_from"):
+            out[k] = rel.meta.get(k)
+        out["history"] = history_classes(cfg, rel)
+    return out
+
+
 def evaluate_production_signal(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    from app.services.production.publication import current_signal_paths
+
     cfg = cfg or load_pipeline_config()
-    pred = _load_pred(cfg)
+    cur = current_signal_paths(cfg)
+    pred = _pinned_signal(cfg, cur)
     if isinstance(pred.index, pd.MultiIndex):
         dts = pred.index.get_level_values("datetime")
         start = str(pd.Timestamp(dts.min()).date())
-        end = str(pd.Timestamp(dts.max()).date())
+        end = min(str(pd.Timestamp(dts.max()).date()), last_mature_date(cfg))
+        if end < start:
+            raise InsufficientSample(f"no mature signal date on or before {end}")
     else:
         start, end = "2025-01-01", datetime.now().strftime("%Y-%m-%d")
     out = evaluate_pred_frame(cfg, pred, start=start, end=end)
+    out["identity"] = report_identity(cfg, cur)
     path = Path(cfg["paths"]["report_dir"]) / "latest_eval.json"
     path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     return out
@@ -192,8 +263,11 @@ def run_accuracy_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     from app.services.production.common import dump_json, state_path
     from app.services.production.evaluation_contract import label_horizon, last_mature_date
 
+    from app.services.production.publication import current_signal_paths
+
     cfg = cfg or load_pipeline_config()
-    pred = _load_pred(cfg)
+    cur = current_signal_paths(cfg)
+    pred = _pinned_signal(cfg, cur)
     if not isinstance(pred.index, pd.MultiIndex) or "datetime" not in (pred.index.names or []):
         raise ValueError("production signal must be MultiIndex(datetime, instrument)")
 
@@ -209,9 +283,8 @@ def run_accuracy_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "recent_40": recent_window_bounds(cfg, pred, lookback_days=40),
     }
 
-    from app.services.production.publication import current_signal_paths
-
-    meta_path = current_signal_paths(cfg)["meta"]
+    meta_path = cur["meta"]
+    identity = report_identity(cfg, cur)
     signal_meta = {}
     if meta_path.exists():
         try:
@@ -221,6 +294,7 @@ def run_accuracy_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 
     out: dict[str, Any] = {
         "ok": True,
+        "identity": identity,
         "signal_meta": {
             "asof": signal_meta.get("asof"),
             "published_at": signal_meta.get("published_at"),
@@ -234,7 +308,8 @@ def run_accuracy_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     for name, (start, end) in windows.items():
-        out["windows"][name] = evaluate_pred_frame(cfg, pred, start=start, end=end)
+        out["windows"][name] = {**evaluate_pred_frame(cfg, pred, start=start, end=end), "identity": identity}
+    out["window_note"] = "recent_40 is a subset of recent_252"
 
     report_dir = Path(cfg["paths"]["report_dir"])
     report_dir.mkdir(parents=True, exist_ok=True)

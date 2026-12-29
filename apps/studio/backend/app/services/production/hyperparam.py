@@ -25,7 +25,9 @@ LGB_OVERLAY_KEYS = (
 
 def load_applied_lgb_kwargs(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg = cfg or load_pipeline_config()
-    path = state_path(cfg, "applied_lgb_kwargs.json")
+    from app.services.production.research_store import locate
+
+    path = locate(cfg, "state_dir", "applied_lgb_kwargs.json")
     if not path.exists():
         return {}
     try:
@@ -43,7 +45,9 @@ def apply_best_hyperparams(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     import json
 
     cfg = cfg or load_pipeline_config()
-    src = state_path(cfg, "last_hyperparam.json")
+    from app.services.production.research_store import locate
+
+    src = locate(cfg, "state_dir", "last_hyperparam.json")
     if not src.exists():
         return {"ok": False, "skipped": True, "reason": "no_last_hyperparam"}
     try:
@@ -96,7 +100,9 @@ def _valid_icir(model, dataset) -> float:
     if len(ics) < 10:
         return float("-inf")
     s = pd.Series(ics)
-    std = float(s.std(ddof=0)) or 1e-12
+    std = float(s.std(ddof=1))
+    if not std > 1e-12:
+        return float("-inf")
     return float(s.mean() / std)
 
 

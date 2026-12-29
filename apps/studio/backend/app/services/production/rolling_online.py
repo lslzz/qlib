@@ -6,6 +6,8 @@ so Studio can run without a Mongo TaskManager.
 
 from __future__ import annotations
 
+import json
+import os
 import pickle
 from datetime import datetime
 from pathlib import Path
@@ -13,10 +15,12 @@ from typing import Any
 
 import pandas as pd
 
-from app.services.production.common import dump_json, ensure_qlib, report_subdir, state_path
+from app.services.production.common import dump_json, ensure_qlib, state_path
 from app.services.production.config import load_pipeline_config
+from app.services.production.research_store import root
 from app.services.production.time_contract import (
     PROTOCOL,
+    enforce_tasks_strict,
     label_future_offsets,
     provider_calendar,
     strict_segments,
@@ -25,8 +29,52 @@ from app.services.production.time_contract import (
 from app.services.production.universe import filter_pred_tradeable
 
 
+def research_dir(cfg: dict[str, Any]) -> Path:
+    """Exclusive area for rolling experiments; legacy production files stay untouched."""
+    return root(cfg) / "rolling"
+
+
 def _manager_path(cfg: dict[str, Any]) -> Path:
-    return state_path(cfg, "rolling_online_manager.pkl")
+    return research_dir(cfg) / "manager.pkl"
+
+
+def signal_path(cfg: dict[str, Any]) -> Path:
+    return research_dir(cfg) / "pred.pkl"
+
+
+def _save_manager(manager: Any, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    manager.to_pickle(str(tmp))
+    if path.exists():
+        os.replace(path, path.with_suffix(".prev.pkl"))
+    os.replace(tmp, path)
+
+
+class StrictRollingHook:
+    """Enforce every label boundary and fit window on each generated task."""
+
+    def __init__(self, max_future: int, tasks_log: str | None = None):
+        self.max_future = int(max_future)
+        self.tasks_log = tasks_log
+
+    def __call__(self, task: dict[str, Any], rg: Any) -> None:
+        from qlib.workflow.task.gen import handler_mod
+
+        handler_mod(task, rg)
+        cal = [str(pd.Timestamp(d).date()) for d in rg.ta.cals]
+        enforce_tasks_strict(cal, [task], max_future=self.max_future)
+        ds = task["dataset"]["kwargs"]
+        segs = ds["segments"]
+        h = ds["handler"]["kwargs"]
+        h["fit_start_time"], h["fit_end_time"] = segs["train"]
+        if h.get("start_time") is not None and pd.Timestamp(h["start_time"]) > segs["train"][0]:
+            h["start_time"] = segs["train"][0]
+        if self.tasks_log:
+            Path(self.tasks_log).parent.mkdir(parents=True, exist_ok=True)
+            with open(self.tasks_log, "a", encoding="utf-8") as f:
+                f.write(json.dumps({k: [str(pd.Timestamp(x).date()) if x is not None else None for x in v]
+                                    for k, v in {**segs, "fit": segs["train"]}.items()}) + "\n")
 
 
 def _build_rolling_task(cfg: dict[str, Any], end: str) -> dict[str, Any]:
@@ -126,7 +174,8 @@ def _make_manager(cfg: dict[str, Any], end: str):
 
     caps = cfg.get("capabilities", {}).get("rolling_online") or {}
     rolling_step = int(caps.get("rolling_step") or 40)
-    exp_name = caps.get("experiment_name") or "studio_rolling_online"
+    # A fresh experiment so earlier legacy or superseded tasks are never collected into this one.
+    exp_name = f"{caps.get('experiment_name') or 'studio_rolling_online'}_strict_{datetime.now():%Y%m%d%H%M%S}"
     task = _build_rolling_task(cfg, end)
     # The template is already strict train->valid->test; RollingGen shifts segments by whole
     # sessions, and trunc_days re-guards valid/train against each new test window.
@@ -137,6 +186,8 @@ def _make_manager(cfg: dict[str, Any], end: str):
             step=rolling_step,
             rtype=RollingGen.ROLL_SD,
             trunc_days=strict_trunc_days(cfg["label"]["expression"]),
+            ds_extra_mod_func=StrictRollingHook(label_future_offsets(cfg["label"]["expression"])[1],
+                                                str(research_dir(cfg) / "tasks.jsonl")),
         ),
         trusted=True,
     )
@@ -147,7 +198,7 @@ def _make_manager(cfg: dict[str, Any], end: str):
 
 
 def _manager_contract_id(cfg: dict[str, Any]) -> dict[str, str]:
-    return {"protocol": PROTOCOL, "label": str(cfg["label"]["expression"])}
+    return {"protocol": PROTOCOL, "label": str(cfg["label"]["expression"]), "hook": "strict_rolling_v1"}
 
 
 def first_train(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -172,7 +223,7 @@ def first_train(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             prepare_error = prepare_error or str(e)
             signals = None
     path = _manager_path(cfg)
-    manager.to_pickle(str(path))
+    _save_manager(manager, path)
     published = _publish_signals(cfg, signals, source="rolling_online.first_train")
     out = {
         "ok": bool(published.get("ok")),
@@ -197,7 +248,10 @@ def routine(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 
     path = _manager_path(cfg)
     if not path.exists():
-        return first_train(cfg)
+        out = {"ok": False, "action": "routine", "error": "no_manager: run rolling-online first",
+               "manager_path": str(path), "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        dump_json(state_path(cfg, "last_rolling_online.json"), out)
+        return out
     manager = OnlineManager.load(str(path))
     found = getattr(manager, "studio_time_contract", None)
     expected = _manager_contract_id(cfg)
@@ -231,7 +285,7 @@ def routine(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
                 signals = None
     manager.signals = _dedupe_signals(manager.signals)
     signals = _dedupe_signals(signals)
-    manager.to_pickle(str(path))
+    _save_manager(manager, path)
     published = _publish_signals(cfg, signals, source="rolling_online.routine")
     out = {
         "ok": bool(published.get("ok")),
@@ -254,7 +308,7 @@ def _dedupe_signals(signals: Any) -> Any:
 
 
 def _publish_signals(cfg: dict[str, Any], signals: Any, *, source: str) -> dict[str, Any]:
-    """Persist OnlineManager signals into production signal dir when available."""
+    """Persist OnlineManager signals as a research candidate."""
     if signals is None:
         return {"ok": False, "reason": "empty_signals"}
     if isinstance(signals, dict):
@@ -291,11 +345,12 @@ def _publish_signals(cfg: dict[str, Any], signals: Any, *, source: str) -> dict[
         return {"ok": False, "reason": f"unsupported_type:{type(signals)}"}
 
     pred = _dedupe_signals(pred).sort_index()
-    signal_dir = Path(cfg["paths"]["signal_dir"])
-    signal_dir.mkdir(parents=True, exist_ok=True)
-    rolling_path = signal_dir / "pred_rolling.pkl"
-    with rolling_path.open("wb") as f:
+    rolling_path = signal_path(cfg)
+    rolling_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = rolling_path.with_name(f".pred.tmp-{os.getpid()}")
+    with tmp.open("wb") as f:
         pickle.dump(pred, f)
+    os.replace(tmp, rolling_path)
     tradeable = filter_pred_tradeable(pred, cfg)
     asof = None
     if isinstance(pred.index, pd.MultiIndex) and "datetime" in (pred.index.names or []):
@@ -312,22 +367,42 @@ def _publish_signals(cfg: dict[str, Any], signals: Any, *, source: str) -> dict[
         "candidate_path": str(rolling_path),
         "published_live": False,
     }
-    # keep a rolling-specific copy
-    rdir = report_subdir(cfg, "rolling_online")
-    with (rdir / "signals.pkl").open("wb") as f:
-        pickle.dump(pred, f)
-    dump_json(rdir / "meta.json", meta)
+    dump_json(rolling_path.parent / "meta.json", {**meta, "usage": "research_candidate"})
     return {"ok": True, **meta}
 
 
 def run_rolling_online(cfg: dict[str, Any] | None = None, *, mode: str = "auto") -> dict[str, Any]:
-    """auto: routine if manager exists else first_train; first|routine explicit."""
+    """auto|routine: resume an existing manager; first: start a new one explicitly."""
+    import fcntl
+
     cfg = cfg or load_pipeline_config()
     mode = (mode or "auto").lower()
-    if mode == "first":
-        return first_train(cfg)
-    if mode == "routine":
-        return routine(cfg)
-    if _manager_path(cfg).exists():
-        return routine(cfg)
-    return first_train(cfg)
+    if mode not in ("auto", "first", "routine"):
+        raise ValueError(f"unknown rolling mode: {mode}")
+    if not ((cfg.get("capabilities") or {}).get("rolling_online") or {}).get("enabled", True):
+        out = {"ok": False, "skipped": True, "reason": "rolling_online_disabled"}
+        dump_json(state_path(cfg, "last_rolling_online.json"), out)
+        return out
+    research_dir(cfg).mkdir(parents=True, exist_ok=True)
+    with (research_dir(cfg) / ".lock").open("a") as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"ok": False, "status": "busy", "reason": "rolling_online_running"}
+        return first_train(cfg) if mode == "first" else routine(cfg)
+
+
+def restore_previous_manager(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Swap the previous research manager back in."""
+    path = _manager_path(cfg)
+    prev = path.with_suffix(".prev.pkl")
+    if not prev.is_file():
+        return {"ok": False, "reason": "no_previous_manager"}
+    tmp = path.with_suffix(".swap.pkl")
+    if path.exists():
+        os.replace(path, tmp)
+        os.replace(prev, path)
+        os.replace(tmp, prev)
+    else:
+        os.replace(prev, path)
+    return {"ok": True, "manager_path": str(path)}

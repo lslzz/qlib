@@ -291,7 +291,8 @@ def ddgda_working_dir(cfg: dict[str, Any], step: int) -> Path:
     Dirs are keyed by universe; a cached CSI800 proxy must never feed a CSI300 run.
     """
     caps = cfg.get("capabilities", {}).get("dynamic_bench") or {}
-    state_root = Path(cfg["paths"]["state_dir"])
+    state_root = Path(caps.get("ddgda_cache_root") or cfg["paths"]["state_dir"])
+    state_root.mkdir(parents=True, exist_ok=True)
     prefix = f"ddgda_{bench_market(cfg)}_h{rolling_horizon(cfg)}_s{step}_"
     fresh = state_root / f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S')}"
     if caps.get("ddgda_working_dir"):

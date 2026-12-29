@@ -26,6 +26,7 @@ def build_handler_dataset(
     from qlib.data.dataset import DatasetH
 
     from app.services.production.common import calendar_end, ensure_qlib
+    from app.services.production.factor_contract import validate_factor
     from app.services.production.factor_promote import load_extra_features, signal_meta_extra_names
     from app.services.production.handlers import Alpha158Promoted
     from app.services.production.time_contract import (
@@ -59,6 +60,8 @@ def build_handler_dataset(
     names = extra_names
     if names is None and align_signal_meta:
         names = signal_meta_extra_names(cfg)
+        if names is None:
+            raise ValueError("cannot align legacy model features: signal meta has no extra_features list")
     extras = load_extra_features(cfg, names=names)
     if kind.lower() in {"alpha360", "360"}:
         cls = Alpha360
@@ -98,12 +101,18 @@ def build_handler_dataset(
         handler=handler,
         segments={k: tuple(v) for k, v in segs.items()},
     )
+    cal = provider_calendar(cfg["paths"]["provider_uri"])
+    fit_end = segs["valid"][1]
+    cutoff = cal[min(len(cal) - 1, cal.index(fit_end) + contract["max_future_sessions"])]
     return {
         "dataset": dataset,
+        "model_data_cutoff": cutoff,
         "handler_class": kind_name,
         "end": end,
         "instruments": market,
         "extra_features": [e["name"] for e in extras] if kind_name == "Alpha158Promoted" else [],
+        "extra_feature_ids": {e["name"]: validate_factor(e["expression"]).factor_id for e in extras}
+        if kind_name == "Alpha158Promoted" else {},
         "segments": {k: list(v) for k, v in segs.items()},
         "time_contract": {k: v for k, v in contract.items() if k != "effective"},
     }

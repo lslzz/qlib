@@ -112,7 +112,17 @@ def run_official_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 
     from app.services.production.publication import current_signal_paths
 
-    pred_path = current_signal_paths(cfg)["pred"]
+    from app.services.production.evaluate import report_identity
+
+    cur = current_signal_paths(cfg)
+    pred_path = cur["pred"]
+    soft_state = Path(cfg["paths"]["state_dir"]) / "last_soft_topk.json"
+    if soft_state.is_file():
+        import json
+
+        st = json.loads(soft_state.read_text(encoding="utf-8")) or {}
+        sig = st.get("signal") or {}
+        artifacts["sources"]["report_normal_release_id"] = sig.get("release_id") or st.get("release_id")
     if pred_path.exists():
         try:
             with pred_path.open("rb") as f:
@@ -136,6 +146,7 @@ def run_official_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
 
     summary = {
         "ok": True,
+        "identity": report_identity(cfg, cur),
         "report_dir": str(out_dir),
         "artifacts": artifacts,
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

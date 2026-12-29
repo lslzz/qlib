@@ -361,12 +361,15 @@ def run_portfolio(cfg: dict[str, Any] | None = None, *, mode: str = "all") -> di
 
 
 def refresh_portfolio_if_stale(cfg: dict[str, Any] | None = None, *, max_age_days: int = 2) -> dict[str, Any]:
+    """Daily check. Full refreshes and errors go to the research lane; only topk runs inline."""
     cfg = cfg or load_pipeline_config()
-    path = state_path(cfg, "last_portfolio.json")
     import json
 
+    from app.services.production import research
     from app.services.production.publication import read_current_meta
+    from app.services.production.research_store import locate, results
 
+    path = locate(cfg, "state_dir", "last_portfolio.json")
     signal_asof = read_current_meta(cfg).get("asof")
     try:
         last = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -375,29 +378,43 @@ def refresh_portfolio_if_stale(cfg: dict[str, Any] | None = None, *, max_age_day
     except Exception:
         last, age = {}, None
     if age is None or age > max_age_days:
-        return run_portfolio(cfg, mode="all")
+        return research.enqueue(cfg, "portfolio", "portfolio_missing" if age is None else f"stale:{age}>{max_age_days}")
 
     last_topk = last.get("topk_dropout") or {}
     last_end = str(last_topk.get("end") or "")[:10]
     outdated = last_topk.get("backtest_protocol") != _BACKTEST_PROTOCOL
     # Fast TopkDropout-only refresh when the signal advanced or the protocol changed.
     if outdated or (signal_asof and (not last_end or str(signal_asof) > last_end)):
-        topk_res = run_topk_dropout(cfg)
-        last["topk_dropout"] = topk_res
-        last["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        dump_json(path, last)
-        return {
-            "ok": bool(topk_res.get("ok", True)),
-            "status": topk_res.get("status"),
-            "mode": "topk_dropout_incremental",
-            "prev_end": last_end or None,
-            "end": topk_res.get("end"),
-            "finished_at": last["finished_at"],
-        }
+        try:
+            if path.parent == results(cfg, "state_dir"):
+                with research.lane_lock(cfg) as got:
+                    if not got:
+                        return research.enqueue(cfg, "portfolio_topk", "research_lane_busy")
+                    inline = {**cfg, "paths": {**cfg["paths"], "state_dir": str(results(cfg, "state_dir")),
+                                               "report_dir": str(results(cfg, "report_dir"))}}
+                    return _inline_topk(inline, last, path, last_end)
+            return _inline_topk(cfg, last, path, last_end)
+        except Exception as e:
+            return {**research.enqueue(cfg, "portfolio", "inline_topk_failed"), "deferred_error": str(e)}
     return {
         "ok": True,
         "skipped": True,
         "reason": f"fresh:{age}<={max_age_days}",
         "end": last_end or None,
         "finished_at": last.get("finished_at"),
+    }
+
+
+def _inline_topk(cfg: dict[str, Any], last: dict[str, Any], path: Path, last_end: str) -> dict[str, Any]:
+    topk_res = run_topk_dropout(cfg)
+    last = {**last, "topk_dropout": topk_res,
+            "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    dump_json(path, last)
+    return {
+        "ok": bool(topk_res.get("ok", True)),
+        "status": topk_res.get("status"),
+        "mode": "topk_dropout_incremental",
+        "prev_end": last_end or None,
+        "end": topk_res.get("end"),
+        "finished_at": last["finished_at"],
     }

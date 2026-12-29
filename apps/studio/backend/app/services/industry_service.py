@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.core.config import PROJECT_ROOT
+from app.core.config import STORAGE_DIR
 from app.services.production.config import load_pipeline_config
 
 _EM_ORGINFO_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -37,7 +37,7 @@ def industry_cache_path() -> Path:
         cfg = load_pipeline_config()
         state_dir = Path(cfg["paths"]["state_dir"])
     except Exception:
-        state_dir = PROJECT_ROOT / "storage" / "production" / "state"
+        state_dir = STORAGE_DIR / "production" / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     return state_dir / "industry_map.json"
 
@@ -244,7 +244,7 @@ def load_industry_map(
 ) -> tuple[dict[str, dict[str, str]], dict[str, Any]]:
     """Load industry mapping from local cache, optionally bootstrapping if absent."""
     target = cache_path or industry_cache_path()
-    if not target.exists():
+    if not target.exists() and auto_refresh:
         _migrate_tmp_seed_if_available(target)
     if not target.exists() and auto_refresh:
         try:

@@ -99,6 +99,14 @@ class PortfolioTrade(Base):
     reason: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     signal_asof: Mapped[str] = mapped_column(String(16), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    source: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)  # manual | simulated; NULL = legacy
+    price_source: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    price_time: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    filled_at: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    fee_source: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    dedupe_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    request_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    release_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
 
 
 class PortfolioNavSnapshot(Base):
