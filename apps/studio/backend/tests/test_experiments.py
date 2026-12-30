@@ -196,6 +196,11 @@ def test_factor_ab_reuses_only_a_matching_frozen_baseline(world, tmp_path):
                            build=lambda *a: pytest.fail("baseline must be reused"))
     assert rep["arms"]["baseline"]["reused_from"] == str(tmp_path / "rw")
     assert (tmp_path / "ab" / "pred_baseline.pkl").read_bytes() == (tmp_path / "rw" / "pred_baseline.pkl").read_bytes()
+    again = ex.workspace(cfg, tmp_path / "again", reg, authorized_by="me")
+    rep2 = ex.run_reweight(again, reg, weights=w, half_life=10, members=["linear"], baseline_from=tmp_path / "rw")
+    assert rep2["status"] == "ok" and rep2["arms"]["baseline"]["reused_from"] == str(tmp_path / "rw")
+    pd.testing.assert_frame_equal(pd.read_pickle(tmp_path / "again" / "pred_baseline.pkl"),
+                                  pd.read_pickle(tmp_path / "rw" / "pred_baseline.pkl"))
     other = ex.workspace(cfg, tmp_path / "other", reg, authorized_by="me")
     bad = ex.run_factor_ab(other, reg, [], weights={"linear": 0.4, "lightgbm": 0.6}, baseline_from=tmp_path / "rw")
     assert bad["status"] == "baseline_failed" and "different inputs" in bad["arms"]["baseline"]["error"]

@@ -205,6 +205,21 @@ def manifest_check(models: Path, specs: list[dict[str, Any]]) -> dict[str, Any]:
             "matches": have == want, "as_planned": want == sorted(MEMBERS)}
 
 
+def release_memory(dataset=None) -> None:
+    """Drop the raw handler copy, which no member reads, and return freed heap to the OS."""
+    import ctypes
+
+    h = getattr(dataset, "handler", None)
+    if h is not None and hasattr(h, "_data") and hasattr(h, "_learn"):
+        del h._data
+        h.drop_raw = True
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 def fit_members(specs: list[dict[str, Any]], dataset, seed: int,
                 weights: Callable[[], SampleWeights] | None = None) -> tuple[dict[str, pd.DataFrame], dict]:
     from qlib.workflow import R
@@ -235,7 +250,7 @@ def _fit_members(specs, dataset, seed, weights):
             used[spec["name"]] = rw.calls
         preds[spec["name"]] = predict_to_frame(model, dataset, segment="test")
         del model
-        gc.collect()
+        release_memory()
     return preds, used
 
 
@@ -338,7 +353,7 @@ def _train_index(dataset, seg: str) -> pd.Index:
 
 def run_reweight(conf: dict[str, Any], reg: dict[str, Any], *, weights: dict[str, float], half_life: float,
                  members: list[str], models: Path | None = None, built: dict[str, Any] | None = None,
-                 tolerance: float = 1e-4) -> dict[str, Any]:
+                 tolerance: float = 1e-4, baseline_from: Path | None = None) -> dict[str, Any]:
     """Baseline, all-ones and time-decay arms; only ``members`` are reweighted."""
     from app.services.production.datasets import build_handler_dataset
 
@@ -354,13 +369,23 @@ def run_reweight(conf: dict[str, Any], reg: dict[str, Any], *, weights: dict[str
         raise ExperimentError("frozen ensemble weights must name every configured member")
     built = built or build_handler_dataset(conf, reg["validation_window"][1])
     ds = built["dataset"]
+    release_memory(ds)
     tr, va = _train_index(ds, "train"), _train_index(ds, "valid")
+    release_memory()
     report: dict[str, Any] = {"protocol": PROTOCOL, "members": manifest_check(models, specs) if models else None,
                               "task": built.get("task_manifest"), "reweighted": members, "ensemble_weights": weights,
                               "half_life": half_life, "arms": {}}
     bp: dict[str, pd.DataFrame] = {}
 
     def baseline():
+        if baseline_from is not None:
+            src = Path(baseline_from)
+            _, meta = load_baseline(src, _baseline_identity(conf, built.get("task_manifest") or {}, specs, seed,
+                                                            weights))
+            if _file_sha(src / "members_baseline.pkl") != meta.get("members_sha256"):
+                raise ExperimentError("frozen baseline members were altered")
+            bp.update(pd.read_pickle(src / "members_baseline.pkl"))
+            return {"members": sorted(bp), "reused_from": str(src)}
         bp.update(fit_members(specs, ds, seed)[0])
         return {"members": sorted(bp)}
 
@@ -526,10 +551,14 @@ def run_factor_ab(conf: dict[str, Any], reg: dict[str, Any], factors: list[dict[
 
     def train(name: str, feats: list[dict[str, str]]) -> tuple[pd.DataFrame, dict[str, Any]]:
         built = build(conf, end, feats)
+        release_memory(built["dataset"])
         preds, _ = fit_members(specs, built["dataset"], seed)
+        task = built.get("task_manifest") or {}
+        del built
+        release_memory()
         sig = blend(conf, preds, weights, end)
         sig.to_pickle(out / f"pred_{name}.pkl")
-        return sig, built.get("task_manifest") or {}
+        return sig, task
 
     holder: dict[str, pd.DataFrame] = {}
 
@@ -621,7 +650,8 @@ def cli(kind: str, argv: list[str] | None = None) -> int:
     w = {k: float(v) for k, v in plan["ensemble_weights"].items()}
     if kind == "reweight":
         rep = run_reweight(conf, plan, weights=w, half_life=float(plan["half_life"]), members=plan["members"],
-                           models=models)
+                           models=models,
+                           baseline_from=Path(plan["baseline_from"]) if plan.get("baseline_from") else None)
     else:
         rep = run_factor_ab(conf, plan, plan["factors"], weights=w,
                             baseline_from=Path(plan["baseline_from"]) if plan.get("baseline_from") else None)
