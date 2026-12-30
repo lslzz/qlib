@@ -1,8 +1,8 @@
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { fetchPipelineOperations } from "../api/client";
-import type { PipelineLane, PipelineOperations, PipelineStage } from "../types/api";
-import { shortId } from "./EvidenceInfo";
+import type { PipelineLane, PipelineOperations, PipelineStage, PromotionTermsView } from "../types/api";
+import { ownerLabel, shortId } from "./EvidenceInfo";
 
 const POLL_MS = 30_000;
 
@@ -31,6 +31,40 @@ const STATUS: Record<string, string> = {
   busy: "忙",
   warn: "警告",
   fail: "失败",
+  blocked: "已阻断",
+  not_scheduled: "未安排",
+  missing: "缺失",
+  unreadable: "不可读",
+  conflict: "配置冲突",
+  outdated_protocol: "协议过期",
+  other_release: "对应其他版本",
+  lagging: "滞后",
+  standalone: "独立阶段",
+  inline: "随组合运行",
+  no_active: "无在途候选",
+  shadow: "影子观察中",
+  awaiting_approval: "等待人工审批",
+  research_comparison: "旧版研究占位",
+  research_only: "仅研究",
+  rejected: "未通过",
+  insufficient: "证据不足",
+  invalidated: "已失效",
+  pending: "待定",
+  approved: "已批准",
+  dismissed: "已处置",
+  staged: "已登记",
+};
+
+const ISSUE: Record<string, string> = {
+  unknown_calendar: "交易日历未知",
+  data_missing: "缺少行情状态",
+  future_data: "行情日期在未来",
+  future_asof: "信号日期在未来",
+  same_day_revision: "同日行情内容已修订",
+  data_version_differs: "信号与当前行情版本不同",
+  receipt_missing: "本批缺少发布回执",
+  receipt_of_other_run: "回执属于其他批次",
+  late_run_superseded: "有迟到批次被替代",
 };
 
 function label(s: string | null | undefined): string {
@@ -40,7 +74,9 @@ function label(s: string | null | undefined): string {
 function statusTone(s: string | null | undefined): string {
   if (s === "ok" || s === "idle") return "text-loss border-loss/30 bg-loss/10";
   if (s === "running") return "text-primary border-primary/40 bg-primary/10";
-  if (!s || ["unknown", "degraded", "warn", "skipped", "busy", "superseded", "previous_batch"].includes(s))
+  if (!s || ["unknown", "degraded", "warn", "skipped", "busy", "superseded", "previous_batch", "not_scheduled",
+    "missing", "outdated_protocol", "other_release", "lagging", "no_active", "shadow", "awaiting_approval",
+    "research_comparison", "standalone", "inline"].includes(s))
     return "text-tertiary border-tertiary/40 bg-tertiary/10";
   return "text-error border-error/40 bg-error/10";
 }
@@ -127,8 +163,154 @@ function StageRow({ s }: { s: PipelineStage }) {
       <td className="py-1.5 pr-3 font-label-mono">{s.exit_code ?? "—"}</td>
       <td className="py-1.5 text-on-surface-variant">
         {[s.reason, s.daemon_reason, ev].filter(Boolean).join(" · ") || "—"}
+        {s.components && (
+          <div className="font-label-mono text-[10px]">
+            {Object.entries(s.components).map(([k, v]) => `${k}:${label(v.status)}`).join(" ")}
+          </div>
+        )}
       </td>
     </tr>
+  );
+}
+
+function Line({ children, warn, title }: { children: ReactNode; warn?: boolean; title?: string | null }) {
+  return (
+    <div className={`text-[11px] break-all ${warn ? "text-tertiary" : "text-on-surface-variant"}`} title={title || undefined}>
+      {children}
+    </div>
+  );
+}
+
+function Terms({ t, frozen }: { t?: PromotionTermsView | null; frozen?: boolean }) {
+  if (!t) return null;
+  const icir = t.rules.long_icir_lift;
+  return (
+    <>
+      {frozen && (
+        <Line title={t.digest}>
+          已冻结条款：
+          {Object.entries(t.values).map(([k, v]) => `${k} ${v.direction || ""} ${v.value ?? "未设"}`).join("，")}
+        </Line>
+      )}
+      {t.missing.length > 0 && <Line warn>条款缺项：{t.missing.map((m) => `${m.key}（${m.unit}）`).join("、")}</Line>}
+      {t.errors.map((e) => <Line key={e} warn>{e}</Line>)}
+      {icir && (
+        <Line warn={!icir.kind} title={icir.source}>
+          长期 ICIR：{icir.expression}
+          {icir.kind === "noninferiority" ? "（允许下降）" : icir.kind === "improvement" ? "（要求提升）" : "（未确定）"}
+        </Line>
+      )}
+    </>
+  );
+}
+
+function EvidenceSections({ ops }: { ops: PipelineOperations }) {
+  const { chain, champion, candidate, weekly, snapshot } = ops;
+  const a = candidate?.active;
+  const last = candidate?.recent?.[0];
+  const w = weekly?.report;
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2">
+      <Field name="数据与日更链路">
+        {chain?.error ? <Line warn>{chain.error}</Line> : (
+          <>
+            <Line>预期 {chain?.expected || "未知"} · 行情 {chain?.data_asof || "—"} · 信号 {chain?.signal_asof || "—"}</Line>
+            <Line title={chain?.data_version}>行情版本 {shortId(chain?.data_version)} · 信号所用 {shortId(chain?.signal_data_version)}</Line>
+            <Line title={chain?.release_id}>当前 release {shortId(chain?.release_id)}</Line>
+            <Line warn={!chain?.receipt} title={chain?.receipt?.job_run_id}>
+              本批回执 {chain?.receipt ? `${shortId(chain.receipt.release_id)} · ${chain.receipt.published_at || ""}` : "无"}
+            </Line>
+            {!!chain?.lag_sessions && <Line warn>目标日未到，差 {chain.lag_sessions} 个交易日</Line>}
+            {chain?.issues?.map((i) => <Line key={i} warn>{ISSUE[i] || i}</Line>)}
+            {chain?.late && <Line warn>迟到批次 {chain.late.job_run_id} · {label(chain.late.publication)}</Line>}
+          </>
+        )}
+      </Field>
+      <Field name="正式与候选">
+        <Line warn={champion?.state !== "official"} title={champion?.scores_release_id}>
+          当日分数 {champion?.state === "none" ? "无" : ownerLabel(champion?.state)} · 来源 {shortId(champion?.scores_release_id)}
+        </Line>
+        {champion?.bundle && <Line title={champion.model_version}>组合 {champion.bundle.slice(0, 10)} · {champion.fitted_state || "拟合状态未知"}</Line>}
+        {champion?.weights && (
+          <Line>{Object.entries(champion.weights).map(([k, v]) => `${k} ${(v * 100).toFixed(0)}%`).join(" ")}</Line>
+        )}
+        <Pill status={candidate?.state} />
+        {candidate?.error && <Line warn>{candidate.error}</Line>}
+        {a ? (
+          <>
+            <Line>{a.candidate_id} · 冻结于 {a.frozen_at || "—"}</Line>
+            {a.legacy_hold ? <Line warn>旧版研究占位，需人工审计处置</Line> : (
+              <>
+                <Line>有效日 {a.valid_days ?? a.mature_forward_days ?? 0}/{a.required_forward_days ?? "—"} · 完整周 {a.complete_weeks ?? a.elapsed_weeks ?? 0}/{a.required_weeks ?? "—"}</Line>
+                <Line>最早成熟 {a.earliest_maturity || "—"} · 裁决截止 {a.deadline || "—"}</Line>
+                {!!a.missing_dates?.length && <Line warn>缺失日期 {a.missing_dates.join("、")}</Line>}
+                {!!a.retries && <Line warn>重试 {a.retries} 次 · {a.reason}</Line>}
+                {a.status === "awaiting_approval" && <Line warn>判据已通过，等待人工审批</Line>}
+                {!!a.remaining?.length && <Line title={a.remaining.join("、")}>剩余条件 {a.remaining.length} 项</Line>}
+              </>
+            )}
+            <Terms t={a.frozen_terms} frozen />
+          </>
+        ) : (
+          <>
+            {last && <Line warn>最近候选 {label(last.status)}{last.reason ? ` · ${last.reason}` : ""}</Line>}
+            <Terms t={candidate?.configured} />
+          </>
+        )}
+      </Field>
+      <Field name="周频证据">
+        <div className="flex flex-wrap items-center gap-2">
+          <Pill status={weekly?.state} />
+          <span className="text-[11px] text-on-surface-variant">调度 {label(weekly?.schedule)}</span>
+        </div>
+        {weekly?.error && <Line warn>{weekly.error}</Line>}
+        {w ? (
+          <>
+            <Line warn={w.protocol !== weekly?.expected_protocol}>协议 {w.protocol || "未知"}</Line>
+            <Line title={w.release_id}>输入 {shortId(w.release_id)} · 数据 {shortId(w.data_version)}</Line>
+            <Line title={w.scope_id}>目标池 {w.pool || "未知"} · {w.execution === "daily_bar_proxy" ? "日线代理成交" : w.execution || "执行方式未知"}</Line>
+            <Line>截止 {w.end || "—"} · 调仓点 {w.n_rebalances ?? "—"} · 有效周 {w.n_weeks ?? "—"}</Line>
+            <Line warn={!w.forward_dates}>真实前瞻 {w.forward_dates ?? "未知"} 日 · 重放 {w.replay_dates ?? "—"} 日</Line>
+            {w.blocked_reason && <Line warn>{w.blocked_reason}</Line>}
+          </>
+        ) : (
+          <Line warn={weekly?.state !== "not_scheduled"}>{weekly?.state === "missing" ? "已安排但尚无产物" : "无周频报告"}</Line>
+        )}
+        {Object.entries(weekly?.portfolio || {}).map(([k, v]) => (
+          <Line key={k} warn={!["ok", "skipped", "not_scheduled", "standalone"].includes(v.status)}>
+            {k}：{label(v.status)}{v.reason ? ` · ${v.reason}` : ""}
+          </Line>
+        ))}
+        {ops.intraday && (
+          <>
+            {ops.intraday.error && <Line warn>{ops.intraday.error}</Line>}
+            <Line warn={!ops.intraday.complete_days}>
+              盘中报价 {ops.intraday.complete_days ?? 0} 日
+              {ops.intraday.latest_day ? ` · 最近 ${ops.intraday.latest_day}` : " · 尚无完整的 14:45/14:50 记录"}
+            </Line>
+            {!!ops.intraday.incomplete_days?.length && (
+              <Line warn>缺一个阶段：{ops.intraday.incomplete_days.join("、")}</Line>
+            )}
+            {ops.intraday.last_attempt?.status === "failed" && (
+              <Line warn>
+                采集失败 {ops.intraday.last_attempt.session} {ops.intraday.last_attempt.stage} ·{" "}
+                {ops.intraday.last_attempt.reason}
+              </Line>
+            )}
+          </>
+        )}
+      </Field>
+      <Field name="对外镜像">
+        <Pill status={snapshot?.state} />
+        {snapshot?.error && <Line warn>{snapshot.error}</Line>}
+        <Line title={snapshot?.snapshot_id}>snapshot {snapshot?.snapshot_id || "无"}</Line>
+        <Line>最近成功 {snapshot?.created_at || "—"}</Line>
+        <Line title={snapshot?.release_id}>对应 release {shortId(snapshot?.release_id)}</Line>
+        {Object.entries(snapshot?.omitted_optional || {}).map(([k, v]) => (
+          <Line key={k} warn>已拒可选文件 {k}：{v}</Line>
+        ))}
+      </Field>
+    </div>
   );
 }
 
@@ -192,7 +374,7 @@ export default function PipelineStatusCard({ collapsible = false }: { collapsibl
           )}
         </div>
       </div>
-      {error && <div className="text-xs text-error">{error}{ops ? "（显示上次读取的状态）" : ""}</div>}
+      {error && <div className="text-xs text-error">{error}{ops ? `（状态已失效，显示 ${ops.generated_at} 的上次结果）` : ""}</div>}
 
       {open && ops && (
         <>
@@ -256,13 +438,20 @@ export default function PipelineStatusCard({ collapsible = false }: { collapsibl
                   {ops.prewarm?.finished_at || "未运行"}
                 </span>
               </div>
-              <div className="text-[11px] text-on-surface-variant">
-                {ops.prewarm?.pages
-                  ?.map((p) => `${p.page} ${p.ok ? `${p.seconds ?? 0}s` : p.reason}`)
-                  .join(" · ")}
-              </div>
+              {ops.prewarm?.pages?.map((p) => (
+                <Line key={p.page} warn={!p.ok} title={p.scores_release_id || p.release_id}>
+                  {p.page} {p.ok ? `${p.seconds ?? 0}s` : p.reason} · {shortId(p.release_id)}
+                  {p.asof ? ` · ${p.asof}` : ""}
+                </Line>
+              ))}
+              {ops.prewarm?.expired && <Line warn>预热缓存已超过新鲜期</Line>}
+              {ops.prewarm?.mixed_versions && <Line warn>页面间版本不一致</Line>}
+              {ops.prewarm && ops.prewarm.current === false && <Line warn>预热版本不是当前 release</Line>}
+              {ops.prewarm?.business_unchanged === false && <Line warn>预热期间业务数据发生变化</Line>}
             </Field>
           </div>
+
+          <EvidenceSections ops={ops} />
 
           {(fail || ops.alerts.length > 0) && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">

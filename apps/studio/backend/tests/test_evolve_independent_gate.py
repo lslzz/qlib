@@ -149,6 +149,24 @@ def test_champion_guard_keeps_live_when_comparison_is_pending(cfg, monkeypatch):
     assert out["decision"] == "keep_live" and out["reason"].startswith("pending:")
 
 
+def test_legacy_champion_snapshot_is_refreshed_only_when_it_is_the_live_bundle(cfg):
+    from app.services.production import publication as pub
+
+    signals = Path(cfg["paths"]["signal_dir"])
+    (signals / "models").mkdir()
+    (signals / "models" / "a.pkl").write_bytes(b"a")
+    meta = {"label": cfg["label"], "ensemble_weights": {"a": 1.0}, "ensemble_norm": "zscore", "ensemble_ema_span": 1}
+    pub.publish_release(cfg, _pred(0), meta, producer="online_update")
+    snap = Path(cfg["paths"]["state_dir"]) / "champion_snapshot"
+    (snap / "models").mkdir(parents=True)
+    (snap / "models" / "a.pkl").write_bytes(b"a")
+    (snap / "pred_latest.meta.json").write_text(json.dumps(meta))
+    assert evolve._refresh_champion(cfg, CAL[-1]).equals(evolve._live_replay_pred(cfg))
+    (snap / "models" / "a.pkl").write_bytes(b"b")
+    with pytest.raises(FileNotFoundError, match="no release"):
+        evolve._refresh_champion(cfg, CAL[-1])
+
+
 def test_challenger_retrain_gates_against_the_champion_frozen_before_training(cfg, monkeypatch):
     from app.services.production import train_ensemble as te
 
@@ -185,3 +203,32 @@ def test_challenger_retrain_gates_against_the_champion_frozen_before_training(cf
     assert seen["challenger"].equals(_pred(7))
     assert out["decision"] == "kept_champion" and out["gate_reason"] == "pending:icir_undefined"
     assert out["live_untouched"] is True
+
+
+@pytest.mark.parametrize("delta", [-0.01, 0.0, 0.01, 0.02])
+def test_long_icir_rule_boundaries(delta):
+    from app.services.production.evolve import _evo_cfg, gate_criteria
+
+    base, cand = _ev(0.02, 0.3), _ev(0.03, 0.3 + delta)
+
+    def rule(**kw):
+        evo = _evo_cfg({"evolution": kw})
+        rows = gate_criteria(_ev(0.02, 0.3), _ev(0.03, 0.4), evo, champion_long_ev=base, challenger_long_ev=cand)
+        return next(r for r in rows if r["name"] == "long_icir_lift")
+
+    lift = rule(promote_long_icir_lift=0.02, long_icir_rule="lift")
+    assert lift["result"] == ("pass" if delta >= 0.02 else "fail") and lift["source"] == "config:promote_long_icir_lift"
+    drop = rule(promote_long_max_icir_drop=0.02, long_icir_rule="noninferiority")
+    assert drop["result"] == "pass" and drop["kind"] == "noninferiority"
+    vague = rule(promote_long_icir_lift=0.02)
+    assert vague["result"] == "missing" and "ambiguous:long_icir" in vague["detail"]
+
+
+def test_invalid_gate_values_are_configuration_errors():
+    from app.services.production.evolve import _evo_cfg, gate_rules
+
+    for kw in ({"promote_long_max_ic_drop": -0.01}, {"promote_min_ic_lift": True}, {"promote_min_icir_lift": float("nan")},
+               {"long_icir_rule": "either"}):
+        assert gate_rules(_evo_cfg({"evolution": kw}))["errors"]
+    zero = gate_rules(_evo_cfg({"evolution": {"promote_min_ic_lift": 0}}))["rules"]["ic_lift"]
+    assert zero["limit"] == 0 and zero["source"] == "config:promote_min_ic_lift"

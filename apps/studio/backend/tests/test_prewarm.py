@@ -243,3 +243,81 @@ def test_only_the_daily_job_bootstraps_the_industry_map(world, monkeypatch, tmp_
     out = evolve.run_evolve_daily(world.cfg)
     assert out["industry_map"]["count"] == 120 and target.is_file()
     assert out["release_id"] == world.release
+
+
+@pytest.mark.parametrize("state", ["none", "zero", "held"])
+def test_prewarm_leaves_every_account_state_alone(world, state):
+    with world.make() as db:
+        if state != "none":
+            rs.update_portfolio_config(db, {"cash_balance": 0.0 if state == "zero" else 50000.0})
+        if state == "held":
+            rs.upsert_position(db, instrument=CODES[0], shares=100, avg_cost=10.0)
+    before = ledger_dump(world.make)
+    out = prewarm.prewarm_pages(world.cfg, session=world.make)
+    assert out["ok"] and out["business_unchanged"], out
+    assert ledger_dump(world.make) == before
+    dash, focus, leaders = out["pages"]
+    assert dash["scores_release_id"] == focus["scores_release_id"] == world.release
+    assert (dash["account_version"] is None) == (state == "none")
+    assert focus["watchlist_version"] and leaders["asof"] == "2026-12-17" and dash["cache_key"]
+
+
+def test_prewarm_detects_mismatched_pages_and_release_changes(world, monkeypatch):
+    real = rs.cached_dashboard
+
+    def wrong_account(db, **kw):
+        view = real(db, **kw)
+        bc.cache_set(rs.dashboard_key(db), {**view, "account_version": "acct-other"})
+        return view
+
+    monkeypatch.setattr(rs, "cached_dashboard", wrong_account)
+    assert prewarm.prewarm_pages(world.cfg, session=world.make)["pages"][0]["reason"] == "account_mismatch"
+
+    def switching(db, **kw):
+        view = real(db, **kw)
+        publish(world.cfg, shift=2)
+        return view
+
+    monkeypatch.setattr(rs, "cached_dashboard", switching)
+    out = prewarm.prewarm_pages(world.cfg, session=world.make)
+    assert not out["ok"] and "all:release_changed" in out["failures"]
+
+
+def test_stale_dashboard_never_offers_a_fill(world, monkeypatch):
+    with world.make() as db:
+        rs.update_portfolio_config(db, {})
+    fresh = _dash(world)
+    assert fresh["plan"]["binding"]["plan_id"] and fresh["plan"]["buys"][0]["executable"]
+    monkeypatch.setattr(bc, "refresh_in_background", lambda *a, **k: False)
+    _age(_dkey(world), bc.DEFAULT_TTL - 60)
+    assert _dash(world)["cache"]["state"] == "fresh"
+    _age(_dkey(world), 61)
+    old = _dash(world)
+    assert old["cache"]["stale_reason"] == "older_than_900s" and old["cache"]["computed_at"]
+    assert old["plan"]["binding"]["plan_id"] is None
+    assert not any(o["executable"] for o in old["plan"]["buys"])
+    board = fs.get_focus_board("u")
+    with world.make() as db:
+        board = fs.with_account_intent(board, db)
+    assert not any(i["account_intent"]["executable"] for i in board["watchlist_items"])
+
+
+def test_latency_sample_keeps_failures(world, monkeypatch):
+    monkeypatch.setattr(bc, "refresh_in_background", lambda *a, **k: False)
+    key = _dkey(world)
+    _dash(world)
+    res = {
+        "cold": prewarm.measure_latency(lambda: _dash(world), bc.cache_clear, n=3, release_id=world.release,
+                                        expect="computed"),
+        "refresh": prewarm.measure_latency(lambda: _dash(world, refresh=True), lambda: None, n=3,
+                                           release_id=world.release, expect="computed"),
+        "hit": prewarm.measure_latency(lambda: _dash(world), lambda: None, n=5, release_id=world.release,
+                                       expect="fresh"),
+    }
+    _age(key, bc.DEFAULT_TTL + 1)
+    res["stale"] = prewarm.measure_latency(lambda: _dash(world), lambda: None, n=3, release_id=world.release,
+                                           expect="fresh")
+    assert res["hit"]["correct_version_rate"] == 1.0 and res["stale"]["correct_version_rate"] == 0.0
+    assert res["cold"]["correct_version_rate"] == res["refresh"]["correct_version_rate"] == 1.0
+    bad = prewarm.measure_latency(lambda: 1 / 0, lambda: None, n=2, release_id=None, expect="fresh")
+    assert bad["errors"] == 2 and bad["n"] == 2

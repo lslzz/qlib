@@ -116,3 +116,6 @@ class LeaderBoardResponse(BaseModel):
     hot_leaders: list[HotLeader] = []
     summary: SummaryMetrics = SummaryMetrics()
     warnings: list[str] = []
+    release_id: str | None = None
+    provenance: dict = {}
+    cache: dict = {}

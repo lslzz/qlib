@@ -124,6 +124,10 @@ def run_hyperparam(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     dataset = built["dataset"]
     study_name = caps.get("study_name") or f"studio_lgb_{dataset_kind}_{objective_name}"
     storage = caps.get("storage")  # e.g. sqlite:////... optional
+    manifest = built.get("task_manifest") or {}
+    if storage and manifest.get("cache_key"):
+        # Trials from another data, label or feature identity are never resumed.
+        study_name = f"{study_name}_{manifest['cache_key']}"
     if storage:
         study = optuna.create_study(
             study_name=study_name, storage=storage, load_if_exists=True, direction=direction
@@ -193,6 +197,8 @@ def run_hyperparam(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "n_complete": int(status_counts.get("COMPLETE", 0)),
         "best_value": study.best_value if study.best_trial else None,
         "best_params": study.best_params if study.best_trial else {},
+        "segments": built.get("segments"), "time_contract": built.get("time_contract"),
+        "task_key": manifest.get("cache_key"),
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     out_dir = report_subdir(cfg, "hyperparam")

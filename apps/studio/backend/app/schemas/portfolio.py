@@ -47,6 +47,18 @@ class ExecuteRebalanceRequest(BaseModel):
     source: Literal["manual", "simulated"] = "simulated"
     release_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
     idempotency_key: Optional[str] = Field(default=None, min_length=8, max_length=128)
+    plan_id: Optional[str] = Field(default=None, max_length=64)
+    scores_release_id: Optional[str] = Field(default=None, max_length=128)
+    review_deadline: Optional[str] = Field(default=None, max_length=32)
+    account_version: Optional[str] = Field(default=None, max_length=64)
+
+
+class CorporateActionRequest(BaseModel):
+    instrument: str = Field(..., min_length=6, max_length=16)
+    day: str = Field(..., max_length=10)
+    cash: float = Field(default=0.0, allow_inf_nan=False)
+    shares: int = 0
+    note: str = Field(default="", max_length=128)
 
 
 class NotifyWebhookRequest(BaseModel):

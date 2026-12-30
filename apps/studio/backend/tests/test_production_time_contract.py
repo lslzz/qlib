@@ -318,3 +318,45 @@ def test_replace_dir_copy_swaps_whole_dir(tmp_path):
     _replace_dir_copy(src, dst)
     assert sorted(p.name for p in dst.iterdir()) == ["a.pkl", "manifest.json"]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["dst", "src"]
+
+
+@pytest.mark.parametrize("label", [RET5, "Ref($close, -2)/Ref($close, -1) - 1", "Ref($close,-20)/Ref($close,-1)-1"])
+def test_manifest_covers_rolling_entries_and_binds_identity(qlib_on_synthetic, tmp_path, monkeypatch, label):
+    import json
+
+    from qlib.workflow.task.gen import RollingGen, task_generator
+
+    from app.services.production import dynamic_bench as db
+    from app.services.production import factor_promote, hyperparam
+    from app.services.production import rolling_online as ro
+
+    cfg = _cfg(tmp_path, qlib_on_synthetic)
+    cfg["label"] = {"expression": label, "name": "L"}
+    cfg["capabilities"]["dynamic_bench"] = {"segments": {
+        "train": ["2022-01-03", "2023-12-31"], "valid": ["2024-01-01", "2024-06-30"], "test": ["2024-07-01", None]}}
+    cfg["segments"] = {"train": ["2022-02-01", "2023-12-31"], "valid": ["2024-01-01", "2024-12-31"],
+                        "test_start": "2025-01-01"}
+    (tmp_path / "state").mkdir()
+    monkeypatch.setattr(factor_promote, "load_extra_features", lambda c, names=None: [])
+    monkeypatch.setattr(hyperparam, "load_applied_lgb_kwargs", lambda c: {})
+    far = tc.label_future_offsets(label)[1]
+    log = tmp_path / "tasks.jsonl"
+    task = ro._build_rolling_task(cfg, "2025-06-30")
+    hook = ro.StrictRollingHook(far, str(log), ro._rolling_identity(cfg, task))
+    tasks = task_generator(task, RollingGen(step=40, rtype=RollingGen.ROLL_SD,
+                                            trunc_days=tc.strict_trunc_days(label), ds_extra_mod_func=hook))
+    conf = yaml.safe_load(db._write_rolling_conf(cfg, "2025-06-30", model="linear").read_text())
+    man = tc.task_manifest(CAL, [*tasks, conf["task"]], label=label, identity={"data_version": "a"})
+    for row in man["tasks"]:
+        e = row["effective"]
+        assert row["label_available_on"]["train"] < e["valid"][0]
+        assert row["label_available_on"]["valid"] < e["test"][0]
+        assert row["fit_end"] <= e["train"][1]
+    first = json.loads(log.read_text().splitlines()[0])
+    assert first["data_version"].startswith("dv1-") and "requested" in first
+    assert tc.task_manifest(CAL, [*tasks, conf["task"]], label=label,
+                            identity={"data_version": "b"})["cache_key"] != man["cache_key"]
+    bad = json.loads(json.dumps(conf["task"], default=str))
+    bad["dataset"]["kwargs"]["handler"]["kwargs"]["fit_end_time"] = "2024-12-31"
+    with pytest.raises(tc.TimeContractError, match="processors fit"):
+        tc.task_manifest(CAL, [bad], label=label)

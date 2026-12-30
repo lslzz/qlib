@@ -17,7 +17,7 @@ from typing import Any
 
 from app.services.production.data_audit import audit_provider, read_calendar
 
-BAD_UPDATE_STATUS = {"stale", "rejected"}
+BAD_UPDATE_STATUS = {"stale", "rejected", "unknown"}
 FALLBACK_MARKERS = {
     "evolve_fallback_qrun": "WARN: production_pipeline failed; fallback qrun",
     "evolve_degraded": "WARN: evolve-daily failed",
@@ -25,19 +25,18 @@ FALLBACK_MARKERS = {
 _LOG_RE = re.compile(r"daily_cn_data_update_(\d{8})_(\d{6})\.log$")
 
 
-def trading_days(provider: Path, upto: date) -> list[str]:
-    """Trading days <= ``upto``, or [] when no calendar covers ``upto``.
+def trading_days(provider: Path, upto: date, calendar: list[str] | None = None) -> list[str]:
+    """Trading days <= ``upto``, or [] when no forward calendar covers ``upto``.
 
-    The future calendar is independent of how far the data has been updated;
-    the data calendar only counts while it already reaches ``upto``.
+    The forward calendar is independent of how far the data has been updated; the
+    data calendar itself is never used to decide that today is a holiday.
     """
     day = upto.isoformat()
-    for name in ("day_future.txt", "day.txt"):
-        f = provider / "calendars" / name
-        if f.is_file():
-            days = f.read_text(encoding="utf-8").split()
-            if days and days[-1] >= day:
-                return [d for d in days if d <= day]
+    if calendar is None:
+        f = provider / "calendars" / "day_future.txt"
+        calendar = f.read_text(encoding="utf-8").split() if f.is_file() else []
+    if calendar and calendar[-1] >= day:
+        return [d for d in calendar if d <= day]
     return []
 
 
@@ -45,9 +44,10 @@ def _hhmm(now: datetime) -> str:
     return now.strftime("%H%M")
 
 
-def expected_sessions(provider: Path, now: datetime, *, ready_hhmm: str = "1600") -> dict[str, str | None]:
+def expected_sessions(provider: Path, now: datetime, *, ready_hhmm: str = "1600",
+                      calendar: list[str] | None = None) -> dict[str, str | None]:
     """``target``: latest closed session; ``floor``: one session earlier (normal release lag)."""
-    days = trading_days(provider, now.date())
+    days = trading_days(provider, now.date(), calendar)
     if days and days[-1] == now.date().isoformat() and _hhmm(now) < ready_hhmm:
         days = days[:-1]
     return {
@@ -56,9 +56,9 @@ def expected_sessions(provider: Path, now: datetime, *, ready_hhmm: str = "1600"
     }
 
 
-def daily_run_day(provider: Path, now: datetime, *, grace_hhmm: str) -> str | None:
+def daily_run_day(provider: Path, now: datetime, *, grace_hhmm: str, calendar: list[str] | None = None) -> str | None:
     """The trading day whose 20:30 run should have finished by ``now``."""
-    days = trading_days(provider, now.date())
+    days = trading_days(provider, now.date(), calendar)
     if days and days[-1] == now.date().isoformat() and _hhmm(now) < grace_hhmm:
         days = days[:-1]
     return days[-1] if days else None
@@ -90,6 +90,39 @@ def _check(name: str, ok: bool, detail: str, *, severity: str = "fail") -> dict[
     return {"name": name, "ok": ok, "severity": "ok" if ok else severity, "detail": detail}
 
 
+def _snapshot_check(cfg: dict[str, Any], release_id: str | None) -> dict[str, Any] | None:
+    if release_id is None or not cfg["paths"].get("report_dir"):
+        return None
+    from app.services.production import snapshot_export
+
+    st = snapshot_export.status(cfg)
+    if st.get("release_id") == release_id:
+        return _check("snapshot", True, f"snapshot={st.get('snapshot_id')}")
+    return _check("snapshot", False, f"snapshot lags: has {st.get('release_id')} ({st.get('asof')}), live {release_id}",
+                  severity="warn")
+
+
+def _weekly_check(cfg: dict[str, Any], release_id: str | None) -> dict[str, Any] | None:
+    from app.services.production import research
+
+    plan = research.weekly_plan(cfg)
+    if plan == "off":
+        return None
+    if plan == "conflict":
+        return _check("weekly_replay", False, "config conflict: inline and standalone weekly replay both enabled",
+                      severity="warn")
+    from app.services.production.weekly_replay import PROTOCOL
+
+    rec = research.latest_weekly(cfg)
+    if not rec:
+        return _check("weekly_replay", False, "weekly replay scheduled but no report", severity="warn")
+    if rec.get("protocol") != PROTOCOL:
+        return _check("weekly_replay", False, f"outdated protocol {rec.get('protocol')}", severity="warn")
+    if release_id and rec.get("release_id") != release_id:
+        return _check("weekly_replay", False, f"report for {rec.get('release_id')}, live {release_id}", severity="warn")
+    return _check("weekly_replay", True, f"{PROTOCOL} {release_id}")
+
+
 def check_freshness(
     cfg: dict[str, Any],
     *,
@@ -103,10 +136,16 @@ def check_freshness(
     allowed_lag_sessions: int | None = None,
     is_running=_daily_running,
 ) -> dict[str, Any]:
+    from app.services.production import admission, ops_state
+    from app.services.production import publication as pubm
+    from app.services.production.time_contract import exchange_calendar
+
     now = now or datetime.now()
     paths = cfg["paths"]
-    root = Path(paths.get("qlib_root") or "/data/ai/qlib")
-    provider = Path(paths["provider_uri"])
+    root = Path(paths.get("qlib_root") or Path(paths["state_dir"]).parents[3])
+    # One resolved provider and one release for the whole check.
+    provider = Path(paths["provider_uri"]).resolve()
+    cfg = {**cfg, "paths": {**paths, "provider_uri": str(provider)}}
     status_file = status_file or root / ".qlib" / "update_state" / "data_update_status.json"
     log_dir = log_dir or root / "apps" / "studio" / "logs"
     checks: list[dict[str, Any]] = []
@@ -114,46 +153,76 @@ def check_freshness(
     daily_grace_hhmm = daily_grace_hhmm or str(conf.get("daily_grace") or "2130")
     data_deadline_hhmm = str(conf.get("data_deadline") or data_deadline_hhmm)
     lag_ok = int(conf.get("allowed_lag_sessions", 1) if allowed_lag_sessions is None else allowed_lag_sessions)
+    xcal, cal_source = exchange_calendar(cfg)
 
     cal = read_calendar(provider) if (provider / "calendars" / "day.txt").is_file() else []
     cal_end = cal[-1] if cal else None
-    exp = expected_sessions(provider, now)
+    exp = expected_sessions(provider, now, calendar=xcal)
     known = exp["target"] is not None
     if not known:
         checks.append(_check("calendar", False, "unknown: no trading calendar covers today; target day undetermined"))
+    data_lag = None
     if not cal_end:
         checks.append(_check("data_fresh", False, f"provider calendar missing: {provider}"))
     elif known:
-        due = daily_run_day(provider, now, grace_hhmm=data_deadline_hhmm)
-        days = [d for d in trading_days(provider, now.date()) if due and d <= due]
-        need = days[-1 - lag_ok] if len(days) > lag_ok else None
-        if need and cal_end < need:
-            checks.append(_check("data_fresh", False,
-                                 f"calendar_end={cal_end} < floor={need} (target {exp['target']})"))
+        if cal_end > now.date().isoformat() or cal_end > exp["target"] and cal_end >= now.date().isoformat():
+            checks.append(_check("data_fresh", False, f"future calendar_end={cal_end} (target {exp['target']})"))
         else:
-            lag = "" if cal_end >= (exp["target"] or "") else f" (one session behind target {exp['target']})"
-            checks.append(_check("data_fresh", True, f"calendar_end={cal_end}{lag}"))
+            due = daily_run_day(provider, now, grace_hhmm=data_deadline_hhmm, calendar=xcal)
+            days = [d for d in trading_days(provider, now.date(), xcal) if due and d <= due]
+            need = days[-1 - lag_ok] if len(days) > lag_ok else None
+            data_lag = sum(1 for d in days if d > cal_end)
+            if need and cal_end < need:
+                checks.append(_check("data_fresh", False,
+                                     f"calendar_end={cal_end} < floor={need} (target {exp['target']})"))
+            elif data_lag:
+                word = "one session behind" if data_lag == 1 else f"{data_lag} sessions behind"
+                checks.append(_check("data_fresh", True,
+                                     f"calendar_end={cal_end} ({word} target {due}, tolerated)"))
+                checks.append(_check("data_lagging", False,
+                                     f"target {due} not reached; calendar_end={cal_end}, lag={data_lag}",
+                                     severity="warn"))
+            else:
+                checks.append(_check("data_fresh", True, f"calendar_end={cal_end}"))
 
+    version = None
     if cal_end:
+        version = pubm.data_version(cfg)
         rep = audit_provider(provider, days=audit_days, holdings=())
         flagged = rep.get("flagged_days") or []
         checks.append(_check(
             "data_contract",
             bool(rep.get("ok", True)) and not flagged,
-            f"flagged_days={flagged}" if flagged else f"last {audit_days} sessions clean",
+            f"flagged_days={flagged}" if flagged else f"last {audit_days} sessions clean; holdings unverified",
         ))
+        if admission.required(cfg):
+            adm = ops_state.read(Path(paths["state_dir"]) / "data_admission.json") or {}
+            if adm.get("data_version") != version:
+                checks.append(_check("data_admission", False,
+                                     f"no admission record for {version} (last {adm.get('data_version')})",
+                                     severity="warn"))
+            else:
+                checks.append(_check("data_admission", adm.get("status") != "blocked",
+                                     f"{adm.get('status')}: {','.join(adm.get('blocked') or []) or '-'}"
+                                     f" degraded={','.join(adm.get('degraded') or []) or '-'}"))
 
     from app.services.production.publication import current_signal_paths, publication_status
 
+    rel = None
     try:
-        meta_p = current_signal_paths(cfg)["meta"]
-        meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.exists() else {}
+        cur = current_signal_paths(cfg)
+        meta_p = cur["meta"]
+        rel = pubm.open_release(cfg, cur["release_id"]) if cur["release_id"] else None
+        meta = dict(rel.meta) if rel else (json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.exists() else {})
     except Exception as e:
         meta_p, meta = None, {"_error": str(e)}
     try:
         pub = publication_status(cfg)
     except Exception as e:
         pub = {"ok": False, "release_id": None, "reason": str(e)}
+    if rel is not None and pub.get("release_id") != rel.release_id:
+        checks.append(_check("publication_changed", False,
+                             f"read {rel.release_id}, now {pub.get('release_id')}", severity="warn"))
     if pub.get("release_id") is None:
         checks.append(_check("publication", False, "no versioned release yet; live files are pre-release legacy",
                              severity="warn"))
@@ -165,6 +234,9 @@ def check_freshness(
     asof = meta.get("asof")
     if not asof:
         checks.append(_check("signal_matches_data", False, f"no readable signal meta at {meta_p}"))
+    elif (cal_end and str(asof) > cal_end) or str(asof) > now.date().isoformat():
+        checks.append(_check("signal_matches_data", False,
+                             f"invalid future signal asof={asof} (calendar_end={cal_end})"))
     elif cal_end and str(asof) < cal_end:
         checks.append(_check(
             "signal_matches_data", False,
@@ -174,9 +246,10 @@ def check_freshness(
         checks.append(_check("signal_matches_data", True, f"asof={asof} published_at={meta.get('published_at')}"))
     if asof and known and exp["floor"] and str(asof) < exp["floor"]:
         checks.append(_check("signal_fresh", False, f"signal asof={asof} older than {exp['floor']}"))
-    elif asof and pub.get("data_version") and cal_end and not str(pub["data_version"]).endswith(f"@{cal_end}"):
-        checks.append(_check("signal_data_version", False,
-                             f"release data_version={pub['data_version']} != calendar_end={cal_end}"))
+    if rel is not None and version:
+        same = meta.get("data_version") == version
+        checks.append(_check("signal_data_version", same, f"data_version={version}" if same else
+                             f"release data_version={meta.get('data_version')} != provider {version}"))
     if asof:
         mode = (meta.get("fitted_state") or {}).get("mode")
         checks.append(_check(
@@ -185,7 +258,14 @@ def check_freshness(
             severity="warn",
         ))
 
-    run_day = daily_run_day(provider, now, grace_hhmm=daily_grace_hhmm)
+    snap = _snapshot_check(cfg, rel.release_id if rel else None)
+    if snap:
+        checks.append(snap)
+    weekly = _weekly_check(cfg, rel.release_id if rel else None)
+    if weekly:
+        checks.append(weekly)
+
+    run_day = daily_run_day(provider, now, grace_hhmm=daily_grace_hhmm, calendar=xcal)
     try:
         st = json.loads(status_file.read_text(encoding="utf-8")) if status_file.exists() else None
     except Exception:
@@ -210,11 +290,17 @@ def check_freshness(
             checks.append(_check("daily_run", False, f"no daily run log for {run_day} after {daily_start_hhmm}"))
         else:
             text = logs[-1].read_text(encoding="utf-8", errors="ignore")
-            done = "==== done" in text
+            done = "==== done (data + evolve-daily)" in text
             if done:
                 checks.append(_check("daily_run", True, f"{logs[-1].name} finished"))
             elif is_running():
-                checks.append(_check("daily_run", False, f"{logs[-1].name} still running", severity="warn"))
+                limit = float((cfg.get("ops") or {}).get("run_timeout_sec") or 14400)
+                m = _LOG_RE.search(logs[-1].name)
+                started = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+                over = (now - started).total_seconds() > limit
+                checks.append(_check("daily_run", False,
+                                     f"{logs[-1].name} {'overrun' if over else 'still running'}",
+                                     severity="fail" if over else "warn"))
             else:
                 checks.append(_check("daily_run", False, f"{logs[-1].name} ended without done marker"))
             for name, marker in FALLBACK_MARKERS.items():
@@ -222,14 +308,15 @@ def check_freshness(
                     checks.append(_check(name, False, f"{logs[-1].name}: {marker}", severity="warn"))
 
     if run_day:
-        from app.services.production import ops_state
-
         d = ops_state.peek_dir(cfg)
         res = ops_state.read(d / "results" / "daily.json")
         if res and str(res.get("at") or "") >= f"{run_day} {daily_start_hhmm[:2]}:{daily_start_hhmm[2:]}":
             fails = [f["stage"] for f in res.get("failures") or []]
-            checks.append(_check("daily_receipt", bool(res.get("core_ok")),
-                                 f"release={res.get('release_id')} failed={','.join(fails) or '-'}",
+            rid = rel.release_id if rel else None
+            same = res.get("release_id") == rid
+            checks.append(_check("daily_receipt", bool(res.get("core_ok")) and same,
+                                 f"release={res.get('release_id')} current={rid} status={res.get('publication')}"
+                                 f" failed={','.join(fails) or '-'}",
                                  severity="fail"))
             if res.get("core_ok") and fails:
                 checks.append(_check("daily_stages", False, ",".join(fails), severity="warn"))
@@ -245,10 +332,22 @@ def check_freshness(
         "checked_at": now.isoformat(timespec="seconds"),
         "expected": {**exp, "daily_run_day": run_day},
         "calendar_end": cal_end,
+        "calendar_source": cal_source,
+        "data_lag_sessions": data_lag,
+        "data_version": version,
         "signal_asof": asof,
-        "release_id": pub.get("release_id"),
+        "release_id": rel.release_id if rel else None,
+        "signal_data_version": meta.get("data_version"),
+        "weekly_replay_schedule": _weekly_mode(cfg),
         "checks": checks,
     }
+
+
+def _weekly_mode(cfg: dict[str, Any]) -> str:
+    from app.services.production.research import weekly_plan
+
+    mode = weekly_plan(cfg)
+    return "not_scheduled" if mode == "off" else mode
 
 
 def format_alert(report: dict[str, Any]) -> tuple[str, str]:
@@ -276,7 +375,7 @@ def persist_report(report: dict[str, Any], state_dir: Path) -> Path:
     return out
 
 
-ALERT_WARNINGS = {"evolve_fallback_qrun", "evolve_degraded"}
+ALERT_WARNINGS = {"evolve_fallback_qrun", "evolve_degraded", "data_lagging", "snapshot"}
 
 
 def notify(report: dict[str, Any], state_dir: Path, *, send=None) -> list[dict[str, Any]]:
@@ -295,14 +394,27 @@ def notify(report: dict[str, Any], state_dir: Path, *, send=None) -> list[dict[s
             out.append(alerts.raise_alert(state_dir, target=target, stage=stage, reason=reason,
                                           detail=c["detail"], send=send))
         elif c["ok"]:
-            res = alerts.resolve(state_dir, stage, send=send)
+            res = alerts.resolve(state_dir, stage, send=send, target=target)
             if res["action"] != "none":
                 out.append(res)
     # Checks that only appear on failure clear when absent.
-    for name in ("evolve_fallback_qrun", "evolve_degraded", "signal_fresh", "signal_data_version", "calendar"):
+    proven = {"evolve_fallback_qrun", "evolve_degraded", "signal_fresh", "signal_data_version", "calendar",
+              "data_lagging", "snapshot", "weekly_replay"}
+    observed = {c["name"]: c["ok"] for c in report["checks"]}
+    for name in sorted(proven):
         stage = f"freshness.{name}"
-        if stage not in seen and exp.get("target"):
-            res = alerts.resolve(state_dir, stage, send=send)
+        evidence = {
+            "evolve_fallback_qrun": observed.get("daily_run"),
+            "evolve_degraded": observed.get("daily_run"),
+            "signal_fresh": observed.get("signal_matches_data"),
+            "signal_data_version": bool(report.get("release_id") and report.get("data_version")),
+            "calendar": True,
+            "data_lagging": observed.get("data_fresh"),
+            "snapshot": True,
+            "weekly_replay": True,
+        }[name]
+        if stage not in seen and exp.get("target") and evidence:
+            res = alerts.resolve(state_dir, stage, send=send, target=target)
             if res["action"] != "none":
                 out.append(res)
     return out

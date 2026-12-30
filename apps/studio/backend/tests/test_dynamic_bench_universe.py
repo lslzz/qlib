@@ -76,3 +76,22 @@ def test_ddgda_working_dir_never_reuses_other_universe(tmp_path: Path):
 
     (fresh / "handler_proxy.pkl").write_bytes(b"x")
     assert ddgda_working_dir(_cfg(tmp_path), 40) == fresh
+
+
+def test_ddgda_cache_follows_data_and_segments(tmp_path: Path):
+    prov = tmp_path / "prov"
+    (prov / "calendars").mkdir(parents=True)
+    (prov / "calendars" / "day.txt").write_text("2026-12-28\n")
+    (prov / "instruments").mkdir()
+    (prov / "instruments" / "csi300.txt").write_text("SH600000\t2026-12-28\t2026-12-28\n")
+    cfg = _cfg(tmp_path)
+    cfg["paths"]["provider_uri"] = str(prov)
+    first = ddgda_working_dir(cfg, 40)
+    (first / "handler_proxy.pkl").write_bytes(b"x")
+    assert ddgda_working_dir(cfg, 40) == first
+    (prov / "instruments" / "csi300.txt").write_text("SH600001\t2026-12-28\t2026-12-28\n")
+    second = ddgda_working_dir(cfg, 40)
+    assert second != first
+    (second / "handler_proxy.pkl").write_bytes(b"x")
+    cfg["capabilities"]["dynamic_bench"]["ddgda_segments"] = {"train": ["2016-01-01", "2022-12-31"]}
+    assert ddgda_working_dir(cfg, 40) != second

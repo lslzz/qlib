@@ -32,8 +32,10 @@ def _publish(cfg, n: int) -> str:
 
 
 def _bind_eval(cfg, rid: str) -> None:
+    from app.services.production.evaluate import report_identity
+
     pub._atomic_bytes(Path(cfg["paths"]["report_dir"]) / "latest_eval.json",
-                      json.dumps({"identity": {"release_id": rid}}).encode())
+                      json.dumps({"identity": report_identity(cfg, {"release_id": rid})}).encode())
 
 
 def _export(cfg, n: int) -> dict:

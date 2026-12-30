@@ -18,7 +18,8 @@ import pandas as pd
 from app.services.production.publication import (
     OFFICIAL_TRADEABLE,
     Release,
-    day_owner,
+    OFFICIAL,
+    official_days,
     PublishError,
     StaleBase,
     _atomic_bytes,
@@ -65,14 +66,83 @@ def _day_scores(cfg: dict[str, Any], rel: Release) -> dict[str, Any]:
             c = str(code)
             scores[c[2:] if c[:2] in ("SH", "SZ", "BJ") else c[-6:].zfill(6)] = v
     asof = str(pd.Timestamp(last).date())
-    owner = rel.ledger().get(asof)
-    src = day_owner(cfg, rel, asof).meta
-    return {"asof": str(pd.Timestamp(last).date()), "meta_asof": rel.meta.get("asof"),
+    src = official_days(cfg, rel, [asof])[asof]
+    if src.get("problem") in ("owner_missing", "owner_unknown", "ledger_unreadable", "section_altered"):
+        raise PublishError(f"release {rel.release_id}: scores of {asof} unverifiable ({src['problem']})")
+    if asof != rel.meta.get("asof"):
+        raise PublishError(f"release {rel.release_id}: tradeable scores end {asof}, release says {rel.meta.get('asof')}")
+    return {"asof": asof, "meta_asof": rel.meta.get("asof"),
             "published_at": rel.meta.get("published_at"), "source": rel.meta.get("producer"),
-            "release_id": rel.release_id, "scores_release_id": owner,
-            "scores_model_version": src.get("model_version"), "scores_effective_from": src.get("effective_from"), "signal_file": OFFICIAL_TRADEABLE,
-            "n": len(scores), "label": "RET5 cross-section score", "label_id": rel.meta.get("label_id"),
+            "release_id": rel.release_id, "scores_release_id": src["owner"],
+            "scores_model_version": src.get("model_version"), "scores_effective_from": src.get("effective_from"),
+            "scores_published_at": src.get("published_at"), "scores_data_version": src.get("data_version"),
+            "scores_digest": src.get("digest"), "scores_status": src.get("problem") or "forward_published",
+            "signal_file": OFFICIAL_TRADEABLE,
+            "n": len(scores), "label": "RET5 cross-section score",
+            "label_id": src.get("label_id") or rel.meta.get("label_id"),
             "scores": scores}
+
+
+def _check_eval(rel: Release, ev: dict[str, Any], day: dict[str, Any]) -> None:
+    from app.services.production.evaluate import EVAL_PROTOCOL
+
+    ident = ev.get("identity") or {}
+    want = {"release_id": rel.release_id, "asof": rel.meta.get("asof"), "label_id": rel.meta.get("label_id"),
+            "data_version": rel.meta.get("data_version"), "score_kind": OFFICIAL,
+            "scores_release_id": day["scores_release_id"], "evaluation_protocol": EVAL_PROTOCOL}
+    bad = [k for k, v in want.items() if k not in ident or ident[k] != v]
+    if bad:
+        raise PublishError(f"latest_eval does not describe release {rel.release_id}: {','.join(bad)}")
+    end = (ev.get("range") or {}).get("end")
+    if end and end > day["asof"]:
+        raise PublishError(f"latest_eval window ends {end}, after {day['asof']}")
+
+
+def _optional_problem(cfg: dict[str, Any], rel: Release, name: str, obj: Any) -> str | None:
+    from app.services.production.factor_contract import FactorRejected, validate_factor
+    from app.services.production.factor_gate import PROTOCOL as FACTOR_PROTOCOL
+    from app.services.production.factor_promote import quarantine_reason
+    from app.services.production.universe import ExecutionScope
+
+    version = rel.meta.get("data_version")
+    if not version:
+        return "release_without_data_version"
+    if name == "weekly_report.json":
+        if not isinstance(obj, dict) or obj.get("artifact") != "weekly_summary":
+            return "not_a_weekly_summary"
+        if obj.get("data_version") != version:
+            return "other_data_version"
+        if obj.get("release_id") != rel.release_id:
+            return "other_release"
+        if obj.get("asof") != rel.meta.get("asof"):
+            return "other_asof"
+        if obj.get("status") != "ok":
+            return f"status:{obj.get('status')}"
+        return None
+    if name == "factor_gates_latest.json":
+        if not isinstance(obj, dict) or obj.get("protocol") != FACTOR_PROTOCOL:
+            return "protocol"
+        if obj.get("data_version") != version:
+            return "other_data_version"
+        if (obj.get("scope") or {}).get("scope_id") != ExecutionScope.from_cfg(cfg).scope_id:
+            return "other_scope"
+        rows = obj.get("accepted") or []
+    else:
+        if not isinstance(obj, list):
+            return "malformed"
+        rows = obj
+    for r in rows:
+        if not isinstance(r, dict) or r.get("data_version") != version:
+            return "other_data_version"
+        try:
+            spec = validate_factor(str(r.get("expression") or ""))
+        except FactorRejected:
+            return f"invalid_factor:{r.get('name')}"
+        if r.get("factor_id") != spec.factor_id:
+            return f"factor_id:{r.get('name')}"
+        if quarantine_reason(cfg, str(r.get("name") or ""), spec.expression):
+            return f"quarantined:{r.get('name')}"
+    return None
 
 
 def _umask() -> int:
@@ -128,30 +198,46 @@ def read_current_snapshot(cfg: dict[str, Any]) -> tuple[Path, dict[str, Any]] | 
     return path, manifest
 
 
-def export_snapshot(cfg: dict[str, Any]) -> dict[str, Any]:
+def export_snapshot(cfg: dict[str, Any], *, expect_release: str | None = None) -> dict[str, Any]:
     from app.services.production.factor_contract import FactorRejected, validate_factor
     from app.services.production.factor_promote import load_promoted, quarantined_factors
 
     rel = open_current(cfg)
     if rel is None:
         raise PublishError("no current release to export")
+    if expect_release and rel.release_id != expect_release:
+        raise StaleBase(f"current release is {rel.release_id}; not exporting {expect_release}")
     rel.verify()
     ev_path = Path(cfg["paths"]["report_dir"]) / "latest_eval.json"
     ev = json.loads(ev_path.read_text(encoding="utf-8")) if ev_path.is_file() else {}
     if (ev.get("identity") or {}).get("release_id") != rel.release_id:
         raise PublishError(f"latest_eval is not bound to release {rel.release_id}")
+    day = _day_scores(cfg, rel)
+    _check_eval(rel, ev, day)
     files: dict[str, bytes] = {
         "pred_latest.meta.json": _bytes({k: v for k, v in rel.meta.items() if k not in ("signal_path", "model_dir")}),
-        "pred_latest_day.json": _bytes(_day_scores(cfg, rel)),
+        "pred_latest_day.json": _bytes(day),
         "latest_eval.json": _bytes(ev),
     }
-    missing = []
+    missing, omitted, sources = [], {}, {}
     for name, (base, fn) in OPTIONAL.items():
         p = Path(cfg["paths"][base]) / fn
-        if p.is_file():
-            files[name] = _bytes(json.loads(p.read_text(encoding="utf-8")))
-        else:
+        if not p.is_file():
             missing.append(name)
+            continue
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            obj, why = None, "unreadable"
+        else:
+            why = _optional_problem(cfg, rel, name, obj)
+        if why:
+            missing.append(name)
+            omitted[name] = why
+            continue
+        files[name] = _bytes(obj)
+        sources[name] = {"data_version": rel.meta.get("data_version"),
+                         "usage": "weekly_summary" if name == "weekly_report.json" else "research_factor_screen"}
     held = {q["name"] for q in quarantined_factors(cfg)}
     registry = []
     for f in load_promoted(cfg).get("factors") or []:
@@ -163,7 +249,11 @@ def export_snapshot(cfg: dict[str, Any]) -> dict[str, Any]:
             continue
         registry.append({"name": f.get("name"), "expression": spec.expression, **spec.to_dict(),
                          "data_version": f.get("data_version")})
-    files["factor_registry.json"] = _bytes({"factors": registry, "usage": "supporting_evidence"})
+    from app.services.production.factor_promote import factor_states
+
+    # Consumers recompute the id from release and file hashes only, so omissions live in a file.
+    files["factor_registry.json"] = _bytes({"factors": registry, "usage": "supporting_evidence",
+                                            "states": factor_states(cfg, rel.meta), "omitted_optional": omitted})
 
     body = {"release_id": rel.release_id, "files": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}}
     sid = f"{rel.meta.get('asof')}-{hashlib.sha256(_bytes(body)).hexdigest()[:16]}"
@@ -197,7 +287,12 @@ def export_snapshot(cfg: dict[str, Any]) -> dict[str, Any]:
                             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                             "release_id": rel.release_id, "model_version": rel.meta.get("model_version"),
                             "effective_from": rel.meta.get("effective_from"), "status": "complete",
-                            "files": listing, "missing_optional": missing}
+                            "files": listing, "missing_optional": missing, "omitted_optional": omitted,
+                            "optional_sources": sources,
+                            "provenance": {"container": rel.release_id, "scores_owner": day["scores_release_id"],
+                                           "report": {k: ev["identity"].get(k) for k in (
+                                               "release_id", "score_kind", "evaluation_protocol",
+                                               "evaluation_data_version", "scope_id")}}}
                 _write(tmp / "manifest.json", _bytes(manifest))
                 _fsync_dir(tmp)
                 os.replace(tmp, final)
@@ -215,4 +310,22 @@ def export_snapshot(cfg: dict[str, Any]) -> dict[str, Any]:
         for p in old[: max(0, len(old) - keep + 1)]:
             shutil.rmtree(p, ignore_errors=True)
     return {"ok": True, "snapshot_id": sid, "release_id": rel.release_id, "path": str(final),
-            "missing_optional": missing}
+            "missing_optional": missing, "omitted_optional": omitted}
+
+
+def status(cfg: dict[str, Any]) -> dict[str, Any]:
+    ptr = export_root(cfg) / "CURRENT.json"
+    try:
+        cur = json.loads(ptr.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"snapshot_id": None, "release_id": None, "reason": "no_snapshot"}
+    except (OSError, ValueError):
+        return {"snapshot_id": None, "release_id": None, "reason": "unreadable_pointer"}
+    out = dict(cur)
+    try:
+        m = json.loads((export_root(cfg) / str(cur["snapshot_id"]) / "manifest.json").read_text(encoding="utf-8"))
+        out.update(created_at=m.get("created_at"), missing_optional=m.get("missing_optional") or [],
+                   omitted_optional=m.get("omitted_optional") or {})
+    except (OSError, ValueError, KeyError):
+        out["reason"] = "unreadable_manifest"
+    return out

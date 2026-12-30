@@ -64,6 +64,14 @@ class EventBlock(BaseModel):
     model_version: str | None = None
     percentile: float | None = None
     note: str = ""
+    target_session: str | None = None
+    calibration_status: str | None = None
+    calibration_reason: str | None = None
+    admitted_samples: int = 0
+    admitted_dates: int = 0
+    excluded: dict[str, int] = Field(default_factory=dict)
+    training_cutoff: str | None = None
+    sample_scope: str | None = None
 
 
 class HorizonBlock(EventBlock):
@@ -150,6 +158,7 @@ class CacheInfo(BaseModel):
     computed_at: str | None = None
     age_sec: float | None = None
     error: str | None = None
+    stale_reason: str | None = None
 
 
 class StrategyRank(BaseModel):
@@ -160,6 +169,14 @@ class StrategyRank(BaseModel):
     rank: int | None = None
     percentile: float | None = None
     size: int = 0
+    scores_release_id: str | None = None
+    scores_status: str | None = None
+    reference_only: bool = True
+    published_at: str | None = None
+    effective_from: str | None = None
+    data_version: str | None = None
+    data_quality: str | None = None
+    model_version: str | None = None
 
 
 class AccountIntent(BaseModel):
@@ -173,6 +190,8 @@ class AccountIntent(BaseModel):
     price: float | None = None
     executable: bool = False
     tag: str | None = None
+    blocked: str | None = None
+    blocked_note: str | None = None
 
 
 class AccountContext(BaseModel):
@@ -182,6 +201,11 @@ class AccountContext(BaseModel):
     checked_at: str | None = None
     schedule: dict | None = None
     cache: CacheInfo | None = None
+    account_version: str | None = None
+    plan_id: str | None = None
+    scores_release_id: str | None = None
+    review_deadline: str | None = None
+    blocked: str | None = None
 
 
 class FocusItem(BaseModel):
@@ -256,6 +280,7 @@ class FocusBoardResponse(BaseModel):
     asof: str | None = None
     run_id: str | None = None
     release_id: str | None = None
+    provenance: dict = Field(default_factory=dict)
     universe: str = "自选特别关注"
     note: str = ""
     market_state: MarketStateBlock = Field(default_factory=MarketStateBlock)

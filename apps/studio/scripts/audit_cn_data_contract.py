@@ -53,9 +53,43 @@ def main() -> int:
     ap.add_argument("--holdings", nargs="*", default=[])
     ap.add_argument("--out", default=None)
     ap.add_argument("--fail-on-flags", action="store_true", help="exit 2 when any day is flagged")
+    ap.add_argument("--contract", default=None, help="frozen field contract to admit against")
+    ap.add_argument("--calibrate", nargs=2, metavar=("START", "END"), help="measure a contract on this span")
+    ap.add_argument("--impact-against", default=None, help="older provider to diff against")
+    ap.add_argument("--since", default=None, help="first session for --impact-against")
+    ap.add_argument("--holdings-verified", action="store_true",
+                    help="treat an empty --holdings list as a checked, empty account")
     args = ap.parse_args()
 
     provider = args.provider or _default_provider()
+    if args.contract or args.calibrate or args.impact_against:
+        from app.services.production import data_audit as da
+        from app.services.production.provider_version import content_version
+
+        out = Path(args.out) if args.out else ROOT / "storage" / "audits" / f"cn_data_{datetime.now():%Y%m%d_%H%M%S}.json"
+        for src in (provider, args.impact_against):
+            if src and Path(src).resolve() in out.resolve().parents:
+                print("refuse to write the report inside the provider directory", file=sys.stderr)
+                return 1
+        version = content_version(provider)
+        if args.calibrate:
+            body = da.calibrate_contract(provider, start=args.calibrate[0], end=args.calibrate[1], source=version,
+                                         pools=("all", *args.pools))
+        elif args.impact_against:
+            cal = da.read_calendar(Path(provider))
+            body = da.impact_table(args.impact_against, provider, start=args.since or cal[-min(len(cal), args.days)],
+                                   end=cal[-1])
+            body["new_version"] = version
+            body["old_version"] = content_version(args.impact_against)
+        else:
+            body = da.contract_audit(provider, contract=da.load_contract(args.contract), days=args.days,
+                                     pools=args.pools, holdings=args.holdings if args.holdings or args.holdings_verified else None,
+                                     source=version)
+            body["data_version"] = version
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"report: {out} status={body.get('status', 'ok')} data_version={version}")
+        return 2 if body.get("status") == "blocked" else 0
     baseline_end = args.baseline_end or _default_baseline()
     report = audit_provider(
         provider,

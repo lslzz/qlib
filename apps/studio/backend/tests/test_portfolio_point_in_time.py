@@ -216,13 +216,46 @@ def test_enhanced_indexing_excludes_names_outside_universe(tmp_path, provider, q
         strat.get_risk_data(pd.Timestamp(CAL[0]))
 
 
+def _weighted(tmp_path, provider, codes=CODES, zero_on=None):
+    import shutil
+
+    root = tmp_path / "cn"
+    shutil.copytree(provider, root)
+    for c in codes:
+        w = np.full(len(CAL), 1 / len(CODES))
+        if zero_on:
+            w[CAL.index(zero_on)] = 0.0
+        np.concatenate([[0.0], w]).astype("<f4").tofile(root / "features" / c.lower() / "csi300_weight.day.bin")
+    return root
+
+
 def test_enhanced_indexing_runs_on_complete_risk_data(tmp_path, provider, quiet):
-    cfg = _cfg(tmp_path, provider, _signal(), backtest_days=len(CAL) - SUSP[0] + 3,
+    cfg = _cfg(tmp_path, _weighted(tmp_path, provider), _signal(), backtest_days=len(CAL) - SUSP[0] + 3,
                enhanced_indexing_optimizer={"b_dev": 0.2, "delta": 1.0})
+    assert pr.run_enhanced_indexing(cfg)["blocked_reason"] == "benchmark_weight_source_unknown"
+    cfg["market"]["benchmark_weight_source"] = {"name": "synthetic", "unit": "fraction"}
     res = pr.run_enhanced_indexing(cfg)
     assert res["ok"], res
     assert res["risk_coverage"]["covered"] == res["risk_coverage"]["required"]
-    assert res["benchmark_weights"].startswith("missing")
+    bw = res["benchmark_weights"]
+    assert bw["covered"] == bw["required"] and bw["renormalized"] is False
+
+
+@pytest.mark.parametrize("case", ["none", "one", "zero"])
+def test_enhanced_indexing_blocks_on_unusable_benchmark_weights(tmp_path, provider, quiet, case):
+    root = provider if case == "none" else _weighted(tmp_path, provider, CODES[:1] if case == "one" else CODES,
+                                                     CAL[-2] if case == "zero" else None)
+    cfg = _cfg(tmp_path, root, _signal(), backtest_days=5)
+    cfg["market"]["benchmark_weight_source"] = {"name": "synthetic", "unit": "fraction"}
+    res = pr.run_enhanced_indexing(cfg)
+    assert res["status"] == "blocked"
+    if case == "none":
+        assert res["blocked_reason"] == "benchmark_weights_missing"
+    else:
+        bad = res["blocked_detail"]["bad"]
+        assert res["blocked_reason"] == "benchmark_weights_invalid"
+        assert bad[CAL[-2]].startswith("weights_missing" if case == "one" else "weight_sum")
+    assert pr.run_soft_topk(cfg)["ok"]
 
 
 def _market():
@@ -264,6 +297,32 @@ def test_late_publication_is_not_used():
     assert wr.signal_date_at(sig, dates, f) == CAL[CAL.index(f) - 2]
     sig.published_at[prev] = f"{f} 06:40:00"
     assert wr.signal_date_at(sig, dates, f) == prev
+
+
+def test_ledger_reconciles_across_weeks_with_corporate_actions():
+    c, o = _prices()
+    fac = pd.DataFrame(1.0, index=CAL, columns=CODES)
+    fac.loc[fac.index > FRIDAYS[0], SUSPENDED] = 1.0137
+    fac.loc[fac.index > FRIDAYS[-1], :] *= 1.0071
+    res = _replay(wr.Market(c, o, fac, _market().bench))
+    ledger = res["ledger"]
+    assert ledger[1]["corporate_actions"] and ledger[1]["corporate_actions"][0]["instrument"] == SUSPENDED
+    cash, held = 300_000.0, {}
+    for e in ledger:
+        for x in e["corporate_actions"]:
+            assert held[x["instrument"]] == x["shares_before"]
+            held[x["instrument"]] = x["shares_after"]
+            cash += x["cash"]
+        assert cash == pytest.approx(e["cash_before"], abs=0.01) and held == e["holdings_before"]
+        for t in e["orders"]:
+            if t["filled_shares"]:
+                sign = 1 if t["side"] == "SELL" else -1
+                assert t["cash_flow"] == pytest.approx(sign * t["filled_shares"] * t["fill_price"] - t["fee"], abs=1)
+                cash += t["cash_flow"]
+                held[t["instrument"]] = held.get(t["instrument"], 0) - sign * t["filled_shares"]
+        held = {k: v for k, v in held.items() if v}
+        assert cash == pytest.approx(e["cash"], abs=0.01) and held == e["holdings"]
+    assert res["closing_corporate_actions"] and all(x["date"] > FRIDAYS[-1] for x in res["closing_corporate_actions"])
 
 
 def test_review_cancels_and_rolls_account():
@@ -366,6 +425,195 @@ def test_old_protocol_report_is_refreshed(tmp_path, monkeypatch):
     (st / "last_portfolio.json").write_text(json.dumps({"finished_at": f"{datetime.now():%Y-%m-%d} 09:00:00",
                                                        "topk_dropout": {"end": "2026-12-15"}}))
     cfg = {"paths": {"state_dir": str(st), "signal_dir": str(tmp_path / "signals")}}
-    monkeypatch.setattr(pr, "run_topk_dropout", lambda c: {"ok": False, "status": "blocked", "end": "2026-12-15"})
+    monkeypatch.setattr(pr, "run_topk_dropout", lambda c: pytest.fail("inline backtest"))
     res = pr.refresh_portfolio_if_stale(cfg)
-    assert res["mode"] == "topk_dropout_incremental" and res["ok"] is False
+    assert res["status"] == "deferred" and res["reason"] == "outdated_protocol"
+
+
+def _strict(pred, late=None, missing=()):
+    src = {}
+    for d in sorted({str(x.date()) for x in pred.index.get_level_values("datetime")}):
+        if d in missing:
+            continue
+        nxt = CAL[CAL.index(d) + 1] if d != CAL[-1] else "2023-09-01"
+        src[d] = {"owner": f"r-{d}", "available_at": (late or {}).get(d, f"{nxt} 09:30:00")}
+    return bc.BacktestSignal(pred, "r", sources=src, strict=True)
+
+
+def test_strict_decisions_judge_each_friday_on_the_calendar():
+    days = CAL[START:START + 40]
+    f1, f2 = FRIDAYS[1], FRIDAYS[2]
+    p1, p2 = CAL[CAL.index(f1) - 1], CAL[CAL.index(f2) - 1]
+    a = _strict(_signal(days))
+    b = _strict(_signal(days), late={p1: f"{f1} 14:46:00"}, missing=(p2,))
+    out = wr.compare_signals(a, b, _market(), industry=INDUSTRY, params=PARAMS, cash=300_000.0,
+                             window=(days[0], days[-1]), calendar=CAL)
+    rows = {r["date"]: r for r in out["decisions"]}
+    assert rows[FRIDAYS[0]]["paired"] and rows[f1]["other"] == "late" and rows[f2]["other"] == "no_provenance"
+    ledger = out["frozen_exposure"]["base"]["ledger"]
+    assert f1 not in {e["date"] for e in ledger} and f2 not in {e["date"] for e in ledger}
+    assert all(e["source"]["owner"] == f"r-{e['signal_asof']}" for e in ledger)
+    assert wr.signal_date_at(b, days, f1) == CAL[CAL.index(p1) - 1]
+
+
+@pytest.mark.parametrize("quote,why", [
+    ({}, "quote_without_timestamp"),
+    ({"ts": "prev"}, "quote_from_other_session"),
+    ({"ts": "10:00:00"}, "quote_stale"),
+    ({"ts": "14:40:00", "source": "daily_bar_proxy"}, "quote_is_proxy"),
+    ({"ts": "14:40:00", "received_at": "14:46:00"}, "quote_received_late"),
+])
+def test_unusable_intraday_quotes_are_refused(quote, why):
+    def src(d, stage, insts):
+        q = {"close": 10.0, "change": 0.0, **quote}
+        for k in ("ts", "received_at"):
+            if k in q:
+                q[k] = f"{CAL[CAL.index(d) - 1]} 14:40:00" if q[k] == "prev" else f"{d} {q[k]}"
+        return {i: q for i in insts}
+
+    with pytest.raises(bc.BacktestBlocked, match=why):
+        _replay(_market(), quotes=src)
+
+
+def test_only_complete_weeks_are_paired():
+    cal = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-01", periods=30)]
+    holiday = cal[14]  # Friday of week 3
+    cal = [d for d in cal if d != holiday]
+    end = cal.index("2024-02-05")
+    days = cal[:end + 1]
+    nav = pd.Series(np.linspace(100, 130, len(days)), index=pd.to_datetime(days))
+    w = wr.complete_weeks(nav, cal)
+    got = [str(x.date()) for x in w["returns"].index]
+    assert got == ["2024-01-12", "2024-01-18", "2024-01-26", "2024-02-02"]
+    assert {x["reason"] for x in w["excluded"]} == {"no_prior_close", "week_unfinished"}
+    span = wr.span_metrics(nav, w["returns"].index, cal)
+    assert (span["start"], span["end"], span["tail_end"]) == ("2024-01-05", "2024-02-02", "2024-02-05")
+    assert span["cumulative"] == pytest.approx(nav["2024-02-02"] / nav["2024-01-05"] - 1)
+    holed = wr.complete_weeks(nav.drop(pd.Timestamp("2024-01-23")), cal)
+    assert pd.Timestamp("2024-01-26") not in holed["returns"].index
+    assert wr.holiday_skips(cal, 4) == ["2024-01-18"]
+
+
+def test_replay_keeps_initial_holdings_and_resimulates_costs():
+    held = {CODES[0]: wr.Holding(1000, 1.0, 10.0, CAL[0])}
+    _replay(_market(), initial=held)
+    assert held[CODES[0]].shares == 1000
+    days = CAL[START:START + 30]
+    a, b = bc.BacktestSignal(_signal(days), None), bc.BacktestSignal(_signal(days, flip_at=days[5]), None)
+    prior = bc.BacktestSignal(_signal(CAL[20:START]), None)
+    out = wr.compare_signals(a, b, _market(), industry=INDUSTRY, params=PARAMS, cash=300_000.0, stress=True,
+                             prior=prior, calendar=CAL)
+    fx = out["frozen_exposure"]
+    assert set(fx["resimulated_cost_stress"]) == {"x1.5", "x2"}
+    assert set(fx["paired"]["sensitivity"]["intervals"]) == {"2", "4", "8"}
+    assert out["risk_matched"]["estimated_on"][1] < days[0]
+    assert fx["base"]["quotes"] == "daily_bar_proxy" and 0 < fx["base"]["avg_daily_exposure"] <= 1
+
+
+def test_late_sections_never_reach_official_strategies():
+    sig = _strict(_signal(CAL[START:START + 5]), late={CAL[START + 2]: f"{CAL[START + 3]} 14:46:00"})
+    assert sig.drop_late(CAL) == [CAL[START + 2]]
+    assert pd.Timestamp(CAL[START + 2]) not in sig.pred.index.get_level_values("datetime")
+
+
+def test_weekly_evidence_is_read_by_identity_through_the_research_lane(tmp_path, provider, quiet, monkeypatch):
+    import os
+
+    import yaml
+
+    from app.services import rebalance_service as rs
+    from app.services.production import pipeline, publication as pub, research
+    from app.services.production.research_store import results
+
+    root = tmp_path / "prod"
+    cfg = _cfg(root, provider, _signal(), weekly_replay={"preset": "top5", "standalone": True})
+    for k in ("state_dir", "report_dir"):
+        Path(cfg["paths"][k]).mkdir(parents=True)
+    (Path(cfg["paths"]["state_dir"]) / "industry_map.json").write_text(json.dumps({"items": INDUSTRY}))
+    (Path(cfg["paths"]["signal_dir"]) / "pred_latest.pkl").unlink()
+    meta = {"ensemble_weights": {"m": 1.0}}
+    pub.publish_release(cfg, _signal(CAL[START:-1]), meta, producer="online_update")
+    monkeypatch.setattr(rs, "load_pipeline_config", lambda: cfg)
+    from qlib.config import C
+
+    exp = C.__dict__["_default_config"]["exp_manager"]["kwargs"]
+    monkeypatch.setitem(exp, "uri", exp["uri"])
+    for k in ("MLFLOW_TRACKING_URI", "QLIB_MLFLOW_URI"):
+        monkeypatch.setenv(k, os.environ.get(k, exp["uri"]))
+
+    def card():
+        return next(p for p in rs.presets_with_evidence() if p["id"] == "top5")
+
+    def runner(cmd, c, *, stage, run_id, env, **_):
+        conf = yaml.safe_load(Path(env["QLIB_STUDIO_PIPELINE_CONFIG"]).read_text())
+        pr.run_portfolio(conf, mode="weekly")
+        return {"stage": stage, "run_id": run_id, "status": "ok", "ok": True}
+
+    assert card()["evidence_missing"] == "no_report"
+    assert "weekly_replay" in pipeline._capabilities_plan(cfg)
+    out = research.run(cfg, ["weekly_replay"], runner=runner)
+    assert out["stages"]["weekly_replay"]["status"] == "ok", out
+    stored = results(cfg, "state_dir") / "last_weekly_replay.json"
+    good = stored.read_bytes()
+    got = card()
+    assert got["evidence"]["run_id"] == out["run_id"] and got["evidence"]["validated"] is False
+    assert got["backtest_ref"]["full_invest"]["target_exposure"] == pytest.approx(0.95)
+    assert got["backtest_ref"]["full_invest"]["actual_exposure"] <= 1
+
+    old = Path(cfg["paths"]["state_dir"]) / "last_weekly_replay.json"
+    old.write_text(json.dumps({**json.loads(good), "protocol": "weekly_desk_replay_v1",
+                               "finished_at": "2999-01-01 00:00:00", "run_id": None, "research_run_id": None}))
+    os.utime(stored, (0, 0))
+    assert card()["evidence"]["run_id"] == out["run_id"]
+    old.unlink()
+
+    pub.publish_release(cfg, _signal(), meta, producer="online_update")
+    assert card()["evidence"] is not None  # same inputs inside the replayed window
+
+    cfg["capabilities"]["portfolio"]["weekly_replay"]["use_inverse_vol"] = False
+    assert card()["evidence_missing"] == "params"
+    cfg["capabilities"]["portfolio"]["weekly_replay"].pop("use_inverse_vol")
+
+    stored.write_text("{broken")
+    assert card()["evidence_missing"] == "unreadable"
+    stored.write_bytes(good)
+    nav = results(cfg, "report_dir") / "weekly_replay" / "nav_frozen.csv"
+    keep = nav.read_bytes()
+    nav.unlink()
+    assert card()["evidence_missing"] == "detail_missing:nav_frozen.csv"
+    nav.write_bytes(keep)
+
+    def moved(cmd, c, **kw):
+        r = runner(cmd, c, **kw)
+        pub.publish_release(cfg, _signal(), {"ensemble_weights": {"n": 1.0}}, producer="other")
+        return r
+
+    again = research.run(cfg, ["weekly_replay"], runner=moved)
+    assert again["stages"]["weekly_replay"]["status"] == "superseded"
+    assert stored.read_bytes() == good
+    assert card()["evidence_missing"].startswith("release:")
+
+
+def test_candidate_weekly_comparison_falls_back_to_proxy_without_quotes(tmp_path, provider, quiet):
+    from app.services.production import candidates
+
+    cfg = _cfg(tmp_path, provider, _signal(), weekly_replay={"preset": "top5"})
+    Path(cfg["paths"]["state_dir"]).mkdir(parents=True)
+    (Path(cfg["paths"]["state_dir"]) / "industry_map.json").write_text(json.dumps({"items": INDUSTRY}))
+    days = CAL[START:START + 20]
+    pairs = []
+    for d in days:
+        at = f"{CAL[CAL.index(d) + 1]} 09:30:00"
+        pairs.append({"session": d, "paired": True, "reasons": [], "official": {"owner": d, "published_at": at},
+                      "shadow": {"candidate_id": "c", "available_at": at}})
+    out = candidates.weekly_comparison(cfg, _signal(days), _signal(days, flip_at=days[3]), days[0], days[-1],
+                                       pairs=pairs, frozen=candidates.weekly_params(cfg))
+    assert out["evidence_mode"] == "proxy" and out["evidence_gap"][0]["reason"] == "quote_file_missing"
+    fx = out["frozen_exposure"]
+    assert fx["n_weeks"] == len(fx["paired"]["weeks"]) > 0
+    assert fx["net_gain"] == fx["span_other"]["cumulative"] - fx["span_base"]["cumulative"]
+    assert fx["drawdown_worsening"] == fx["span_base"]["max_drawdown"] - fx["span_other"]["max_drawdown"]
+    for p in pairs:
+        p.update(paired=False, reasons=["shadow:late"])
+    none = candidates.weekly_comparison(cfg, _signal(days), _signal(days), days[0], days[-1], pairs=pairs)
+    assert none["evidence_mode"] == "none" and none["decisions"][0]["other"] == "shadow:late"

@@ -22,7 +22,8 @@ from qlib.contrib.strategy.signal_strategy import EnhancedIndexingStrategy
 from app.services.production.time_contract import provider_calendar
 from app.services.production.universe import filter_pred_tradeable, is_tradeable
 
-PROTOCOL = "point_in_time_v1"
+PROTOCOL = "point_in_time_v2"
+DECISION_TIME = "14:45:00"
 STALE_UNRESOLVED_SESSIONS = 20
 
 
@@ -44,6 +45,33 @@ class BacktestSignal:
     pred: pd.DataFrame
     release_id: str | None
     published_at: dict[str, str] = field(default_factory=dict)  # forward-recorded dates only
+    sources: dict[str, dict[str, Any]] = field(default_factory=dict)  # owner and usability per date
+    strict: bool = False
+
+    def clip(self, pred: pd.DataFrame) -> "BacktestSignal":
+        return BacktestSignal(pred, self.release_id, self.published_at, self.sources, self.strict)
+
+    def usable_at(self, d: str, cutoff: str) -> str | None:
+        """Why ``d``'s section cannot drive a decision at ``cutoff``; None when it can."""
+        src = self.sources.get(d)
+        if src is None:
+            return "no_provenance"
+        if src.get("problem"):
+            return src["problem"]
+        at = src.get("available_at")
+        if not at:
+            return "timestamp_missing"
+        return "late" if at > cutoff else None
+
+    def drop_late(self, calendar: list[str]) -> list[str]:
+        """Remove forward sections that became usable only after their first decision cutoff."""
+        nxt = dict(zip(calendar[:-1], calendar[1:]))
+        late = [d for d, src in self.sources.items() if d in nxt and src.get("available_at")
+                and src["available_at"] > f"{nxt[d]} {DECISION_TIME}"]
+        if late:
+            dt = self.pred.index.get_level_values("datetime")
+            self.pred = self.pred[~dt.isin(pd.DatetimeIndex(late))]
+        return sorted(late)
 
     def provenance(self, start: str, end: str, calendar: list[str]) -> dict[str, Any]:
         days = sorted({_day(d) for d in self.pred.index.get_level_values("datetime").unique()})
@@ -55,7 +83,8 @@ class BacktestSignal:
             if ts is None:
                 continue
             trade_day = nxt.get(d)
-            if trade_day is not None and ts > f"{trade_day} 15:00:00":
+            at = (self.sources.get(d) or {}).get("available_at") or ts
+            if trade_day is not None and at > f"{trade_day} {DECISION_TIME}":
                 late += 1
             else:
                 forward += 1
@@ -72,25 +101,29 @@ class BacktestSignal:
 
 def load_backtest_signal(cfg: dict[str, Any], pred: pd.DataFrame | pd.Series | None = None) -> BacktestSignal:
     """Pin one release (or an explicit research frame) for the whole backtest."""
-    from app.services.production.publication import OFFICIAL, open_current, open_release
+    from app.services.production.publication import OFFICIAL, official_days, open_current
 
     published: dict[str, str] = {}
+    sources: dict[str, dict[str, Any]] = {}
     rid = None
     if pred is None:
         rel = open_current(cfg)
         if rel is not None:
             rid = rel.release_id
             pred = rel.load(OFFICIAL)
-            stamps: dict[str, str | None] = {}
-            for d, owner in rel.ledger().items():
-                if owner not in stamps:
-                    try:
-                        o = open_release(cfg, owner)
-                        stamps[owner] = None if o.manifest.get("legacy_replay") else o.manifest.get("created_at")
-                    except Exception:
-                        stamps[owner] = None
-                if stamps[owner]:
-                    published[d] = stamps[owner]
+            ledger = rel.ledger()
+            # Owners with more than one day are genesis or backfill; inspect the last day per owner.
+            lasts = {o: d for d, o in sorted(ledger.items())}
+            checked = official_days(cfg, rel, sorted(lasts.values()), official=pred)
+            for d, o in ledger.items():
+                row = dict(checked[lasts[o]])
+                if d != lasts[o]:
+                    row.update(session=d, digest=None, problem=row.get("problem") or "backfilled")
+                row.pop("weights", None)
+                row["available_at"] = max(row.get("published_at") or "", row.get("effective_from") or "") or None
+                sources[d] = row
+                if not row.get("problem"):
+                    published[d] = row["available_at"]
         else:
             path = Path(cfg["paths"]["signal_dir"]) / "pred_latest.pkl"
             if not path.exists():
@@ -104,7 +137,7 @@ def load_backtest_signal(cfg: dict[str, Any], pred: pd.DataFrame | pd.Series | N
     pred = pred.reorder_levels(["datetime", "instrument"])[["score"]].sort_index()
     if pred.index.duplicated().any():
         raise BacktestBlocked("signal_has_duplicate_keys")
-    return BacktestSignal(pred, rid, published)
+    return BacktestSignal(pred, rid, published, sources)
 
 
 def tradable_calendar(cfg: dict[str, Any]) -> tuple[list[str], str]:
@@ -152,7 +185,13 @@ def point_in_time_pred(cfg: dict[str, Any], pred: pd.DataFrame, window: dict[str
     dt = pred.index.get_level_values("datetime")
     lo, hi = pd.Timestamp(window["prev"]), pd.Timestamp(window["end"])
     span = pred[(dt >= lo) & (dt <= hi)]
-    uni = filter_pred_tradeable(span, cfg)
+    from app.services.production.universe import ExecutionScope
+
+    scope = ExecutionScope.from_cfg(cfg)
+    if scope.verified and scope.unknown_on(window["end"]):
+        raise BacktestBlocked("membership_expired", scope.describe())
+    known = scope.verified
+    uni = scope.restrict(span) if known else filter_pred_tradeable(span, cfg)
     score = pd.to_numeric(uni["score"], errors="coerce")
     finite = np.isfinite(score.to_numpy(dtype=float))
     px = close.reindex(uni.index).to_numpy(dtype=float)
@@ -160,7 +199,8 @@ def point_in_time_pred(cfg: dict[str, Any], pred: pd.DataFrame, window: dict[str
     out = uni.loc[finite & priced, ["score"]].astype(float)
     if out.empty:
         raise BacktestBlocked("no_eligible_signal_rows")
-    return out, {"rows_in_window": int(len(span)), "rows_outside_universe": int(len(span) - len(uni)),
+    return out, {"scope_id": scope.scope_id, "membership": "verified" if known else "observed_cross_section",
+                 "rows_in_window": int(len(span)), "rows_outside_universe": int(len(span) - len(uni)),
                  "rows_nonfinite_score": int((~finite).sum()),
                  "rows_unpriced_on_signal_date": int((finite & ~priced).sum()),
                  "rows_used": int(len(out)),
@@ -316,13 +356,20 @@ def required_risk_days(window: dict[str, Any]) -> list[str]:
     return cal[i0 - 1:i1]
 
 
-def check_risk_coverage(root: Path, window: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
+def check_risk_coverage(root: Path, window: dict[str, Any], scope: Any = None) -> tuple[dict[str, Any], set[str]]:
     need = required_risk_days(window)
     problems: dict[str, str] = {}
     universe: set[str] = set()
     for d in need:
         dr = root / pd.Timestamp(d).strftime("%Y%m%d")
         p = risk_day_problem(dr)
+        if p is None and scope is not None and scope.verified:
+            members = scope.members(d, tradeable_only=False)
+            have = {str(x) for x in pd.read_pickle(dr / "factor_exp.pkl").index}
+            if not members:
+                p = "membership_empty"
+            elif members - have:
+                p = f"members_uncovered:{len(members - have)}"
         if p:
             problems[d] = p
         else:
@@ -336,9 +383,49 @@ def check_risk_coverage(root: Path, window: dict[str, Any]) -> tuple[dict[str, A
     return info, universe
 
 
-def has_benchmark_weights(cfg: dict[str, Any], market: str) -> bool:
+def check_benchmark_weights(cfg: dict[str, Any], market: str, window: dict[str, Any], *,
+                            tolerance: float = 0.01) -> dict[str, Any]:
+    """Optimizer benchmark weights for every decision's previous session."""
+    from app.services.production.universe import ExecutionScope
+
+    scope = ExecutionScope.from_cfg(cfg, pool=market, tradeable_only=False)
+    need = required_risk_days(window)
+    field_name = f"{market}_weight"
     feats = Path(cfg["paths"]["provider_uri"]) / "features"
-    return next(feats.glob(f"*/{market}_weight.day.bin"), None) is not None
+    if not scope.verified:
+        raise BacktestBlocked("benchmark_membership_unknown", {"market": market, "reason": scope.reason})
+    files = {f.parent.name.upper() for f in feats.glob(f"*/{field_name}.day.bin")}
+    if not files:
+        raise BacktestBlocked("benchmark_weights_missing", {"field": field_name, "required_days": len(need)})
+    codes = sorted(set().union(*(scope.members(d) for d in need)))
+    w = load_quotes(codes, need[0], need[-1], (f"${field_name}",))[f"${field_name}"]
+    wide = w.unstack("instrument").reindex(index=pd.DatetimeIndex(need), columns=codes)
+    problems: dict[str, str] = {}
+    excluded: list[float] = []
+    for d, row in zip(need, wide.to_numpy(dtype=float)):
+        members = scope.members(d)
+        inside = np.array([c in members for c in codes])
+        v = row[inside]
+        if not len(v) or not np.isfinite(v).all():
+            problems[d] = f"weights_missing:{int((~np.isfinite(v)).sum()) if len(v) else 0}/{len(v)}"
+        elif (v < 0).any():
+            problems[d] = "negative_weight"
+        elif np.nan_to_num(row[~inside]).sum() > 1e-9:
+            problems[d] = "weight_outside_members"
+        elif abs(v.sum() - 1.0) > tolerance:
+            problems[d] = f"weight_sum:{v.sum():.4f}"
+        else:
+            excluded.append(float(sum(x for c, x in zip(np.array(codes)[inside], v) if not is_tradeable(c, cfg))))
+    info = {"field": field_name, "unit": "fraction", "tolerance": tolerance, "required": len(need),
+            "covered": len(need) - len(problems), "membership_digest": scope.membership_digest,
+            "files": len(files), "availability": "previous_session_close"}
+    if problems:
+        raise BacktestBlocked("benchmark_weights_invalid", {**info, "n_bad": len(problems),
+                                                            "bad": dict(list(problems.items())[:20])})
+    src = (cfg.get("market") or {}).get("benchmark_weight_source") or {}
+    if not (src.get("name") and src.get("unit") == "fraction"):
+        raise BacktestBlocked("benchmark_weight_source_unknown", {**info, "source": src})
+    return {**info, "source": src, "excluded_weight_max": max(excluded, default=0.0), "renormalized": False}
 
 
 class CausalEnhancedIndexing(EnhancedIndexingStrategy):

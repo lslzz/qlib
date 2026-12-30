@@ -34,23 +34,20 @@ def _save_plotly_figures(figs: Any, out_dir: Path, prefix: str) -> list[str]:
 
 
 def _build_pred_label(cfg: dict[str, Any], pred: pd.DataFrame) -> pd.DataFrame:
-    """Join production score with forward label (same expression as pipeline)."""
-    from qlib.data import D
+    """Scores and mature labels inside the execution scope used by evaluation."""
+    from app.services.production import evaluate as ev
 
-    label_expr = cfg["label"]["expression"]
-    market = cfg["market"]["instruments"]
-    dates = pred.index.get_level_values("datetime")
-    start, end = str(pd.Timestamp(dates.min()).date()), str(pd.Timestamp(dates.max()).date())
-    features_df = D.features(D.instruments(market), [label_expr], start, end)
-    features_df.columns = ["label"]
-    # align index names
-    if isinstance(features_df.index, pd.MultiIndex):
-        # D.features usually (instrument, datetime)
-        if list(features_df.index.names) != list(pred.index.names):
-            # try swap if needed
-            if set(features_df.index.names) == set(pred.index.names):
-                features_df = features_df.reorder_levels(pred.index.names)
-    joined = pd.concat([pred[["score"]], features_df], axis=1, join="inner")
+    pred = ev._plain(pred[["score"]])
+    dts = pred.index.get_level_values("datetime")
+    start, end = str(pd.Timestamp(dts.min()).date()), str(pd.Timestamp(dts.max()).date())
+    sessions = ev._window_sessions(cfg, pred, start, end)
+    if not sessions:
+        raise ValueError("no mature session for the report")
+    E, _ = ev.eligibility(cfg, sessions, [pred])
+    score = ev._finite_scores(pred)
+    score = score[score.index.isin(E)]
+    label = ev.load_labels(cfg, sessions[0], sessions[-1])
+    joined = score.to_frame("score").assign(label=label.reindex(score.index))
     return joined.dropna()
 
 

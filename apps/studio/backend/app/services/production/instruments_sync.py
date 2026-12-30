@@ -1,15 +1,14 @@
-"""Extend instrument list ends only on evidence from the current cohort.
+"""Extend instrument lists only on evidence.
 
 ``all.txt`` follows observed closes: a row moves forward only as far as its own
-later valid close. Index membership is separate from price availability: an
-index rows are carried forward only when the whole list stops short of the
-calendar and at least one member of that last cohort has a later close. The
-whole cohort moves together, suspended members included. Members that left the
-index earlier are never revived.
+later valid close. Index membership is not price availability, so an index list
+moves only when an independent membership record for that pool confirms the
+members; without one the lag is reported and the list stays as published.
 """
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -55,7 +54,9 @@ def sync_instrument_ends(
     cfg: dict[str, Any] | None = None,
     *,
     max_lag_days: int = 10,
+    membership: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """``membership[pool] = {"as_of": day, "members": [...], "source": text}``."""
     from app.services.production.config import load_pipeline_config
 
     cfg = cfg or load_pipeline_config()
@@ -67,9 +68,16 @@ def sync_instrument_ends(
     cal_end = cal[-1]
     cal_ts = pd.Timestamp(cal_end)
     inst_dir = root / "instruments"
+    if membership is None:
+        src = (cfg.get("data") or {}).get("membership_evidence")
+        membership = json.loads(Path(src).read_text(encoding="utf-8")) if src and Path(src).is_file() else {}
+    sealed = root.resolve().parent.name.endswith(".versions") or bool(os.environ.get("QLIB_PROVIDER_PIN"))
     updated_files: dict[str, int] = {}
     carried: dict[str, str] = {}
     kept: dict[str, int] = {}
+    unverified: dict[str, str] = {}
+    evidence: dict[str, str] = {}
+    pending: dict[str, str] = {}
 
     for name in ["all.txt", *_INDEX_LISTS]:
         path = inst_dir / name
@@ -78,14 +86,46 @@ def sync_instrument_ends(
         lines = path.read_text(encoding="utf-8").splitlines()
         rows = [ln.split() for ln in lines]
         ends = [r[2] for r in rows if len(r) >= 3]
-        cohort = max(ends) if ends else cal_end
-        if name != "all.txt" and cal_end > cohort and (cal_ts - pd.Timestamp(cohort)).days <= int(max_lag_days):
-            if not any(_last_close_after(root, cal, r[0], cohort) for r in rows if len(r) >= 3 and r[2] == cohort):
-                updated_files[name] = 0
-                kept[name] = sum(1 for e in ends if e == cohort)
+        cohort = max(ends) if ends else None
+        pool = name[:-4]
+        if name != "all.txt":
+            updated_files[name] = 0
+            if cohort is None:
+                unverified[name] = "empty_list"
                 continue
+            if cohort >= cal_end:
+                continue
+            ev = membership.get(pool) or {}
+            members = {_fname(str(c)) for c in ev.get("members") or ()}
+            as_of = str(ev.get("as_of") or "")
+            if not members or not ev.get("source") or as_of <= cohort:
+                unverified[name] = f"no_membership_evidence_after:{cohort}"
+                continue
+            new_end = min(as_of, cal_end)
+            bumped = 0
+            out = []
+            current = set()
+            for line, r in zip(lines, rows):
+                if len(r) >= 3 and r[2] == cohort:
+                    current.add(_fname(r[0]))
+                    if _fname(r[0]) in members:
+                        out.append("\t".join([r[0], r[1], new_end, *r[3:]]))
+                        bumped += 1
+                        continue
+                out.append(line)
+            added = sorted(members - current)
+            if added:
+                # New entrants need their own effective date; never backfill them here.
+                unverified[name] = f"unrecorded_entrants:{len(added)}"
+                continue
+            if bumped:
+                pending[name] = "\n".join(out) + "\n"
+                carried[name] = cohort
+                evidence[name] = str(ev["source"])
+            updated_files[name] = bumped
+            continue
         bumped = skipped = 0
-        out: list[str] = []
+        out = []
         for line, r in zip(lines, rows):
             if len(r) < 3 or r[2] >= cal_end:
                 out.append(line)
@@ -96,10 +136,10 @@ def sync_instrument_ends(
             except Exception:
                 out.append(line)
                 continue
-            if lag > int(max_lag_days) or (name != "all.txt" and end != cohort):
+            if lag > int(max_lag_days):
                 out.append(line)
                 continue
-            new_end = _last_close_after(root, cal, code, end) if name == "all.txt" else cal_end
+            new_end = _last_close_after(root, cal, code, end)
             if new_end is None:
                 skipped += 1
                 out.append(line)
@@ -107,14 +147,24 @@ def sync_instrument_ends(
             out.append("\t".join([code, start, new_end, *r[3:]]))
             bumped += 1
         if bumped:
-            tmp = path.with_name(f".{name}.tmp-{os.getpid()}")
-            tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-            os.replace(tmp, path)
-            if name != "all.txt":
-                carried[name] = cohort
+            pending[name] = "\n".join(out) + "\n"
         updated_files[name] = bumped
         if skipped:
             kept[name] = skipped
+
+    if sealed and pending:
+        # A sealed provider is immutable; changes go through a new staged version.
+        bumped_report = {k: v for k, v in updated_files.items() if v}
+        result = {"ok": True, "status": "skipped", "reason": "sealed_provider", "calendar_end": cal_end,
+                  "would_bump": bumped_report, "bumped": {}, "n_bumped": 0,
+                  "membership_unverified": unverified}
+        dump_json(state_path(cfg, "last_instruments_sync.json"), result)
+        return result
+    for name, text in pending.items():
+        path = inst_dir / name
+        tmp = path.with_name(f".{name}.tmp-{os.getpid()}")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
 
     result = {
         "ok": True,
@@ -123,6 +173,8 @@ def sync_instrument_ends(
         "bumped": updated_files,
         "n_bumped": int(sum(updated_files.values())),
         "membership_carried_forward_from": carried,
+        "membership_evidence": evidence,
+        "membership_unverified": unverified,
         "unchanged_without_new_close": kept,
     }
     dump_json(state_path(cfg, "last_instruments_sync.json"), result)

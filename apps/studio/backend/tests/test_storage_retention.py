@@ -205,3 +205,92 @@ def test_research_store_experiments_are_tracked_per_store(lay):
     _file(lay.research / "rolling" / "manager.pkl", pickle.dumps({"rid": "c" * 32}))
     _, rows = _plan(lay)
     assert rows[str(tasks)]["retain"] == rows[str(old)]["retain"] == "referenced"
+
+
+def _release(lay, day: str) -> str:
+    idx = pd.MultiIndex.from_tuples([(pd.Timestamp(day), "SH600000")], names=["datetime", "instrument"])
+    return pub.publish_release(lay.cfg, pd.DataFrame({"score": [1.0]}, index=idx), {}, producer="t")["release_id"]
+
+
+def test_evidence_chain_is_listed_and_verified(lay, tmp_path):
+    import hashlib
+
+    base = _release(lay, "2026-12-01")
+    _release(lay, "2026-12-02")
+    _release(lay, "2026-12-03")
+    c = lay.signals / "candidates" / "c1"
+    _file(c / "manifest.json", json.dumps({"format": "studio_candidate_v1", "candidate_id": "c1"}))
+    _file(c / "meta.json", "{}")
+    replay = _file(c / "base_replay.pkl", b"base")
+    _file(c / "state.json", json.dumps({"status": "shadow", "base_release": base, "long_window": {
+        "base_release": base, "base_sha256": hashlib.sha256(b"base").hexdigest()}}))
+    day = _file(c / "shadow" / "days" / "d.pkl", b"day")
+    _file(c / "shadow" / "manifest.json", json.dumps({"days": {"2026-12-02": {
+        "file": "d.pkl", "sha256": hashlib.sha256(b"day").hexdigest()}}}))
+    snap = lay.prod / "snapshots"
+    _file(snap / "CURRENT.json", json.dumps({"snapshot_id": "s1", "release_id": base}))
+    _file(snap / "s1" / "manifest.json", json.dumps({"release_id": base, "files": [{"name": "a.json"}]}))
+    _file(snap / "s1" / "a.json", "{}")
+    tree = tmp_path / "cn.versions" / "v1"
+    _file(tree / "x")
+    _file(lay.research / "runs" / "r1" / "inputs.json", json.dumps({"release_id": base, "provider_path": str(tree)}))
+    _file(lay.reports / "weekly_replay" / "nav_dynamic.csv", "a")
+    old = _file(lay.reports / "weekly_replay" / "w_20260101.json", "{}")
+    _file(lay.reports / "weekly_replay" / "w_20260102.json", "{}", mtime=OLD + 5)
+    _exp(lay.mlflow, "9", "Default", "f" * 32)
+
+    pruned = pub.prune_releases(lay.cfg, keep=1)
+    assert base not in pruned and len(pruned) == 1
+    plan, rows = _plan(lay)
+    assert plan["blockers"] == []
+    why = {e["reason"]: e for e in plan["evidence"]}
+    assert {"historical_owners", "candidate_base:c1", "shadow_ledger", "exported_snapshot", "research_input",
+            "unfinished_report"} <= set(why)
+    assert why["historical_owners"]["metadata_only"] == pruned
+    assert rows[str(old)]["retain"] == "unfinished_report"
+    assert {"path": str(lay.mlflow / "9"), "reason": "unrecognized_experiment"} in plan["unknown"]
+    assert str(tree) in {k["path"] for k in plan["protected"]}
+
+    day.write_bytes(b"changed")
+    replay.write_bytes(b"other")
+    (snap / "s1" / "a.json").unlink()
+    blockers = _plan(lay)[0]["blockers"]
+    assert {"shadow_mismatch:c1:2026-12-02", "candidate_base_replay_mismatch:c1",
+            "snapshot_file_missing:s1/a.json"} <= set(blockers)
+
+
+def test_shared_files_are_counted_once_and_new_evidence_stops_quarantine(lay):
+    a = _file(lay.state / H1, b"z" * 8192)
+    one = sr._allocated([a])
+    assert one > 0 and sr._allocated([a, a]) == one
+    risk = lay.research / "cache" / "riskdata"
+    _file(risk / "v1" / "r.pkl")
+    _old_tree(risk / "v1")
+    _file(risk / "v2" / "r.pkl", mtime=OLD + 5)
+    _file(lay.state / "last_y.json", json.dumps({"data_version": "v1"}))
+    plan, rows = _plan(lay)
+    assert rows[str(risk / "v1")]["retain"] is None
+    assert plan["reclaimable_bytes"] >= one
+    _file(lay.research / "runs" / "r9" / "pipeline.yaml", f"riskdata_root: {risk / 'v1'}\n")
+    rec = sr.quarantine(lay, plan, approver="op")
+    assert [s["path"] for s in rec["skipped"]] == [str(risk / "v1")] and (risk / "v1").is_dir()
+
+
+def test_leased_provider_behind_an_alias_is_protected(lay, tmp_path):
+    real = tmp_path / "data"
+    tree = real / "cn.versions" / "v1"
+    _file(tree / "x")
+    (real / "cn").symlink_to("cn.versions/v1")
+    alias = tmp_path / "alias"
+    alias.symlink_to(real / "cn")
+    lay.cfg["paths"]["provider_uri"] = str(alias)
+    lease = _file(tree.parent / ".leases" / "v1", b"")
+    with lease.open("a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_SH)
+        assert {"path": str(tree), "role": "leased_provider", "bytes": 1} in _plan(lay)[0]["protected"]
+
+
+def test_intraday_evidence_is_protected(lay):
+    d = lay.state / "intraday_quotes"
+    _file(d / "2026-12-25" / "plan.json", "{}")
+    assert str(d) in {k["path"] for k in _plan(lay)[0]["protected"] if k["role"] == "intraday_evidence"}

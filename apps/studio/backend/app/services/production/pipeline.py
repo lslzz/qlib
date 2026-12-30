@@ -123,6 +123,8 @@ def get_production_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "latest_eval": _read_json(report / "latest_eval.json"),
         "weekly_report": _read_json(report / "weekly_report.json"),
         "factor_gates": _read_json(report / "factor_gates_latest.json"),
+        "factor_states": __import__("app.services.production.factor_promote",
+                                    fromlist=["factor_states"]).factor_states(cfg, meta),
         "capabilities": {
             "dataset": caps.get("dataset") or meta.get("dataset"),
             "alpha360": {
@@ -131,7 +133,9 @@ def get_production_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             },
             "rolling_online": _cap("last_rolling_online.json"),
             "soft_topk": soft_topk,
-            "portfolio": portfolio or None,
+            "portfolio": {**portfolio, "components": __import__(
+                "app.services.production.research", fromlist=["components"]).components(portfolio)}
+            if portfolio else None,
             "hyperparam": hyper or None,
             "signal_challengers": _cap("last_signal_challengers.json"),
             "label_ab": _cap("last_label_ab.json"),
@@ -188,7 +192,7 @@ def run_daily(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         from app.services.production.snapshot_export import export_snapshot
 
-        steps["snapshot_export"] = export_snapshot(cfg)
+        steps["snapshot_export"] = export_snapshot(cfg, expect_release=((steps.get("eval") or {}).get("identity") or {}).get("release_id"))
     except Exception as e:
         steps["snapshot_export_error"] = str(e)
 
@@ -243,6 +247,12 @@ def run_weekly_report(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     from app.services.production.publication import read_current_meta
 
     report["signal_meta"] = read_current_meta(cfg)
+    from app.services.production.publication import current_release_id, data_version
+
+    errors = sorted(k for k in report if k.endswith("_error"))
+    report.update(artifact="weekly_summary", release_id=current_release_id(cfg), data_version=data_version(cfg),
+                  asof=(report["signal_meta"] or {}).get("asof"), status="degraded" if errors else "ok",
+                  failed=errors)
     path = Path(cfg["paths"]["report_dir"]) / "weekly_report.json"
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     return report
@@ -258,7 +268,11 @@ def _capabilities_plan(cfg: dict[str, Any]) -> list[str]:
         fresh = (datetime.now() - finished).days <= 14 and bool(last_hp.get("best_params"))
     except ValueError:
         fresh = False
+    from app.services.production.research import weekly_plan
+
     plan = ["apply_hyperparam" if fresh else "hyperparam", "portfolio", "interpret", "official_report", "nested"]
+    if weekly_plan(cfg) == "standalone":
+        plan.insert(2, "weekly_replay")
     if evo.get("weekly_alpha360_challenger", True):
         plan.append("alpha360")
     if evo.get("weekly_dynamic_bench", True):
@@ -284,5 +298,10 @@ def run_capabilities_bundle(cfg: dict[str, Any] | None = None) -> dict[str, Any]
 
     out = research.run(cfg, _capabilities_plan(cfg), task="capabilities", after=after)
     if out.get("status") != "busy":
+        mode = research.weekly_plan(cfg)
+        out["weekly_replay_schedule"] = {"off": "not_scheduled", "conflict": "config_conflict"}.get(mode, mode)
+        if mode == "conflict":
+            out["weekly_replay_schedule_error"] = "weekly_replay.enabled and weekly_replay.standalone are both set"
+            out.update(ok=False, status="failed")
         write(results(cfg, "state_dir") / "last_capabilities_bundle.json", out)
     return out

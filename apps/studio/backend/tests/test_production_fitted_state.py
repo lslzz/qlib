@@ -314,7 +314,15 @@ def _adapt_env(tmp_path, provider, monkeypatch, *, fail_eval_for: int | None = N
 
 
 def test_adapted_weights_cover_all_members_and_survive_next_online_update(provider, tmp_path, monkeypatch):
+    from app.services.production import candidates, publication
+
+    ahead = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(CAL[0], periods=len(CAL) + 40)]
+    (provider / "calendars" / "day_future.txt").write_text("\n".join(ahead))
+    monkeypatch.setattr(candidates, "_now", lambda: f"{CAL[-1]} 21:00:00")
+    monkeypatch.setattr(publication, "clock", lambda: f"{CAL[-1]} 21:00:00")
     evolve, cfg, signals = _adapt_env(tmp_path, provider, monkeypatch)
+    cfg["evolution"] = {"promotion": {"min_forward_days": 10, "min_label_coverage": 0.9, "min_weeks": 1,
+                                      "min_net_gain": 0.0, "max_drawdown_worsening": 0.0}}
     out = evolve.adapt_ensemble_weights(cfg)
     assert out["decision"] == "shadowed" and out["promote"] is False
     sel, val = out["selection_window"], out["validation_window"]
@@ -323,12 +331,17 @@ def test_adapted_weights_cover_all_members_and_survive_next_online_update(provid
     assert all(start >= val["start"] for start, _ in cfg["calls"]["windows"][2:])
     adapted = out["weights"]
     assert set(adapted) == {"linear", "ridge"} and adapted["linear"] > adapted["ridge"]
-    from app.services.production import candidates, publication
-
     assert publication.read_current_meta(cfg)["ensemble_weights"] != adapted
     c = candidates.active(cfg)
-    candidates._json(c["path"] / "acceptance.json", {"verdict": "awaiting_approval"})
-    candidates._set_state(c, "awaiting_approval", acceptance_sha256=publication._sha256(c["path"] / "acceptance.json"))
+    rel = publication.open_current(cfg)
+    side = {"ledger": [], "closing_corporate_actions": [], "nav": pd.Series([1.0], index=pd.to_datetime([CAL[-1]]))}
+    details = candidates.save_weekly_details(c["path"] / "weekly_details", {
+        m: {"base": side, "other": side} for m in ("frozen_exposure", "dynamic_exposure")})
+    candidates._json(c["path"] / "acceptance.json", {
+        "verdict": "awaiting_approval", "terms": c["state"]["terms"], "weekly": {"details": details},
+        "inputs_digest": candidates._pair_digest(candidates.pair_days(cfg, c, rel, rel.load()))})
+    candidates._set_state(c, "awaiting_approval", decided_on=CAL[-1],
+                          acceptance_sha256=publication._sha256(c["path"] / "acceptance.json"))
     candidates.approve(cfg, c["candidate_id"], approver="tester")
     meta = json.loads((signals / "pred_latest.meta.json").read_text())
     assert meta["fitted_state"]["mode"] == "pinned" and meta["ensemble_weights"] == adapted
@@ -379,3 +392,136 @@ def test_ddgda_meta_train_cutoff_keeps_labels_before_test_start():
     # MetaDatasetDS keeps a task in meta-train iff test_end < cut; the latest such end + L < test start.
     assert CAL.index(cut) - 1 + 5 < 100
     assert meta_train_cutoff(CAL, 0.62, max_future=5) == 0.62
+
+
+W = {"a": 0.9, "b": 0.1}
+D1, D2 = pd.Timestamp("2026-01-05"), pd.Timestamp("2026-01-06")
+
+
+def _frame(vals, day=D1):
+    idx = pd.MultiIndex.from_product([[day], [f"SH6000{i:02d}" for i in range(len(vals))]],
+                                     names=["datetime", "instrument"])
+    return pd.DataFrame({"score": np.asarray(vals, float)}, index=idx)
+
+
+@pytest.mark.parametrize("bad,why", [(np.full(5, np.nan), "no_finite_scores"), ([1.0] * 5, "constant_cross_section")])
+@pytest.mark.parametrize("norm", ["zscore", "rank_gauss"])
+def test_unusable_member_cross_section_fails(bad, why, norm):
+    from app.services.production.train_ensemble import EnsembleError
+
+    a = pd.concat([_frame(range(5)), _frame(bad, D2)])
+    b = pd.concat([_frame(range(5)), _frame(range(5), D2)])
+    with pytest.raises(EnsembleError, match=why):
+        combine_ensemble({"a": a, "b": b}, weights=W, norm=norm)
+
+
+def test_infinite_normalized_value_fails(monkeypatch):
+    from app.services.production import train_ensemble as te
+
+    orig = te._normalize_score_matrix
+
+    def broken(m, n):
+        out = orig(m, n)
+        out.iloc[0, 0] = np.inf
+        return out
+
+    monkeypatch.setattr(te, "_normalize_score_matrix", broken)
+    with pytest.raises(te.EnsembleError, match="invalid_normalized"):
+        te.combine_ensemble({"a": _frame(range(5)), "b": _frame(range(5))}, weights=W)
+
+
+def test_partial_member_scores_only_the_intersection():
+    a = _frame([0, 1, 2, 3, np.nan])
+    b = _frame([0, 1, 2, 3, 9])
+    diag = {}
+    out = combine_ensemble({"a": a, "b": b, "z": _frame([np.nan] * 5)}, weights={**W, "z": 0.0}, diagnostics=diag)
+    assert "SH600004" not in out.index.get_level_values("instrument") and len(out) == 4
+    assert diag["members"]["a"]["last_finite_raw"] == 4 and diag["members"]["b"]["last_finite_normalized"] == 5
+    assert (diag["union"], diag["intersection"], diag["coverage_loss"]) == (5, 4, 1)
+    assert diag["effective_weight_min"] == pytest.approx(0.1) and diag["zero_weight"] == ["z"]
+
+
+def test_missing_weighted_member_is_refused():
+    from app.services.production.train_ensemble import EnsembleError
+
+    with pytest.raises(EnsembleError, match="refuse to re-weight"):
+        combine_ensemble({"b": _frame(range(5))}, weights=W)
+
+
+def test_incremental_ema_matches_full_replay():
+    from app.services.production.train_ensemble import EnsembleError, blend_id, ema_extend
+
+    rng = np.random.default_rng(1)
+    m = pd.DataFrame(rng.normal(size=(12, 6)), index=pd.bdate_range("2026-01-05", periods=12))
+    m.iloc[4, 0] = np.nan
+    ref = m.ewm(span=3, min_periods=1).mean().where(m.notna())
+    ident = blend_id(W, "zscore", 3, "2026-01-05")
+    head, st = ema_extend(None, m.iloc[:7], identity=ident, span=3)
+    tail, _ = ema_extend(st, m.iloc[7:], identity=ident, span=3)
+    np.testing.assert_allclose(pd.concat([head, tail]).to_numpy(), ref.to_numpy(), equal_nan=True)
+    with pytest.raises(EnsembleError, match="another blend"):
+        ema_extend(st, m.iloc[7:], identity=blend_id({"a": 0.5, "b": 0.5}, "zscore", 3, "2026-01-05"), span=3)
+
+
+def test_failed_blend_keeps_live_release(provider, tmp_path, monkeypatch):
+    from app.services.production import publication as pub
+
+    cfg = _online_cfg(tmp_path, provider)
+    signals = Path(cfg["paths"]["signal_dir"])
+    _train_dir(signals / "models", names=("linear", "ridge"))
+    monkeypatch.setattr(universe, "filter_pred_tradeable", lambda pred, cfg: pred)
+    meta = online.update_online_pred(cfg)
+    assert meta["blend"]["coverage_gate"] == "complete" and meta["execution_scope"]["membership"] == "verified"
+    assert meta["member_drift"]["session"] == CAL[-1] and meta["input_data_version"] == pub.data_version(cfg)
+    drift = meta["member_drift"]
+    assert "rolling_ic_error" not in drift and drift["rolling_ic_window"][1] == CAL[-3]
+    assert all(m["rolling_ic"]["n_days"] > 0 for m in drift["members"].values())
+    Path(cfg["paths"]["state_dir"]).mkdir(exist_ok=True)
+    before = _live_files(signals)
+    models = {p.name: p.read_bytes() for p in (signals / "models").iterdir()}
+    orig = online._predict_live_members
+
+    def spoil(fn):
+        def run(*a):
+            pm, *rest = orig(*a)
+            pm = {**pm, "linear": pm["linear"].copy()}
+            fn(pm["linear"])
+            return (pm, *rest)
+        return run
+
+    def nan_all(f):
+        f.loc[(pd.Timestamp(CAL[-1]), slice(None)), "score"] = np.nan
+
+    def nan_one(f):
+        f.loc[(pd.Timestamp(CAL[-1]), CODES[0]), "score"] = np.nan
+
+    monkeypatch.setattr(online, "_predict_live_members", spoil(nan_all))
+    out = online.run_online_step(cfg)
+    assert not out["ok"] and out["status"] == "model_invalid" and "no_finite_scores" in out["error"]
+    monkeypatch.setattr(online, "_predict_live_members", spoil(nan_one))
+    out = online.run_online_step(cfg)
+    assert "diagnostic only" in out["error"]
+    assert _live_files(signals) == before
+    assert {p.name: p.read_bytes() for p in (signals / "models").iterdir()} == models
+    cfg["ensemble"]["min_member_coverage"] = 0.9
+    assert online.update_online_pred(cfg)["blend"]["coverage_loss"] == 1
+
+
+def test_admission_and_frozen_features_gate_online(provider, tmp_path, monkeypatch):
+    from app.services.production import admission
+
+    cfg = _online_cfg(tmp_path, provider)
+    Path(cfg["paths"]["state_dir"]).mkdir()
+    signals = Path(cfg["paths"]["signal_dir"])
+    _train_dir(signals / "models")
+    monkeypatch.setattr(admission, "holdings", lambda: None)
+    cfg["data"] = {"require_admission": True, "contract": str(tmp_path / "none.json")}
+    out = online.run_online_step(cfg)
+    assert out["status"] == "data_blocked" and "unknown_baseline" in out["error"]
+    cfg["data"]["require_admission"] = False
+    man = fs.read_manifest(signals / "models")
+    man["extra_feature_exprs"] = {"x": "Mean($amount, 5)"}
+    (signals / "models" / fs.MANIFEST).write_text(json.dumps(man))
+    cfg["capabilities"] = {"factor_promote": {"quarantine_fields": ["amount"]}}
+    out = online.run_online_step(cfg)
+    assert "quarantined_field:$amount" in out["error"]

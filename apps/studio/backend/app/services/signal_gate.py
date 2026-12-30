@@ -19,7 +19,7 @@ def resolve_action(
         return {
             "stance": "HOLD",
             "gate": "missing_pred",
-            "detail": "不在当前 Qlib 预测池（多为 CSI300），仅行情观察",
+            "detail": "不在当前 Qlib 预测池，仅行情观察",
             "primary": "qlib",
         }
     if "ST" in (name or "").upper():
@@ -110,9 +110,12 @@ def intent_from_plan(inst: str, plan: dict[str, Any], *, in_pool: bool, has_scor
     hold = next((h for h in plan.get("holds", []) if h.get("instrument") == inst), None)
     skip = next((s for s in plan.get("skipped_candidates", []) if s.get("instrument") == inst), None)
     if order:
+        blocked = (plan.get("binding") or {}).get("blocked")
         return intent("order", order.get("reason") or "", action=order["action"], order_shares=order["order_shares"],
                       held_shares=int(order.get("current_shares") or 0), price=order.get("price"),
-                      executable=bool(order.get("executable")), target_shares=order.get("target_shares"))
+                      executable=bool(order.get("executable")) and not blocked, target_shares=order.get("target_shares"),
+                      blocked=order.get("price_code") or (None if order.get("executable") else "no_quote") or blocked,
+                      blocked_note=order.get("price_note"))
     if hold:
         blocked = hold.get("exit_blocked") or hold.get("limit_status") == "LIMIT_DOWN_LOCKED"
         return intent("untradable" if blocked else "hold", hold.get("note") or "", held_shares=int(hold["shares"]),

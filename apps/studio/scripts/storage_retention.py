@@ -34,7 +34,7 @@ import yaml
 STUDIO = Path(__file__).resolve().parents[1]
 DAY = 86400.0
 RETENTION_DAYS = {"handler_cache": 7, "ddgda_cache": 30, "mlflow_experiment": 30, "research_run": 14, "log": 30,
-                  "report_archive": 90, "scratch": 1, "board_cache": 1}
+                  "report_archive": 90, "scratch": 1, "board_cache": 1, "riskdata_cache": 14}
 OBSERVATION_DAYS = 7
 HANDLER = re.compile(r"^[A-Za-z]\w*\.[0-9a-f]{10}\.pkl$")
 STAMPED = re.compile(r"(20\d{6}(\d{6}|_?\d{6}|T\d{6})?)")
@@ -115,6 +115,26 @@ def _measure(path: Path) -> tuple[int, float, str, str | None]:
     return total, newest, h.hexdigest()[:20], problem
 
 
+def _allocated(paths: list[Path]) -> int:
+    """Disk space held by ``paths``, counting each inode once."""
+    seen: set[tuple[int, int]] = set()
+    total = 0
+    for path in paths:
+        if path.is_symlink() or not path.exists():
+            continue
+        for f in [path, *(path.rglob("*") if path.is_dir() else ())]:
+            try:
+                st = f.lstat()
+            except OSError:
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen or f.is_symlink():
+                continue
+            seen.add(key)
+            total += st.st_blocks * 512
+    return total
+
+
 def _open_files() -> set[tuple[int, int]]:
     seen: set[tuple[int, int]] = set()
     for fd in Path("/proc").glob("[0-9]*/fd/*"):
@@ -159,6 +179,8 @@ class Inventory:
         self.kept: list[dict[str, Any]] = []
         self.parked: list[Item] = []
         self.warnings: list[str] = []
+        self.unknown: list[dict[str, str]] = []
+        self.evidence: list[dict[str, Any]] = []
 
     # -- candidates ---------------------------------------------------------
     def _add(self, kind: str, path: Path, root: Path, ids: list[str] | None = None, retain: str | None = None
@@ -212,6 +234,7 @@ class Inventory:
                 meta = self._yaml(d / "meta.yaml")
                 name = str((meta or {}).get("name") or "")
                 if not EXPERIMENT.match(name):
+                    self.unknown.append({"path": str(d), "reason": "unrecognized_experiment"})
                     continue
                 runs = [r.name for r in _children(d) if r.is_dir()]
                 # Experiment ids repeat across stores; the research store is keyed by name and runs.
@@ -237,9 +260,34 @@ class Inventory:
             for sub in _children(base):
                 if not sub.is_dir() or sub.is_symlink():
                     continue
+                if sub.name.startswith("."):
+                    self._evidence(sub, "unfinished_report")
+                    self.blockers.append(f"interrupted_report_swap:{sub}")
+                    continue
+                summary = sub / "summary.json"
+                unfinished = not summary.is_file() and any(sub.glob("nav_*.csv"))
+                if summary.is_file():
+                    try:
+                        body = json.loads(summary.read_text(encoding="utf-8"))
+                        unfinished = isinstance(body, dict) and (body.get("status") in ("running", "pending")
+                                                                 or ("finished_at" in body and not body["finished_at"]))
+                    except (OSError, ValueError):
+                        unfinished = True
+                if unfinished:
+                    self._evidence(sub, "unfinished_report")
                 stamped = [f for f in _children(sub) if STAMPED.search(f.name)]
-                self._keep_newest([self._add("report_archive", f, sub) for f in stamped],
+                self._keep_newest([self._add("report_archive", f, sub,
+                                             retain="unfinished_report" if unfinished else None) for f in stamped],
                                   lambda i: (i.root, _family(Path(i.path).name)))
+        live = None
+        if (l.signals / "CURRENT.json").exists():
+            meta = l.signals / "releases" / str(self._json(l.signals / "CURRENT.json").get("release_id")) / "meta.json"
+            live = self._json(meta).get("data_version") if meta.is_file() else None
+        for d in _children(l.research / "cache" / "riskdata"):
+            if d.is_dir() and not d.name.startswith("."):
+                self._add("riskdata_cache", d, d.parent, [d.name],
+                          retain="live_data_version" if d.name == live else None)
+        self._keep_newest([i for i in self.items if i.kind == "riskdata_cache"], lambda i: "riskdata")
 
         qroot = Path(l.cfg["paths"].get("qlib_root") or STUDIO.parents[1]) / ".qlib" / "scratch"
         for d in _children(qroot):
@@ -250,6 +298,9 @@ class Inventory:
         for f in _children(l.storage / "board_cache"):
             if f.suffix == ".json":
                 self._add("board_cache", f, l.storage / "board_cache")
+
+    def _evidence(self, path: Path, reason: str, **extra: Any) -> None:
+        self.evidence.append({"path": str(path), "reason": reason, **extra})
 
     def _keep(self, path: Path, role: str) -> None:
         if path.exists() or path.is_symlink():
@@ -296,7 +347,7 @@ class Inventory:
             if not (d / "official.pkl").exists() and man:
                 ids.discard(d.name)
             for owner in set(map(str, ledger.values())):
-                if not (releases / owner / "manifest.json").is_file():
+                if not (releases / owner / "manifest.json").is_file() or not (releases / owner / "meta.json").is_file():
                     self.blockers.append(f"dangling_ledger_owner:{owner}")
                     break
         if current.exists():
@@ -304,9 +355,14 @@ class Inventory:
             if rid not in ids:
                 self.blockers.append(f"current_release_missing:{rid}")
             pins = self._json(releases / "pins.json") if (releases / "pins.json").exists() else {}
-            for pin in pins.values():
+            for role, pin in pins.items():
                 if pin not in ids:
                     self.blockers.append(f"pinned_release_missing:{pin}")
+                self._evidence(releases / str(pin), f"pinned_release:{role}")
+            if rid in ids:
+                owners = set(map(str, self._json(releases / rid / "ledger_dates.json").values()))
+                self._evidence(releases / rid / "ledger_dates.json", "historical_owners", owners=len(owners),
+                               metadata_only=sorted(owners - ids))
         cands = l.signals / "candidates"
         for d in _children(cands):
             if d.name.startswith(".") or not d.is_dir():
@@ -318,14 +374,82 @@ class Inventory:
                 self.blockers.append(f"manifest_mismatch:{d}")
             if st and not st.get("status"):
                 self.blockers.append(f"candidate_state_unknown:{d}")
+            self._candidate_evidence(d, st, releases, ids)
         if (cands / "ACTIVE.json").exists():
             cid = self._json(cands / "ACTIVE.json").get("candidate_id")
             if cid and not (cands / str(cid) / "manifest.json").is_file():
                 self.blockers.append(f"active_candidate_missing:{cid}")
+        champ = l.champion / "snapshot_meta.json"
+        if champ.exists() and (base := self._json(champ).get("release_id")):
+            if base not in ids:
+                self.blockers.append(f"champion_base_missing:{base}")
+            self._evidence(releases / str(base), "champion_snapshot")
+        promo = l.state / "last_promotion.json"
+        if promo.exists():
+            last = self._json(promo)
+            if last and not last.get("rollback"):
+                prev = last.get("previous_release")
+                if prev and prev not in ids:
+                    self.blockers.append(f"rollback_base_missing:{prev}")
+                self._evidence(promo, "rollback_chain", release_id=last.get("release_id"), previous_release=prev)
+        snaps = l.prod / "snapshots"
+        if (snaps / "CURRENT.json").exists():
+            sid = self._json(snaps / "CURRENT.json").get("snapshot_id")
+            man = self._json(snaps / str(sid) / "manifest.json")
+            for f in man.get("files") or []:
+                if not (snaps / str(sid) / str(f.get("name"))).is_file():
+                    self.blockers.append(f"snapshot_file_missing:{sid}/{f.get('name')}")
+            self._evidence(snaps / str(sid), "exported_snapshot", release_id=man.get("release_id"))
+        for d in _children(l.research / "runs"):
+            if (d / "inputs.json").is_file() and not (d / "run.json").is_file():
+                inp = self._json(d / "inputs.json")
+                tree = inp.get("provider_path")
+                if tree and not Path(tree).exists():
+                    self.warnings.append(f"research_provider_missing:{d.name}")
+                self._evidence(d, "research_input", release_id=inp.get("release_id"),
+                               data_version=inp.get("data_version"), provider_path=tree)
+                if tree:
+                    self._keep(Path(tree), f"research_provider:{d.name}")
+        uri = l.cfg["paths"].get("provider_uri")
+        if uri:
+            entry = Path(uri)
+            for _ in range(16):
+                if not entry.is_symlink():
+                    break
+                nxt = Path(os.path.normpath(entry.parent / os.readlink(entry)))
+                if nxt.parent.name.endswith(".versions"):
+                    break
+                entry = nxt
+            for lease in _children(entry.with_name(f"{entry.name}.versions") / ".leases"):
+                if _held(lease):
+                    self._keep(lease.parent.parent / lease.name, "leased_provider")
         for live in (l.signals / "models", l.champion / "models"):
             if (live / "manifest.json").exists():
                 self._json(live / "manifest.json")
         self._check_jobs()
+
+    def _candidate_evidence(self, d: Path, st: dict[str, Any], releases: Path, ids: set[str]) -> None:
+        status = st.get("status")
+        if status in ("shadow", "awaiting_approval", "research_comparison"):
+            for base in {st.get("base_release"), (st.get("long_window") or {}).get("base_release")} - {None}:
+                if base not in ids:
+                    self.blockers.append(f"candidate_base_missing:{d.name}:{base}")
+                self._evidence(releases / str(base), f"candidate_base:{d.name}")
+            want = (st.get("long_window") or {}).get("base_sha256")
+            replay = d / "base_replay.pkl"
+            if want and (not replay.is_file() or hashlib.sha256(replay.read_bytes()).hexdigest() != want):
+                self.blockers.append(f"candidate_base_replay_mismatch:{d.name}")
+        if st.get("approval_intent") or (d / "acceptance.json").is_file():
+            self._evidence(d, f"candidate_decision:{status}")
+        shadow = d / "shadow" / "manifest.json"
+        if shadow.is_file():
+            days = self._json(shadow).get("days") or {}
+            for day, e in days.items():
+                f = shadow.parent / "days" / str(e.get("file"))
+                if not f.is_file() or hashlib.sha256(f.read_bytes()).hexdigest() != e.get("sha256"):
+                    self.blockers.append(f"shadow_mismatch:{d.name}:{day}")
+                    break
+            self._evidence(shadow.parent, "shadow_ledger", days=len(days))
 
     def _check_jobs(self) -> None:
         ops = self.l.state / "ops"
@@ -334,6 +458,10 @@ class Inventory:
                 rec = self._json(f)
                 if rec.get("status") == "running":
                     self.blockers.append(f"unfinished_job:{rec.get('task') or rec.get('stage')}")
+        queue = ops / "research_queue.json"
+        if queue.exists():
+            for stage in self._json(queue):
+                self.warnings.append(f"queued_research:{stage}")
         db = self.l.storage / "qlib_studio.db"
         if db.is_file():
             try:
@@ -394,6 +522,8 @@ class Inventory:
             for t in i.ids:
                 if t == "ddgda":  # a common word; only a path to that directory counts
                     generic["state/ddgda"] = i
+                elif i.kind == "riskdata_cache":  # named after a data version every release mentions
+                    generic[f"riskdata/{t}"] = i
                 else:
                     index[t.encode()] = i
         owners = {Path(i.path): i for i in self.items if Path(i.path).is_dir()}
@@ -476,7 +606,7 @@ class Inventory:
                            (l.signals / "candidates", "candidates"), (l.signals / ".model_backups", "model_rollback"),
                            (l.champion, "champion_rollback"), (l.prod / "signal_backups", "rollback_backup"),
                            (l.prod / "report_backups", "rollback_backup"), (l.prod / "snapshots", "snapshots"),
-                           (l.storage / "audits", "audit"), (l.research / "results", "research_results"),
+                           (l.storage / "audits", "audit"), (l.state / "intraday_quotes", "intraday_evidence"), (l.research / "results", "research_results"),
                            (l.research / "rolling", "rolling_candidate"), (l.signals / "models_challenger",
                                                                             "legacy_challenger")):
             self._keep(path, role)
@@ -498,7 +628,10 @@ class Inventory:
         body = {"format": "studio_retention_v1", "created_at": datetime.fromtimestamp(self.now).isoformat(
             timespec="seconds"), "production": str(l.prod), "retention_days": self.days, "blockers": blockers, "warnings": self.warnings,
             "eligible_bytes": sum(r["bytes"] for r in eligible), "eligible": eligible,
-            "retained": [r for r in rows if r["retain"] is not None], "protected": self.kept}
+            "reclaimable_bytes": _allocated([Path(r["path"]) for r in eligible]),
+            "retained": [r for r in rows if r["retain"] is not None], "protected": self.kept,
+            "protected_bytes": _allocated([Path(k["path"]) for k in self.kept]),
+            "evidence": self.evidence, "unknown": self.unknown}
         body["plan_id"] = hashlib.sha256(json.dumps(
             [(r["path"], r["fingerprint"]) for r in eligible]).encode()).hexdigest()[:16]
         return body
@@ -659,6 +792,8 @@ def _summary(plan: dict[str, Any]) -> str:
     lines = [f"plan {plan['plan_id']}: {len(plan['eligible'])} items, {_size(plan['eligible_bytes'])}"]
     lines += [f"BLOCKED {b}" for b in plan["blockers"]]
     lines += [f"WARNING {w}" for w in plan.get("warnings", [])]
+    lines.append(f"protected {len(plan.get('protected', []))} roots, {_size(plan.get('protected_bytes', 0))}; "
+                 f"evidence {len(plan.get('evidence', []))}; unknown {len(plan.get('unknown', []))}")
     lines += [f"  {i['kind']:<18} {_size(i['bytes']):>9} {i['age_days']:>6}d {i['ids'][0]}  {i['path']}"
               for i in plan["eligible"] if i["kind"] != "board_cache"]
     return "\n".join(lines)

@@ -1,0 +1,59 @@
+{
+  "format": "studio_data_contract_v1",
+  "span": [
+    "2026-06-01",
+    "2026-11-30"
+  ],
+  "n_sessions": 124,
+  "n_instruments": 6180,
+  "source": "investment_data release 2026-12-28, clean span 2026-06-01..2026-11-30",
+  "amount_ratio_median": 0.10008548830859786,
+  "amount_ratio_p01_p99": [
+    0.09543398936954152,
+    0.1043752697650945
+  ],
+  "vwap_dev_median": 0.007681177176111664,
+  "factor_eq1_frac": 0.0,
+  "coverage_floor": {
+    "all": {
+      "open": 0.9862,
+      "high": 0.9862,
+      "low": 0.9862,
+      "close": 0.9862,
+      "volume": 0.9862,
+      "amount": 0.9862,
+      "factor": 0.99,
+      "vwap": 0.9862
+    },
+    "csi300": {
+      "open": 0.98,
+      "high": 0.98,
+      "low": 0.98,
+      "close": 0.98,
+      "volume": 0.98,
+      "amount": 0.98,
+      "factor": 0.9867,
+      "vwap": 0.98
+    },
+    "csi800": {
+      "open": 0.985,
+      "high": 0.985,
+      "low": 0.985,
+      "close": 0.985,
+      "volume": 0.985,
+      "amount": 0.985,
+      "factor": 0.9875,
+      "vwap": 0.985
+    }
+  },
+  "coverage_margin": 0.01,
+  "rule_ceiling": {
+    "ohlc_order": 0.01,
+    "factor_invalid": 0.01,
+    "close_change_mismatch": 0.0421,
+    "factor_jump": 0.0102,
+    "vwap_unit_mismatch": 0.01,
+    "vwap_outside_range": 0.0102
+  },
+  "digest": "2a76ff2bf53c8e9a"
+}

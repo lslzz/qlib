@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.db.database import get_db
 from app.schemas.portfolio import (
+    CorporateActionRequest,
     ExecuteRebalanceRequest,
     NotifyWebhookRequest,
     PortfolioConfigUpdate,
@@ -22,6 +23,9 @@ from app.services.rebalance_service import (
     execute_rebalance_orders,
     get_portfolio_dashboard,
     get_universe_rankings,
+    list_decisions,
+    reconcile_ledger,
+    record_corporate_action,
     record_daily_nav_snapshot,
     update_portfolio_config,
     upsert_position,
@@ -44,7 +48,10 @@ def portfolio_update_config(
     payload: PortfolioConfigUpdate,
     db: Session = Depends(get_db),
 ):
-    cfg = update_portfolio_config(db, payload.model_dump(exclude_none=True))
+    try:
+        cfg = update_portfolio_config(db, payload.model_dump(exclude_none=True))
+    except LedgerConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True, "config": config_to_dict(cfg)}
 
 
@@ -93,6 +100,10 @@ def portfolio_execute(
             source=payload.source,
             idempotency_key=payload.idempotency_key,
             release_id=payload.release_id,
+            plan_id=payload.plan_id,
+            scores_release_id=payload.scores_release_id,
+            review_deadline=payload.review_deadline,
+            account_version=payload.account_version,
         )
     except LedgerConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -121,10 +132,36 @@ def portfolio_record_snapshot(
     snap_date: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    res = record_daily_nav_snapshot(db, snap_date=snap_date)
+    try:
+        res = record_daily_nav_snapshot(db, snap_date=snap_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LedgerConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not res.get("ok"):
         raise HTTPException(status_code=409, detail=str(res.get("message") or res.get("reason")))
     return res
+
+
+@router.get("/decisions")
+def portfolio_decisions(limit: int = Query(default=30, ge=1, le=200), day: str | None = Query(default=None),
+                        db: Session = Depends(get_db)):
+    return {"items": list_decisions(db, limit=limit, day=day)}
+
+
+@router.get("/reconcile")
+def portfolio_reconcile(db: Session = Depends(get_db)):
+    return reconcile_ledger(db)
+
+
+@router.post("/corporate-actions")
+def portfolio_corporate_action(payload: CorporateActionRequest, db: Session = Depends(get_db)):
+    try:
+        return record_corporate_action(db, **payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LedgerConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/notify")

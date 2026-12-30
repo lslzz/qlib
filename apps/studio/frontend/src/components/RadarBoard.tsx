@@ -150,7 +150,7 @@ export default function RadarBoard() {
               主板截面排名雷达（Top 40 · Dream-5 v3 5日信号）
             </div>
             <div className="text-xs text-on-surface-variant mt-0.5">
-              信号日 {rankings?.asof || "—"} · 可买主板池 {rankings?.total_universe ?? "—"} 只 · 用于观察主线行业热度与候选储备
+              信号日 {rankings?.asof || "—"} · 执行池 {rankings?.total_universe ?? "—"} 只 · 用于观察主线行业热度与候选储备
             </div>
           </div>
           <div className="flex items-center gap-2">

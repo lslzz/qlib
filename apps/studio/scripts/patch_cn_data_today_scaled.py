@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import time
 import urllib.parse
 import urllib.request
@@ -14,8 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
-QLIB_ROOT = Path("/data/ai/qlib")
-CN_DATA = QLIB_ROOT / ".qlib" / "qlib_data" / "cn_data"
+QLIB_ROOT = Path(os.environ.get("QLIB_ROOT") or "/data/ai/qlib")
+CN_DATA = Path(os.environ.get("QLIB_PATCH_CN_DATA") or QLIB_ROOT / ".qlib" / "qlib_data" / "cn_data")
 UA = "Mozilla/5.0 (compatible; QlibStudio/1.0)"
 FEATURE_FIELDS = [
     "open",
@@ -66,6 +67,8 @@ def _write_instruments(rows: list[list[str]]) -> None:
 
 
 def rollback_bad_day(day: str) -> dict:
+    if CN_DATA.resolve().parent.name.endswith(".versions"):
+        raise SystemExit("refuse to rewrite a sealed provider; stage a new version instead")
     cal = _read_cal()
     rows = _read_instruments()
     rolled = 0
@@ -288,6 +291,8 @@ def main() -> None:
         "ok": n,
         "fail": fails,
         "out": str(out_dir),
+        "coverage": n / len(codes) if codes else None,
+        "source_day": args.day,
         "source": "sina_kline_scaled",
         "contract": "anchored_prev_day_v2",
         "missing_fields": ["amount"],

@@ -60,9 +60,9 @@ def load_benchmark_closes(asof: str, lookback_days: int = 90) -> pd.Series | Non
         import qlib
         from qlib.constant import REG_CN
         from qlib.data import D
-        from app.core.config import DEFAULT_QLIB_DATA_PATH
+        from app.core.config import qlib_data_path
 
-        qlib.init(provider_uri=DEFAULT_QLIB_DATA_PATH, region=REG_CN)
+        qlib.init(provider_uri=qlib_data_path(), region=REG_CN)
         start = (pd.Timestamp(asof) - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
         df = D.features(["SH000300"], ["$close"], start_time=start, end_time=asof, freq="day")
         if df is None or df.empty:

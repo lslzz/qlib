@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchLeaderBoard, fetchProductionStatus } from "../api/client";
 import type {
+  CandidateStatus,
   LeaderBoardResponse,
   LeaderCandidate,
   PortfolioAnalysis,
@@ -8,6 +9,7 @@ import type {
   RiskBlock,
 } from "../types/api";
 import ConstraintBanner from "./ConstraintBanner";
+import { CacheBadge, ProvenanceLine } from "./EvidenceInfo";
 
 function pct(v: number | null | undefined, digits = 2): string {
   if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -123,6 +125,61 @@ function MetricTile({
   );
 }
 
+const CANDIDATE_STATUS: Record<string, string> = {
+  shadow: "影子观察中",
+  awaiting_approval: "等待人工审批",
+  research_comparison: "旧版占位，需人工处置",
+  research_only: "仅研究",
+  rejected: "未通过",
+  insufficient: "证据不足",
+  invalidated: "已失效",
+  pending: "待定",
+};
+
+function PromotionStatus({ c }: { c: CandidateStatus }) {
+  const t = c.terms;
+  const a = c.active;
+  const last = c.recent?.[0];
+  return (
+    <div className="terminal-panel px-3 py-2.5 text-[11px] space-y-1" data-testid="promotion-status">
+      <div className="text-on-surface-variant">候选晋升</div>
+      {c.error && <div className="text-error">{c.error}</div>}
+      {t && t.missing.length > 0 && (
+        <div className="text-tertiary">
+          待确认条款：{t.missing.map((k) => `${k}（${t.spec[k]?.unit}）`).join("、")}
+        </div>
+      )}
+      {t?.errors.map((e) => <div key={e} className="text-tertiary font-label-mono">{e}</div>)}
+      {t?.rules.rules.long_icir_lift && (
+        <div className="font-label-mono text-on-surface-variant">
+          长期 ICIR：{t.rules.rules.long_icir_lift.expression}
+          {t.rules.rules.long_icir_lift.kind === "noninferiority" ? "（允许下降）"
+            : t.rules.rules.long_icir_lift.kind === "improvement" ? "（要求提升）" : "（未确定）"}
+        </div>
+      )}
+      {a ? (
+        <div>
+          <div>{CANDIDATE_STATUS[a.status] || a.status} · <span className="font-label-mono">{a.candidate_id}</span></div>
+          {a.legacy_hold ? (
+            <div className="font-label-mono">{a.legacy_hold.action}</div>
+          ) : (
+            <div className="text-on-surface-variant">
+              成熟 {a.mature_forward_days ?? 0}/{a.required_forward_days ?? "—"} 日 · 完整周 {a.elapsed_weeks ?? 0}/
+              {a.required_weeks ?? "—"} · 下次成熟 {a.next_maturity || a.earliest_maturity || "—"}
+              {a.missing_dates?.length ? ` · 缺失 ${a.missing_dates.join("、")}` : ""}
+              {a.remaining?.length ? ` · 剩余条件 ${a.remaining.length} 项` : ""}
+            </div>
+          )}
+        </div>
+      ) : last ? (
+        <div className="text-on-surface-variant">
+          最近候选：{CANDIDATE_STATUS[last.status] || last.status}{last.reason ? ` · ${last.reason}` : ""}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function ProductionCapStrip({ prod }: { prod: ProductionStatus }) {
   const caps = prod.capabilities || {};
   const eval_ = prod.latest_eval;
@@ -209,7 +266,7 @@ function ProductionCapStrip({ prod }: { prod: ProductionStatus }) {
             主板 IC {eval_.ic_main_board.ic_mean?.toFixed(3) ?? "—"}
             {eval_.ic_main_board.icir != null ? ` · ICIR ${eval_.ic_main_board.icir.toFixed(2)}` : ""}
             {eval_.topk_main_board?.hit_rate != null
-              ? ` · Top${eval_.topk_main_board.topk ?? 10} 命中 ${(eval_.topk_main_board.hit_rate * 100).toFixed(1)}%`
+              ? ` · Top${eval_.topk_main_board.topk ?? 10} 平均标签为正的日占比 ${(eval_.topk_main_board.hit_rate * 100).toFixed(1)}%`
               : ""}
           </div>
         )}
@@ -228,7 +285,8 @@ function ProductionCapStrip({ prod }: { prod: ProductionStatus }) {
           annual={enh?.annualized_return}
           ir={enh?.information_ratio}
           mdd={enh?.max_drawdown}
-          hint="风险约束组合"
+          hint={caps.portfolio?.enhanced_indexing?.blocked_reason
+            ? `已阻断：${caps.portfolio.enhanced_indexing.blocked_reason}` : "风险约束组合"}
         />
         <MetricTile
           title="Nested 决策超额(含成本)"
@@ -238,6 +296,19 @@ function ProductionCapStrip({ prod }: { prod: ProductionStatus }) {
           hint={caps.nested?.mode || "nested"}
         />
       </div>
+      {caps.portfolio?.components && Object.keys(caps.portfolio.components).length > 0 && (
+        <div className="terminal-panel px-3 py-2 text-[11px] flex flex-wrap gap-3" data-testid="portfolio-components">
+          <span className="text-on-surface-variant">
+            组合回测{caps.portfolio.status === "degraded" ? "（部分未完成）" : ""}
+          </span>
+          {Object.entries(caps.portfolio.components).map(([k, v]) => (
+            <span key={k} title={v.reason || ""} className={v.status === "ok" ? "" : "text-tertiary"}>
+              {k}: {v.status}{v.reason ? ` · ${v.reason}` : ""}
+            </span>
+          ))}
+        </div>
+      )}
+      {caps.evolution?.candidates && <PromotionStatus c={caps.evolution.candidates} />}
     </div>
   );
 }
@@ -421,6 +492,10 @@ export default function LeaderBoard() {
             信号日 {data.asof}
             {data.run_id ? ` · run ${data.run_id.slice(0, 8)}` : ""}
             {refreshing ? " · 刷新中…" : ""}
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-on-surface-variant">
+            <ProvenanceLine provenance={data.provenance} />
+            {data.cache?.state && <CacheBadge cache={data.cache} />}
           </div>
         </div>
         <button

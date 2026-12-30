@@ -163,6 +163,7 @@ def write_manifest(
         "handler_class": built.get("handler_class"),
         "extra_features": list(built.get("extra_features") or []),
         "extra_feature_ids": dict(built.get("extra_feature_ids") or {}),
+        "extra_feature_exprs": dict(built.get("extra_feature_exprs") or {}),
         "instruments": built.get("instruments"),
         "label": label,
         "segments": built.get("segments"),

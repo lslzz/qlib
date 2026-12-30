@@ -37,6 +37,8 @@ from app.services.production.evaluation_contract import (
     selection_skip,
     threshold,
     assert_purged,
+    check_weights,
+    last_mature_date,
 )
 
 
@@ -65,7 +67,71 @@ def _evo_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
     }
     raw = dict(cfg.get("evolution") or {})
     defaults.update(raw)
+    defaults["_explicit"] = sorted(raw)
     return defaults
+
+
+GATE_DEFAULTS = {"promote_min_ic_lift": 0.001, "promote_min_icir_lift": -0.02,
+                 "promote_long_max_ic_drop": 0.003, "promote_long_max_icir_drop": 0.02}
+
+
+def _number(v: Any) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v):
+        return None
+    return float(v)
+
+
+def gate_rules(evo: dict[str, Any]) -> dict[str, Any]:
+    """Effective ranking limits with their source; ambiguous or invalid keys are errors."""
+    import hashlib
+
+    explicit = set(evo["_explicit"]) if "_explicit" in evo else set(evo)
+
+    def pick(key):
+        src = f"config:{key}" if key in explicit and evo.get(key) is not None else f"default:{key}"
+        v = evo.get(key)
+        return (GATE_DEFAULTS[key] if v is None else v), src
+
+    rules, errors = {}, []
+    for name, key in (("ic_lift", "promote_min_ic_lift"), ("icir_lift", "promote_min_icir_lift")):
+        raw, src = pick(key)
+        v = _number(raw)
+        if v is None:
+            errors.append(f"invalid:{key}")
+        rules[name] = {"limit": v, "source": src}
+
+    def noninf(key):
+        raw, src = pick(key)
+        v = _number(raw)
+        if v is None or v < 0:
+            errors.append(f"invalid:{key}:expected_non_negative_drop")
+            return {"limit": None, "source": src}
+        return {"limit": -v, "source": src}
+
+    rules["long_ic_lift"] = noninf("promote_long_max_ic_drop")
+    lift_key, drop_key = "promote_long_icir_lift", "promote_long_max_icir_drop"
+    has_lift, has_drop = lift_key in explicit, drop_key in explicit
+    mode = evo.get("long_icir_rule")
+    if mode not in (None, "lift", "noninferiority"):
+        errors.append("invalid:long_icir_rule")
+        rules["long_icir_lift"] = {"limit": None, "source": "config:long_icir_rule"}
+    elif mode == "lift":
+        v = _number(evo.get(lift_key))
+        if v is None:
+            errors.append(f"invalid:{lift_key}")
+        rules["long_icir_lift"] = {"limit": v, "source": f"config:{lift_key}"}
+    elif mode == "noninferiority":
+        rules["long_icir_lift"] = noninf(drop_key)
+    elif has_lift:
+        errors.append(f"ambiguous:long_icir:{lift_key}{'_and_' + drop_key if has_drop else ''}:set long_icir_rule")
+        rules["long_icir_lift"] = {"limit": None, "source": f"config:{lift_key}"}
+    else:
+        rules["long_icir_lift"] = noninf(drop_key)
+    for name, r in rules.items():
+        r["kind"] = None if r["limit"] is None else "noninferiority" if r["limit"] < 0 else "improvement"
+        r["expression"] = f"{name} >= {r['limit']}" if r["limit"] is not None else f"{name}: unresolved"
+    digest = hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()[:12]
+    return {"rules": rules, "errors": errors, "digest": digest}
 
 
 def ic_history_path(cfg: dict[str, Any]) -> Path:
@@ -83,7 +149,8 @@ def append_ic_history(cfg: dict[str, Any], eval_row: dict[str, Any]) -> None:
     topk = (eval_row or {}).get("topk_main_board") or {}
     ident = (eval_row or {}).get("identity") or {}
     asof = ((eval_row or {}).get("range") or {}).get("end")
-    if asof and any(r.get("asof") == asof for r in _read_ic_history(cfg, n=20)):
+    proto = ((eval_row or {}).get("protocol") or {}).get("id") or "legacy_eval_v1"
+    if asof and any(r.get("asof") == asof for r in _read_ic_history(cfg, n=20, protocol=proto)):
         return
     rec = {
         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -95,24 +162,30 @@ def append_ic_history(cfg: dict[str, Any], eval_row: dict[str, Any]) -> None:
         "rank_ic_mean": ic_mb.get("rank_ic_mean"),
         "topk_hit_rate": topk.get("hit_rate"),
         "n_days": ic_mb.get("n_days"),
+        "protocol": proto,
+        "scope_id": (((eval_row or {}).get("scope") or {}).get("execution") or {}).get("scope_id"),
     }
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def _read_ic_history(cfg: dict[str, Any], n: int = 60) -> list[dict[str, Any]]:
+def _read_ic_history(cfg: dict[str, Any], n: int = 60, protocol: str | None = None) -> list[dict[str, Any]]:
+    """Observations of one evaluation protocol; the newest protocol by default."""
     path = ic_history_path(cfg)
     if not path.exists():
         return []
+    parsed = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            parsed.append(json.loads(line))
+        except ValueError:
+            continue
+    if protocol is None and parsed:
+        protocol = parsed[-1].get("protocol") or "legacy_eval_v1"
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except Exception:
+    for row in parsed:
+        if (row.get("protocol") or "legacy_eval_v1") != protocol:
             continue
         key = row.get("asof")
         if key in seen:
@@ -246,11 +319,23 @@ def keep_stronger_champion(cfg: dict[str, Any]) -> dict[str, Any]:
     keep_evo = dict(evo)
     keep_evo["promote_min_ic_lift"] = 0.0
     keep_evo["promote_min_icir_lift"] = -0.005
+    refresh = None
+    try:
+        c_end, l_end = pred_dates(champ)[-1], pred_dates(live)[-1]
+    except (ValueError, IndexError) as e:
+        return {"ok": True, "decision": "keep_live", "reason": f"pending:invalid_pred:{e}"}
+    if c_end < l_end:
+        try:
+            champ = _refresh_champion(cfg, l_end)
+            refresh = {"from": c_end, "to": l_end}
+        except Exception as e:
+            return {"ok": True, "decision": "keep_live", "reason": f"pending:champion_cutoff_{c_end}<{l_end}:{e}"}
     g = gate_pair(cfg, champ, live, keep_evo)
     short = g["short"]
     return {
         "ok": True,
         "decision": "keep_live",
+        "champion_refreshed": refresh,
         "reason": g["reason"],
         "live_at_least_as_good": bool(g["promote"]),
         "comparison": {k: short.get(k) for k in ("status", "reason", "range", "coverage")},
@@ -259,6 +344,30 @@ def keep_stronger_champion(cfg: dict[str, Any]) -> dict[str, Any]:
         "live_ic": _ic_mean(short.get("challenger") or {}),
         "champion_ic": _ic_mean(short.get("champion") or {}),
     }
+
+
+def _refresh_champion(cfg: dict[str, Any], end: str) -> pd.DataFrame:
+    """Score the frozen champion models through ``end`` in memory; nothing is written."""
+    from app.services.production.online import _predict_live_members, blend_scope, live_blend
+    from app.services.production.publication import open_release
+    from app.services.production.train_ensemble import combine_ensemble
+
+    rid = _champion_release_id(cfg)
+    if not rid:
+        from app.services.production.publication import model_version, open_current, release_bundle
+
+        # A pre-release snapshot can only be scored when it is the live bundle itself.
+        snap = _champion_dir(cfg)
+        legacy = _read_json(snap / "pred_latest.meta.json") or {}
+        models = model_version(snap / "models")
+        live = open_current(cfg)
+        if models and legacy and live and release_bundle(legacy, models) == release_bundle(live.meta):
+            return _live_replay_pred(cfg)
+        raise FileNotFoundError("snapshot has no release to re-infer")
+    ensure_qlib(cfg)
+    pred_map, fitted, pinned, _ = _predict_live_members(cfg, _champion_dir(cfg) / "models", end)
+    norm, ema, weights = live_blend(cfg, open_release(cfg, rid).meta, fitted, pinned, sorted(pred_map))
+    return combine_ensemble(pred_map, weights=weights, norm=norm, ema_span=ema, scope=blend_scope(cfg, end))
 
 
 def restore_champion(cfg: dict[str, Any], *, base: str | None = None,
@@ -326,6 +435,12 @@ def evaluate_recent_window(
     return evaluate_pred_frame(cfg, pred, start=start, end=end)
 
 
+def _strict(cfg, a, b, days: int, min_cov: float, **kw) -> dict[str, Any]:
+    """A window counts only when every planned session is mature and scored on both sides."""
+    out = compare_on_common_sample(cfg, a, b, lookback_days=days, min_coverage=min_cov, min_days=days, **kw)
+    return out
+
+
 def gate_pair(
     cfg: dict[str, Any],
     champion: pd.DataFrame,
@@ -336,15 +451,21 @@ def gate_pair(
     long_lookback_days: int | None = None,
 ) -> dict[str, Any]:
     """Gate a challenger against the champion on common mature samples (short + long window)."""
+    from app.services.production.publication import data_version, label_id
+
     lb = int(lookback_days or evo.get("lookback_days") or 40)
     long_lb = int(long_lookback_days or evo.get("long_lookback_days") or 252)
     min_cov = threshold(evo, "min_common_coverage", 0.9)
-    short = compare_on_common_sample(cfg, champion, challenger, lookback_days=lb, min_coverage=min_cov)
+    rules = gate_rules(evo)
+    ident = {"data_version": data_version(cfg), "label_id": label_id(cfg.get("label")), "gate": rules,
+             "through": last_mature_date(cfg)}
+    short = _strict(cfg, champion, challenger, lb, min_cov, diagnostics=True)
+    ident["scope_id"] = (short.get("scope") or {}).get("scope_id")
     if short["status"] != "ok":
         return {"promote": False, "reason": f"pending:{short['reason']}", "short": short, "long": None,
-                "criteria": []}
-    long = compare_on_common_sample(cfg, champion, challenger, lookback_days=long_lb, min_coverage=min_cov)
-    long_ok = long["status"] == "ok"
+                "criteria": [], "identity": ident}
+    long = _strict(cfg, champion, challenger, long_lb, min_cov)
+    long_ok = long["status"] == "ok" and long["range"]["end"] == short["range"]["end"]
     criteria = gate_criteria(
         short["champion"],
         short["challenger"],
@@ -354,7 +475,7 @@ def gate_pair(
     )
     promote, reason = _verdict(criteria)
     return {"promote": promote, "reason": reason, "short": short, "long": long, "criteria": criteria,
-            "window_note": "the short window is a subset of the long window"}
+            "identity": ident, "window_note": "the short window is a subset of the long window"}
 
 
 def _ic_mean(ev: dict[str, Any]) -> float | None:
@@ -413,32 +534,33 @@ def gate_criteria(
 ) -> list[dict[str, Any]]:
     """Every ranking criterion with its value and limit; none short-circuits another."""
 
-    def crit(name, limit, base_v, new_v, missing):
+    resolved = gate_rules(evo)
+
+    def crit(name, base_v, new_v, missing, ev):
+        r = resolved["rules"][name]
+        limit = r["limit"]
+        row = {"name": name, "value": None, "threshold": limit, "direction": ">=", "kind": r["kind"],
+               "rule": r["expression"], "source": r["source"], "unit": "rank_metric_delta",
+               "base": base_v, "candidate": new_v,
+               "denominator": ((ev or {}).get("ic_main_board") or {}).get("n_days")}
+        if limit is None:
+            return {**row, "result": "missing", "detail": f"config:{';'.join(resolved['errors'])}"}
         if new_v is None or base_v is None:
-            which = missing[1] if new_v is None else missing[0]
-            return {"name": name, "value": None, "threshold": limit, "direction": ">=", "result": "missing",
-                    "detail": which, "kind": "noninferiority" if limit < 0 else "improvement"}
+            return {**row, "result": "missing", "detail": missing[1] if new_v is None else missing[0]}
         delta = round(new_v - base_v, 9)
-        return {"name": name, "value": delta, "threshold": limit, "direction": ">=",
-                "result": "pass" if delta >= limit else "fail",
-                "kind": "noninferiority" if limit < 0 else "improvement"}
+        return {**row, "value": delta, "result": "pass" if delta >= limit else "fail"}
 
     ir_names = ("icir_undefined", "icir_undefined")
     out = [
-        crit("ic_lift", threshold(evo, "promote_min_ic_lift", 0.0), _ic_mean(champion_ev), _ic_mean(challenger_ev),
-             ("champion_ic_missing", "challenger_ic_missing")),
-        crit("icir_lift", threshold(evo, "promote_min_icir_lift", -1.0), _icir(champion_ev), _icir(challenger_ev),
-             ir_names),
+        crit("ic_lift", _ic_mean(champion_ev), _ic_mean(challenger_ev),
+             ("champion_ic_missing", "challenger_ic_missing"), challenger_ev),
+        crit("icir_lift", _icir(champion_ev), _icir(challenger_ev), ir_names, challenger_ev),
     ]
     if require_long:
         cl, nl = champion_long_ev or {}, challenger_long_ev or {}
         names = ("long_window_missing", "long_window_missing")
-        out += [
-            crit("long_ic_lift", -abs(threshold(evo, "promote_long_max_ic_drop", 0.003)), _ic_mean(cl), _ic_mean(nl),
-                 names),
-            crit("long_icir_lift", -abs(threshold(evo, "promote_long_max_icir_drop", 0.02)), _icir(cl), _icir(nl),
-                 names),
-        ]
+        out += [crit("long_ic_lift", _ic_mean(cl), _ic_mean(nl), names, nl),
+                crit("long_icir_lift", _icir(cl), _icir(nl), names, nl)]
     return out
 
 
@@ -535,7 +657,8 @@ def run_challenger_retrain(cfg: dict[str, Any] | None = None, *, force: bool = F
 
     promote, gate_reason = g["promote"], g["reason"]
     short, long = g["short"], g["long"] or {}
-    out["comparison"] = {k: short.get(k) for k in ("status", "reason", "range", "coverage")}
+    out["comparison"] = {k: short.get(k) for k in ("status", "reason", "range", "coverage", "sessions", "topk_paired")}
+    out["comparison_identity"] = g.get("identity")
     out["champion_eval"] = short.get("champion")
     out["challenger_eval"] = short.get("challenger")
     out["champion_long_eval"] = long.get("champion")
@@ -625,6 +748,12 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     val_days = int(evo.get("adapt_validation_days") or 20)
 
     # Selection labels must be closed before the screening window opens.
+    from app.services.production.evaluation_contract import _slice, normalize_index
+    from app.services.production.online import blend_scope
+    from app.services.production.universe import scopes
+
+    scope = blend_scope(cfg, end)
+    pred_map = {n: normalize_index(x) for n, x in pred_map.items()}
     dates = pred_dates(next(iter(pred_map.values())))
     try:
         sel_start, sel_end, _ = mature_window(cfg, dates, lookback_days=lb, skip_last=selection_skip(cfg, val_days))
@@ -632,9 +761,17 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         out.update({"ok": True, "skipped": True, "reason": f"insufficient_selection_window:{e}"})
         return out
     out["selection_window"] = {"start": sel_start, "end": sel_end}
+    windowed = {}
+    common = None
     for name, pred in pred_map.items():
+        w_ = _slice(pred, sel_start, sel_end)
+        w_ = w_[np.isfinite(pd.to_numeric(w_["score"], errors="coerce").to_numpy(dtype=float))]
+        windowed[name] = w_
+        common = w_.index if common is None else common.intersection(w_.index)
+    out["selection_common_rows"] = int(len(common))
+    for name, pred in windowed.items():
         try:
-            ev = evaluate_pred_frame(cfg, pred, start=sel_start, end=sel_end)
+            ev = evaluate_pred_frame(cfg, pred.loc[common], start=sel_start, end=sel_end)
             ic = _ic_mean(ev)
             ir = _icir(ev)
             if ic is not None:
@@ -671,18 +808,24 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             min_weight=min_w,
             max_weight=max_w,
         )
+        bad = check_weights(weight_map, min_weight=min_w, max_weight=max_w, members=list(pred_map))
+        if bad:
+            raise ValueError(",".join(bad))
     except ValueError as e:
         out.update({"ok": True, "skipped": True, "reason": f"weight_constraints:{e}"})
         return out
 
-    base = combine_ensemble(pred_map, weights=base_weights, norm=norm, ema_span=ema_span)
-    weighted = combine_ensemble(pred_map, weights=weight_map, norm=norm, ema_span=ema_span)
-    one_over_n = combine_ensemble(pred_map, weights=None, norm=norm, ema_span=ema_span)
+    blend_kw = {"norm": norm, "ema_span": ema_span, "scope": scope}
+    base = combine_ensemble(pred_map, weights=base_weights, **blend_kw)
+    weighted = combine_ensemble(pred_map, weights=weight_map, **blend_kw)
+    one_over_n = combine_ensemble(pred_map, weights=None, **blend_kw)
     adapt_gate = {
         "promote_min_ic_lift": threshold(evo, "adapt_min_ic_lift", 0.0005),
         "promote_min_icir_lift": threshold(evo, "promote_min_icir_lift", -0.02),
     }
-    validation = compare_on_common_sample(cfg, base, weighted, lookback_days=val_days, min_coverage=1.0)
+    validation = compare_on_common_sample(cfg, base, weighted, lookback_days=val_days,
+                                          min_coverage=threshold(evo, "min_common_coverage", 0.9),
+                                          min_days=val_days)
     criteria: list[dict[str, Any]] = []
     vr = validation.get("range") or {}
     if validation["status"] != "ok":
@@ -697,6 +840,8 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     out.update(
         {
             "ok": True,
+            "base_weight_problems": check_weights(base_weights, min_weight=min_w, max_weight=max_w)
+            if base_weights else [],
             "model_ics": model_ics,
             "model_icirs": model_icirs,
             "weights": weight_map,
@@ -730,6 +875,8 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "feature_dim_hint": 158 + len(built.get("extra_features") or prev.get("extra_features") or []),
             "models": sorted(pred_map),
             "fitted_state": fitted,
+            "scope": scopes(cfg),
+            "weight_bounds": [min_w, max_w],
         }
         for k in (
             "dataset",
@@ -751,7 +898,8 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
                 meta[k] = prev[k]
         staged = candidates.stage(cfg, weighted, meta, source="adapt_weights")
         screen = {"promote": promote, "reason": gate_reason, "short": validation, "criteria": criteria}
-        cand = candidates.offer(cfg, staged["candidate_id"], screen, {**evo, **adapt_gate},
+        cand = candidates.offer(cfg, staged["candidate_id"], screen,
+                                {**evo, **adapt_gate, "_explicit": sorted({*evo.get("_explicit", []), *adapt_gate})},
                                 base_bundle=base_bundle, base_release=base_release,
                                 selection=out["selection_window"])
         out["candidate_id"] = staged["candidate_id"]
@@ -987,7 +1135,7 @@ def run_evolve_daily(
     try:
         from app.services.production.snapshot_export import export_snapshot
 
-        steps["snapshot_export"] = export_snapshot(cfg)
+        steps["snapshot_export"] = export_snapshot(cfg, expect_release=((steps.get("eval") or {}).get("identity") or {}).get("release_id"))
     except Exception as e:
         steps["snapshot_export_error"] = str(e)
 
@@ -1015,7 +1163,7 @@ def evolution_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     hist = _read_ic_history(cfg, n=10)
     due, reason = should_run_challenger(cfg)
     return {
-        "config": {k: evo[k] for k in evo if k != "snapshot_dir"},
+        "config": {k: evo[k] for k in evo if k not in ("snapshot_dir", "_explicit")},
         "last_evolve": _read_json(state_path(cfg, "last_evolve.json")),
         "last_evolve_daily": _read_json(state_path(cfg, "last_evolve_daily.json")),
         "last_weight_adapt": _read_json(state_path(cfg, "last_weight_adapt.json")),

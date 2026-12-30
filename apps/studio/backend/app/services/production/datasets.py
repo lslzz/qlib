@@ -113,9 +113,23 @@ def build_handler_dataset(
         "extra_features": [e["name"] for e in extras] if kind_name == "Alpha158Promoted" else [],
         "extra_feature_ids": {e["name"]: validate_factor(e["expression"]).factor_id for e in extras}
         if kind_name == "Alpha158Promoted" else {},
+        "extra_feature_exprs": {e["name"]: e["expression"] for e in extras} if kind_name == "Alpha158Promoted" else {},
         "segments": {k: list(v) for k, v in segs.items()},
         "time_contract": {k: v for k, v in contract.items() if k != "effective"},
+        "task_manifest": _manifest(cfg, cal, segs, label_expr, kind_name, market, extras),
     }
+
+
+def _manifest(cfg, cal, segs, label_expr, kind_name, market, extras) -> dict[str, Any]:
+    from app.services.production.publication import data_version
+    from app.services.production.time_contract import task_manifest
+    from app.services.production.universe import scopes
+
+    task = {"dataset": {"kwargs": {"segments": {k: tuple(v) for k, v in segs.items()},
+                                   "handler": {"kwargs": {"fit_end_time": segs["train"][1]}}}}}
+    return task_manifest(cal, [task], label=label_expr, identity={
+        "data_version": data_version(cfg), "handler": kind_name, "instruments": str(market), "scopes": scopes(cfg),
+        "extra_features": [[e["name"], e["expression"]] for e in extras] if kind_name == "Alpha158Promoted" else []})
 
 
 def predict_to_frame(model, dataset, segment: str = "test") -> pd.DataFrame:

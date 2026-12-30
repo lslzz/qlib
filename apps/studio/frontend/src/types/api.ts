@@ -348,6 +348,9 @@ export interface LeaderBoardResponse {
   hot_leaders: HotLeader[];
   summary: SummaryMetrics;
   warnings: string[];
+  release_id?: string | null;
+  provenance?: SignalProvenance;
+  cache?: CacheInfo;
 }
 
 export interface WatchlistItem {
@@ -383,6 +386,14 @@ export interface EventBlock {
   model_version: string | null;
   percentile: number | null;
   note: string;
+  target_session?: string | null;
+  calibration_status?: string | null;
+  calibration_reason?: string | null;
+  admitted_samples?: number;
+  admitted_dates?: number;
+  excluded?: Record<string, number>;
+  training_cutoff?: string | null;
+  sample_scope?: string | null;
 }
 
 export type HorizonBlock = EventBlock;
@@ -392,9 +403,21 @@ export interface CacheInfo {
   computed_at: string | null;
   age_sec: number | null;
   error: string | null;
+  stale_reason?: string | null;
 }
 
-export interface StrategyRank {
+export interface SignalProvenance {
+  scores_release_id?: string | null;
+  scores_status?: string | null;
+  reference_only?: boolean;
+  published_at?: string | null;
+  effective_from?: string | null;
+  data_version?: string | null;
+  data_quality?: string | null;
+  model_version?: string | null;
+}
+
+export interface StrategyRank extends SignalProvenance {
   status: "ranked" | "out_of_pool" | "no_signal" | "unknown";
   pool: string;
   release_id: string | null;
@@ -415,6 +438,8 @@ export interface AccountIntent {
   price: number | null;
   executable: boolean;
   tag: string | null;
+  blocked?: string | null;
+  blocked_note?: string | null;
 }
 
 export interface AccountContext {
@@ -424,6 +449,11 @@ export interface AccountContext {
   checked_at: string | null;
   schedule: RebalanceSchedule | null;
   cache: CacheInfo | null;
+  account_version?: string | null;
+  plan_id?: string | null;
+  scores_release_id?: string | null;
+  review_deadline?: string | null;
+  blocked?: string | null;
 }
 
 export interface MarketStateBlock {
@@ -517,6 +547,7 @@ export interface FocusBoardResponse {
   asof: string | null;
   run_id: string | null;
   release_id: string | null;
+  provenance?: SignalProvenance;
   cached: boolean;
   stale: boolean;
   cache: CacheInfo;
@@ -655,6 +686,8 @@ export interface SoftTopkCapability {
 
 export interface EnhancedIndexingCapability {
   ok?: boolean;
+  status?: string;
+  blocked_reason?: string;
   analysis?: PortfolioAnalysis;
   finished_at?: string;
 }
@@ -668,7 +701,11 @@ export interface ProductionCapabilities {
     enhanced_indexing?: EnhancedIndexingCapability;
     soft_topk?: SoftTopkCapability;
     finished_at?: string;
+    status?: string;
+    failed?: string[];
+    components?: Record<string, { status: string; reason?: string | null }>;
   } | null;
+  evolution?: { enabled?: boolean; candidates?: CandidateStatus } | null;
   hyperparam?: {
     ok?: boolean;
     best_value?: number;
@@ -709,6 +746,34 @@ export interface ProductionCapabilities {
     published_at?: string;
   } | null;
   snapshot_1_9?: Record<string, unknown> | null;
+}
+
+export interface CandidateStatus {
+  error?: string;
+  terms?: {
+    ready: boolean;
+    missing: string[];
+    errors: string[];
+    spec: Record<string, { unit: string; direction: string; source: string }>;
+    rules: { rules: Record<string, { expression: string; kind: string | null; source: string }> };
+  };
+  active?: {
+    candidate_id: string;
+    status: string;
+    reason?: string;
+    forward_days?: number;
+    mature_forward_days?: number;
+    required_forward_days?: number;
+    elapsed_weeks?: number;
+    required_weeks?: number;
+    next_maturity?: string | null;
+    earliest_maturity?: string;
+    missing_dates?: string[];
+    remaining?: string[];
+    next_step?: string;
+    legacy_hold?: { action: string; terms?: string[] };
+  } | null;
+  recent?: { candidate_id: string; status: string; reason?: string; source?: string }[];
 }
 
 export interface ProductionStatus {
@@ -768,6 +833,17 @@ export interface PipelineStage {
   daemon_reason?: string | null;
   reason?: string | null;
   elapsed_sec?: number | null;
+  components?: Record<string, { status: string; reason?: string | null }>;
+}
+
+export interface PromotionTermsView {
+  protocol?: string;
+  digest?: string;
+  ready?: boolean;
+  missing: { key: string; unit?: string }[];
+  errors: string[];
+  values: Record<string, { value?: number | null; unit?: string; direction?: string }>;
+  rules: Record<string, { expression?: string; kind?: string | null; source?: string }>;
 }
 
 export interface PipelineOperations {
@@ -813,7 +889,110 @@ export interface PipelineOperations {
     checked_at?: string;
     problems: { name: string; severity?: string; detail?: string }[];
   } | null;
-  prewarm: { ok?: boolean; release_id?: string | null; finished_at?: string; pages?: { page: string; ok: boolean; reason?: string; seconds?: number }[] } | null;
+  prewarm: {
+    ok?: boolean;
+    release_id?: string | null;
+    finished_at?: string;
+    expired?: boolean;
+    mixed_versions?: boolean;
+    current?: boolean;
+    business_unchanged?: boolean;
+    failures?: string[];
+    pages?: { page: string; ok: boolean; reason?: string; seconds?: number; release_id?: string | null; scores_release_id?: string | null; asof?: string | null }[];
+  } | null;
+  chain?: {
+    error?: string;
+    expected?: string | null;
+    data_asof?: string | null;
+    data_version?: string | null;
+    signal_asof?: string | null;
+    signal_data_version?: string | null;
+    release_id?: string | null;
+    lag_sessions?: number | null;
+    receipt?: { release_id?: string; job_run_id?: string | null; published_at?: string } | null;
+    late?: { job_run_id?: string; release_id?: string | null; publication?: string; at?: string } | null;
+    issues?: string[];
+  };
+  champion?: {
+    state: string;
+    error?: string;
+    asof?: string | null;
+    scores_release_id?: string | null;
+    bundle?: string;
+    model_version?: string | null;
+    weights?: Record<string, number> | null;
+    fitted_state?: string | null;
+  };
+  candidate?: {
+    state: string;
+    error?: string;
+    configured?: PromotionTermsView | null;
+    recent?: { candidate_id: string; status?: string; reason?: string | null }[];
+    active?: {
+      candidate_id: string;
+      status: string;
+      reason?: string;
+      frozen_at?: string;
+      frozen_terms?: PromotionTermsView | null;
+      forward_days?: number;
+      mature_forward_days?: number;
+      valid_days?: number | null;
+      required_forward_days?: number | null;
+      elapsed_weeks?: number;
+      complete_weeks?: number | null;
+      required_weeks?: number | null;
+      earliest_maturity?: string | null;
+      next_maturity?: string | null;
+      deadline?: string | null;
+      missing_dates?: string[];
+      retries?: number;
+      next_step?: string;
+      remaining?: string[] | null;
+      legacy_hold?: boolean;
+    } | null;
+  };
+  intraday?: {
+    state: string;
+    error?: string;
+    complete_days?: number;
+    latest_day?: string | null;
+    incomplete_days?: string[];
+    last_attempt?: { session?: string; stage?: string; status?: string; reason?: string | null } | null;
+  };
+  weekly?: {
+    state: string;
+    error?: string;
+    schedule?: string;
+    expected_protocol?: string;
+    portfolio?: Record<string, { status: string; reason?: string | null }>;
+    report?: {
+      protocol?: string | null;
+      run_id?: string | null;
+      release_id?: string | null;
+      data_version?: string | null;
+      scope_id?: string | null;
+      pool?: string | null;
+      evidence_mode?: string | null;
+      execution?: string | null;
+      start?: string | null;
+      end?: string | null;
+      n_rebalances?: number | null;
+      n_weeks?: number | null;
+      forward_dates?: number | null;
+      replay_dates?: number | null;
+      blocked_reason?: string | null;
+    } | null;
+  };
+  snapshot?: {
+    state: string;
+    error?: string;
+    snapshot_id?: string | null;
+    release_id?: string | null;
+    asof?: string | null;
+    created_at?: string | null;
+    missing_optional?: string[];
+    omitted_optional?: Record<string, string>;
+  };
   alerts: { stage: string; reason: string; target?: string; delivery?: string; first_seen?: string; count?: number; detail?: string }[];
 }
 
@@ -841,6 +1020,9 @@ export interface StrategyPresetRef {
   fees: number | null;
   net_return: number | null;
   n_filled: number | null;
+  target_exposure?: number | null;
+  actual_exposure?: number | null;
+  n_weeks?: number | null;
 }
 
 export interface StrategyEvidence {
@@ -853,6 +1035,11 @@ export interface StrategyEvidence {
   forward_dates: number | null;
   replay_dates: number | null;
   use_inverse_vol: boolean | null;
+  run_id?: string;
+  initial_cash?: number | null;
+  fixed_target?: number | null;
+  limitations?: string[];
+  validated?: boolean;
 }
 
 export interface PriceProvenance {
@@ -860,6 +1047,8 @@ export interface PriceProvenance {
   price_source?: string | null;
   price_time?: string | null;
   price_note?: string | null;
+  valuation_use?: "close" | "intraday" | null;
+  price_code?: string | null;
   est_fee?: number;
 }
 
@@ -876,6 +1065,7 @@ export interface StrategyPreset {
     full_invest: StrategyPresetRef;
   } | null;
   evidence: StrategyEvidence | null;
+  evidence_missing?: string | null;
 }
 
 export interface PortfolioRegime {
@@ -1070,8 +1260,20 @@ export interface ShadowCurvePoint {
   excess_nav: number;
 }
 
+export interface PlanBinding {
+  plan_id: string | null;
+  blocked?: string | null;
+  release_id?: string | null;
+  scores_release_id?: string | null;
+  signal_asof?: string | null;
+  review_deadline?: string | null;
+  account_version?: string | null;
+  live_checked?: boolean;
+}
+
 export interface PortfolioDashboardResponse {
   release_id: string | null;
+  account_version?: string | null;
   cache: CacheInfo;
   config: PortfolioConfig;
   presets: StrategyPreset[];
@@ -1083,6 +1285,10 @@ export interface PortfolioDashboardResponse {
     live_checked: boolean;
     checked_at: string;
     schedule: RebalanceSchedule;
+    provenance?: SignalProvenance;
+    universe?: { size: number; pool: string | null; label?: string; scope_id?: string; membership?: string };
+    market_phase?: string;
+    binding?: PlanBinding;
     summary: {
       total_equity: number;
       cash_balance: number;
@@ -1094,7 +1300,7 @@ export interface PortfolioDashboardResponse {
       est_buy_cost: number;
       est_fees: number;
       post_cash_balance: number;
-      valuation: "live" | "reference";
+      valuation: "live" | "close" | "reference";
       reference_priced: string[];
       preview: boolean;
       position_count: number;
@@ -1148,4 +1354,35 @@ export interface UniverseRankingsResponse {
   total_universe: number;
   industry_meta: { source?: string; updated_at?: string | null; count?: number };
   items: UniverseRankingItem[];
+}
+
+export interface DecisionOrder {
+  instrument: string;
+  side?: string;
+  shares?: number;
+  order_shares?: number;
+  review?: string;
+  reason?: string | null;
+}
+
+export interface PortfolioDecisionEvent {
+  id: number;
+  event_key: string;
+  day: string;
+  kind: "scheduled_plan" | "scheduled_review" | "order_booked" | "order_refused";
+  recorded_at: string;
+  release_id: string | null;
+  plan_id: string | null;
+  body: {
+    reason?: string;
+    source?: string;
+    cash?: number;
+    holdings?: Record<string, number>;
+    orders?: DecisionOrder[];
+    executed?: number[];
+    skipped?: DecisionOrder[];
+    clipped?: { instrument: string; requested: number; filled: number }[];
+    binding?: { blocked?: string | null };
+    decision?: { sells: DecisionOrder[]; buys: DecisionOrder[]; holds: DecisionOrder[] };
+  };
 }

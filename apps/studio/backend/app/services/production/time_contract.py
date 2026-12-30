@@ -187,6 +187,11 @@ def enforce_tasks_strict(
             segs[k] = tuple(pd.Timestamp(x) if x is not None else None for x in eff)
             removed_total[k] = removed_total.get(k, 0) + c["removed_sessions"][k]
         assert_strict(calendar, segs, max_future=max_future, order=order, where=f"task[{i}]")
+        handler = t["dataset"]["kwargs"].get("handler")
+        hk = handler.get("kwargs") if isinstance(handler, dict) else None
+        if hk and "train" in segs and hk.get("fit_end_time") is not None and \
+                pd.Timestamp(hk["fit_end_time"]) > segs["train"][1]:
+            hk["fit_end_time"] = segs["train"][1]
     return {
         "protocol": PROTOCOL,
         "max_future_sessions": int(max_future),
@@ -201,3 +206,57 @@ def assert_tasks_strict(calendar: Sequence[str], tasks: Sequence[Mapping[str, An
         segs = t["dataset"]["kwargs"]["segments"]
         assert_strict(calendar, segs, max_future=max_future, where=f"task[{i}]")
     return len(tasks)
+
+
+def exchange_calendar(cfg: Mapping[str, Any]) -> tuple[list[str], str]:
+    """Sessions known ahead of the data, with their source.
+
+    ``data.exchange_calendar`` (a file outside the provider) wins; otherwise the
+    provider's forward calendar is used. ``day.txt`` alone never defines the
+    future, so the result carries only what the chosen file lists.
+    """
+    ext = (cfg.get("data") or {}).get("exchange_calendar")
+    uri = (cfg.get("paths") or {}).get("provider_uri")
+    for path, src in ((ext, "exchange_calendar"), (Path(uri, "calendars", "day_future.txt") if uri else None,
+                                                    "day_future")):
+        if path and Path(path).is_file():
+            days = Path(path).read_text(encoding="utf-8").split()
+            if days:
+                return days, src
+    return [], "unknown"
+
+
+def next_session(days: Sequence[str], day: str, n: int = 1) -> str | None:
+    i = bisect.bisect_right(days, day) + n - 1
+    return days[i] if 0 <= i < len(days) else None
+
+
+def task_manifest(calendar: Sequence[str], tasks: Sequence[Mapping[str, Any]], *, label: str,
+                  identity: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Per-task effective endpoints, label availability and fit cutoff, all checked."""
+    import hashlib
+    import json
+
+    _, far = label_future_offsets(label)
+    cal = _Cal(calendar)
+    rows = []
+    for i, t in enumerate(tasks):
+        kw = t["dataset"]["kwargs"]
+        segs = kw["segments"]
+        assert_strict(calendar, segs, max_future=far, where=f"task[{i}]")
+        h = kw.get("handler")
+        hk = (h.get("kwargs") or {}) if isinstance(h, Mapping) else {}
+        fit_end = _day(hk.get("fit_end_time"))
+        train_end = _day(segs["train"][1]) if "train" in segs else None
+        if fit_end and train_end and fit_end > train_end:
+            raise TimeContractError(f"task[{i}]: processors fit to {fit_end}, after train end {train_end}")
+        eff = {k: [_day(s), _day(e)] for k, s, e in _ordered(segs, SEGMENT_ORDER)}
+        avail = {}
+        for k, (_, e) in eff.items():
+            if e:
+                j = cal.on_or_before(e) + far
+                avail[k] = cal.days[j] if j < len(cal.days) else None
+        rows.append({"task": i, "effective": eff, "label_available_on": avail, "fit_end": fit_end})
+    body = {"protocol": PROTOCOL, "label": label, "tasks": rows, **(identity or {})}
+    body["cache_key"] = hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()[:20]
+    return body

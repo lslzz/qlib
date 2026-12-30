@@ -80,3 +80,17 @@ def test_promotion_skips_quarantined_expression(tmp_path):
     res = promote_accepted_factors(cfg, all_accepted=True)
     assert res["added"] == ["close_new"]
     assert {s["name"]: s["reason"] for s in res["skipped"]}["amt_new"] == "quarantined_field:$amount"
+
+
+def test_requarantine_after_freeze_is_reported(tmp_path):
+    from app.services.production.factor_contract import validate_factor
+    from app.services.production.factor_promote import factor_states, frozen_feature_problems
+
+    cfg = _cfg(tmp_path)
+    ids = {f["name"]: validate_factor(f["expression"]).factor_id for f in FACTORS[:2]}
+    assert frozen_feature_problems(cfg, ids) == []
+    cfg["capabilities"]["factor_promote"]["quarantine_ids"] = [ids["amt_turn_z_20"]]
+    assert frozen_feature_problems(cfg, ids) == [f"amt_turn_z_20:quarantined_id:{ids['amt_turn_z_20']}"]
+    assert frozen_feature_problems(cfg, {"neg_turn_z": "f1-other"}) == ["neg_turn_z:identity_mismatch"]
+    states = {r["name"]: r["state"] for r in factor_states(cfg, {"extra_features": ["neg_turn_z"]})}
+    assert states == {"neg_turn_z": "in_model", "amt_turn_z_20": "quarantined", "amountish": "registered"}

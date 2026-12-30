@@ -1,0 +1,93 @@
+{
+ "input": {
+  "calendar": [
+   "2026-12-16",
+   "2026-12-17",
+   "2026-12-18",
+   "2026-12-21"
+  ],
+  "codes": [
+   "SH600000",
+   "SZ000001"
+  ],
+  "factor": {
+   "name": "neg_turn_z",
+   "expression": "0-($volume-Mean($volume, 20))/(Std($volume, 20)+1e-12)"
+  },
+  "steps": [
+   {
+    "release_id": "fixture-a",
+    "asof": "2026-12-17",
+    "scores": [
+     0.5,
+     0.0
+    ],
+    "factor_bound": true
+   },
+   {
+    "release_id": "fixture-b",
+    "asof": "2026-12-18",
+    "scores": [
+     0.4,
+     0.1
+    ],
+    "factor_bound": false
+   },
+   {
+    "release_id": "fixture-c",
+    "asof": "2026-12-18",
+    "scores": [
+     -0.4,
+     0.1
+    ],
+    "factor_bound": true
+   }
+  ]
+ },
+ "snapshots": [
+  {
+   "pointer": {
+    "asof": "2026-12-17",
+    "release_id": "fixture-a",
+    "snapshot_id": "2026-12-17-1cb0cb4b6b48c192"
+   },
+   "files": {
+    "accepted_factors.json": "[{\"data_version\": \"dv1-26237be6f741655224fd73e3d87d30af\", \"expression\": \"0-($volume-Mean($volume, 20))/(Std($volume, 20)+1e-12)\", \"factor_id\": \"f1-bd40d54a008a0d31\", \"ic_mean\": 0.02, \"icir\": 0.16, \"name\": \"neg_turn_z\"}]",
+    "factor_registry.json": "{\"factors\": [{\"canonical\": \"Sub(0,Div(Sub($volume,Mean($volume,20)),Add(Std($volume,20),1e-12)))\", \"data_version\": null, \"expression\": \"0-($volume-Mean($volume, 20))/(Std($volume, 20)+1e-12)\", \"factor_id\": \"f1-bd40d54a008a0d31\", \"fields\": [\"volume\"], \"lookback\": 19, \"name\": \"neg_turn_z\"}], \"omitted_optional\": {}, \"states\": [{\"data_version\": null, \"name\": \"neg_turn_z\", \"reason\": null, \"state\": \"registered\"}], \"usage\": \"supporting_evidence\"}",
+    "latest_eval.json": "{\"ic_main_board\": {\"ic_mean\": 0.03, \"icir\": 0.3}, \"identity\": {\"asof\": \"2026-12-17\", \"data_version\": \"dv1-26237be6f741655224fd73e3d87d30af\", \"effective_from\": \"2026-12-18 09:30:00\", \"evaluation_data_version\": \"dv1-26237be6f741655224fd73e3d87d30af\", \"evaluation_label_id\": \"RET5:3fdb9683e995\", \"evaluation_protocol\": \"scoped_eval_v2\", \"history\": {\"forward_published\": 0, \"legacy_unverified\": 1, \"research_replay\": 0}, \"label_id\": \"RET5:3fdb9683e995\", \"model_version\": \"m1-2a12b3280eac97b8\", \"published_at\": \"2026-12-17 17:00:00\", \"release_id\": \"fixture-a\", \"scope_id\": \"pool:main:8b1794d5c404\", \"scopes\": {\"benchmark\": \"SH000300\", \"boards\": [\"主板\"], \"diagnostic_pool\": \"pool\", \"exclude_prefixes\": [], \"execution_pool\": \"pool\", \"label_pool\": \"pool\", \"train_pool\": \"pool\"}, \"score_kind\": \"official.pkl\", \"scores_release_id\": \"fixture-a\"}, \"label\": {\"expression\": \"Ref($close, -5) / Ref($close, -1) - 1\", \"horizon_days\": 5, \"name\": \"RET5\"}, \"range\": {\"end\": \"2026-12-16\", \"start\": \"2026-12-16\"}, \"topk_main_board\": {\"hit_rate\": 0.5, \"topk\": 1}}",
+    "manifest.json": "{\"asof\": \"2026-12-17\", \"created_at\": \"2026-12-17 17:30:00\", \"effective_from\": \"2026-12-18 09:30:00\", \"files\": [{\"name\": \"pred_latest.meta.json\", \"required\": true, \"sha256\": \"7d0879f00946bc40fc254fbcf5ccb674b606981d5229de592146006bf369ceac\", \"size\": 898}, {\"name\": \"pred_latest_day.json\", \"required\": true, \"sha256\": \"0fbad57047f20990bb6978c512e7990da13f3e7c6b7ada3d7532553fcdd57339\", \"size\": 621}, {\"name\": \"latest_eval.json\", \"required\": true, \"sha256\": \"ca7aa53635479fd58107afa17562c9e35df19ca0dbacb17dd4795a83cd8f4666\", \"size\": 1043}, {\"name\": \"accepted_factors.json\", \"required\": false, \"sha256\": \"614aa141853838b5ecec04e37c1519abce9f1c32edf578f066c03e78a3b1ceed\", \"size\": 219}, {\"name\": \"factor_registry.json\", \"required\": false, \"sha256\": \"d46b3ee9ece60ecd3b068d18fbef294e4874b9354567129208f12854a9749ef6\", \"size\": 443}], \"missing_optional\": [\"factor_gates_latest.json\", \"weekly_report.json\"], \"model_version\": \"m1-2a12b3280eac97b8\", \"omitted_optional\": {}, \"optional_sources\": {\"accepted_factors.json\": {\"data_version\": \"dv1-26237be6f741655224fd73e3d87d30af\", \"usage\": \"research_factor_screen\"}}, \"provenance\": {\"container\": \"fixture-a\", \"report\": {\"evaluation_data_version\": \"dv1-26237be6f741655224fd73e3d87d30af\", \"evaluation_protocol\": \"scoped_eval_v2\", \"release_id\": \"fixture-a\", \"scope_id\": \"pool:main:8b1794d5c404\", \"score_kind\": \"official.pkl\"}, \"scores_owner\": \"fixture-a\"}, \"release_id\": \"fixture-a\", \"schema_version\": \"studio_snapshot_v1\", \"snapshot_id\": \"2026-12-17-1cb0cb4b6b48c192\", \"status\": \"complete\"}",
+    "pred_latest.meta.json": "{\"asof\": \"2026-12-17\", \"data_label\": \"untagged@2026-12-17\", \"data_version\": \"dv1-26237be6f741655224fd73e3d87d30af\", \"effective_from\": \"2026-12-18 09:30:00\", \"gate_report\": null, \"generated_at\": \"2026-12-17 17:00:00\", \"instruments\": \"pool\", \"job_run_id\": null, \"label\": {\"expression\": \"Ref($close, -5) / Ref($close, -1) - 1\", \"horizon_days\": 5, \"name\": \"RET5\"}, \"label_id\": \"RET5:3fdb9683e995\", \"model_data_cutoff\": null, \"model_version\": \"m1-2a12b3280eac97b8\", \"n_rows\": 2, \"n_tradeable_rows\": 2, \"official\": {\"conflicting_dates\": 0, \"first_new\": \"2026-12-17\", \"identical_dates\": 0, \"last_date\": \"2026-12-17\", \"last_new\": \"2026-12-17\", \"n_dates\": 1, \"new_dates\": 1, \"replay_only_dates\": 0}, \"parent_release_id\": null, \"producer\": \"online_update\", \"published_at\": \"2026-12-17 17:00:00\", \"release_asof\": \"2026-12-17\", \"release_id\": \"fixture-a\", \"signal_data_cutoff\": \"2026-12-17\", \"trained_at\": null}",
+    "pred_latest_day.json": "{\"asof\": \"2026-12-17\", \"label\": \"RET5 cross-section score\", \"label_id\": \"RET5:3fdb9683e995\", \"meta_asof\": \"2026-12-17\", \"n\": 2, \"published_at\": \"2026-12-17 17:00:00\", \"release_id\": \"fixture-a\", \"scores\": {\"000001\": 0.0, \"600000\": 0.5}, \"scores_data_version\": \"dv1-26237be6f741655224fd73e3d87d30af\", \"scores_digest\": \"ba1dc8cf9c2608afe624\", \"scores_effective_from\": \"2026-12-18 09:30:00\", \"scores_model_version\": \"m1-2a12b3280eac97b8\", \"scores_published_at\": \"2026-12-17 17:00:00\", \"scores_release_id\": \"fixture-a\", \"scores_status\": \"genesis_unverified\", \"signal_file\": \"official_tradeable.pkl\", \"source\": \"online_update\"}"
+   }
+  },
+  {
+   "pointer": {
+    "asof": "2026-12-18",
+    "release_id": "fixture-b",
+    "snapshot_id": "2026-12-18-d8300bdb9f7e510d"
+   },
+   "files": {
+    "factor_registry.json": "{\"factors\": [{\"canonical\": \"Sub(0,Div(Sub($volume,Mean($volume,20)),Add(Std($volume,20),1e-12)))\", \"data_version\": null, \"expression\": \"0-($volume-Mean($volume, 20))/(Std($volume, 20)+1e-12)\", \"factor_id\": \"f1-bd40d54a008a0d31\", \"fields\": [\"volume\"], \"lookback\": 19, \"name\": \"neg_turn_z\"}], \"omitted_optional\": {\"accepted_factors.json\": \"other_data_version\"}, \"states\": [{\"data_version\": null, \"name\": \"neg_turn_z\", \"reason\": null, \"state\": \"registered\"}], \"usage\": \"supporting_evidence\"}",
+    "latest_eval.json": "{\"ic_main_board\": {\"ic_mean\": 0.03, \"icir\": 0.3}, \"identity\": {\"asof\": \"2026-12-18\", \"data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"effective_from\": \"2026-12-21 09:30:00\", \"evaluation_data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"evaluation_label_id\": \"RET5:3fdb9683e995\", \"evaluation_protocol\": \"scoped_eval_v2\", \"history\": {\"forward_published\": 1, \"legacy_unverified\": 1, \"research_replay\": 0}, \"label_id\": \"RET5:3fdb9683e995\", \"model_version\": \"m1-2a12b3280eac97b8\", \"published_at\": \"2026-12-18 17:00:00\", \"release_id\": \"fixture-b\", \"scope_id\": \"pool:main:8b1794d5c404\", \"scopes\": {\"benchmark\": \"SH000300\", \"boards\": [\"主板\"], \"diagnostic_pool\": \"pool\", \"exclude_prefixes\": [], \"execution_pool\": \"pool\", \"label_pool\": \"pool\", \"train_pool\": \"pool\"}, \"score_kind\": \"official.pkl\", \"scores_release_id\": \"fixture-b\"}, \"label\": {\"expression\": \"Ref($close, -5) / Ref($close, -1) - 1\", \"horizon_days\": 5, \"name\": \"RET5\"}, \"range\": {\"end\": \"2026-12-16\", \"start\": \"2026-12-16\"}, \"topk_main_board\": {\"hit_rate\": 0.5, \"topk\": 1}}",
+    "manifest.json": "{\"asof\": \"2026-12-18\", \"created_at\": \"2026-12-18 17:30:00\", \"effective_from\": \"2026-12-21 09:30:00\", \"files\": [{\"name\": \"pred_latest.meta.json\", \"required\": true, \"sha256\": \"15a332b252fc001b60b3b0cc942f99164809dafe271a3cc7b2927e9293f24449\", \"size\": 929}, {\"name\": \"pred_latest_day.json\", \"required\": true, \"sha256\": \"ff56cec4c1ead2987fa2525b9808c1f688766e251bc7322996a0e1f82b87b56a\", \"size\": 620}, {\"name\": \"latest_eval.json\", \"required\": true, \"sha256\": \"3946d2bc6ffc28885eafa5aaa53614faf80fc897fce75b8e8808db27293d777c\", \"size\": 1043}, {\"name\": \"factor_registry.json\", \"required\": false, \"sha256\": \"6df8e5796325b56629758f11c309cd82af08933b6f8e2c82a494155c792698ae\", \"size\": 488}], \"missing_optional\": [\"factor_gates_latest.json\", \"accepted_factors.json\", \"weekly_report.json\"], \"model_version\": \"m1-2a12b3280eac97b8\", \"omitted_optional\": {\"accepted_factors.json\": \"other_data_version\"}, \"optional_sources\": {}, \"provenance\": {\"container\": \"fixture-b\", \"report\": {\"evaluation_data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"evaluation_protocol\": \"scoped_eval_v2\", \"release_id\": \"fixture-b\", \"scope_id\": \"pool:main:8b1794d5c404\", \"score_kind\": \"official.pkl\"}, \"scores_owner\": \"fixture-b\"}, \"release_id\": \"fixture-b\", \"schema_version\": \"studio_snapshot_v1\", \"snapshot_id\": \"2026-12-18-d8300bdb9f7e510d\", \"status\": \"complete\"}",
+    "pred_latest.meta.json": "{\"asof\": \"2026-12-18\", \"data_label\": \"untagged@2026-12-18\", \"data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"effective_from\": \"2026-12-21 09:30:00\", \"gate_report\": null, \"generated_at\": \"2026-12-18 17:00:00\", \"instruments\": \"pool\", \"job_run_id\": null, \"label\": {\"expression\": \"Ref($close, -5) / Ref($close, -1) - 1\", \"horizon_days\": 5, \"name\": \"RET5\"}, \"label_id\": \"RET5:3fdb9683e995\", \"model_data_cutoff\": null, \"model_version\": \"m1-2a12b3280eac97b8\", \"n_rows\": 4, \"n_tradeable_rows\": 4, \"official\": {\"conflict_range\": null, \"conflicting_dates\": 0, \"first_new\": \"2026-12-18\", \"identical_dates\": 1, \"last_date\": \"2026-12-18\", \"last_new\": \"2026-12-18\", \"n_dates\": 2, \"new_dates\": 1, \"replay_only_dates\": 0}, \"parent_release_id\": \"fixture-a\", \"producer\": \"online_update\", \"published_at\": \"2026-12-18 17:00:00\", \"release_asof\": \"2026-12-18\", \"release_id\": \"fixture-b\", \"signal_data_cutoff\": \"2026-12-18\", \"trained_at\": null}",
+    "pred_latest_day.json": "{\"asof\": \"2026-12-18\", \"label\": \"RET5 cross-section score\", \"label_id\": \"RET5:3fdb9683e995\", \"meta_asof\": \"2026-12-18\", \"n\": 2, \"published_at\": \"2026-12-18 17:00:00\", \"release_id\": \"fixture-b\", \"scores\": {\"000001\": 0.1, \"600000\": 0.4}, \"scores_data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"scores_digest\": \"5d1c7963216b3e47ddc9\", \"scores_effective_from\": \"2026-12-21 09:30:00\", \"scores_model_version\": \"m1-2a12b3280eac97b8\", \"scores_published_at\": \"2026-12-18 17:00:00\", \"scores_release_id\": \"fixture-b\", \"scores_status\": \"forward_published\", \"signal_file\": \"official_tradeable.pkl\", \"source\": \"online_update\"}"
+   }
+  },
+  {
+   "pointer": {
+    "asof": "2026-12-18",
+    "release_id": "fixture-c",
+    "snapshot_id": "2026-12-18-d69fbc3d383164f8"
+   },
+   "files": {
+    "accepted_factors.json": "[{\"data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"expression\": \"0-($volume-Mean($volume, 20))/(Std($volume, 20)+1e-12)\", \"factor_id\": \"f1-bd40d54a008a0d31\", \"ic_mean\": 0.02, \"icir\": 0.16, \"name\": \"neg_turn_z\"}]",
+    "factor_registry.json": "{\"factors\": [{\"canonical\": \"Sub(0,Div(Sub($volume,Mean($volume,20)),Add(Std($volume,20),1e-12)))\", \"data_version\": null, \"expression\": \"0-($volume-Mean($volume, 20))/(Std($volume, 20)+1e-12)\", \"factor_id\": \"f1-bd40d54a008a0d31\", \"fields\": [\"volume\"], \"lookback\": 19, \"name\": \"neg_turn_z\"}], \"omitted_optional\": {}, \"states\": [{\"data_version\": null, \"name\": \"neg_turn_z\", \"reason\": null, \"state\": \"registered\"}], \"usage\": \"supporting_evidence\"}",
+    "latest_eval.json": "{\"ic_main_board\": {\"ic_mean\": 0.03, \"icir\": 0.3}, \"identity\": {\"asof\": \"2026-12-18\", \"data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"effective_from\": \"2026-12-21 09:30:00\", \"evaluation_data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"evaluation_label_id\": \"RET5:3fdb9683e995\", \"evaluation_protocol\": \"scoped_eval_v2\", \"history\": {\"forward_published\": 1, \"legacy_unverified\": 1, \"research_replay\": 0}, \"label_id\": \"RET5:3fdb9683e995\", \"model_version\": \"m1-2a12b3280eac97b8\", \"published_at\": \"2026-12-18 17:00:00\", \"release_id\": \"fixture-c\", \"scope_id\": \"pool:main:8b1794d5c404\", \"scopes\": {\"benchmark\": \"SH000300\", \"boards\": [\"主板\"], \"diagnostic_pool\": \"pool\", \"exclude_prefixes\": [], \"execution_pool\": \"pool\", \"label_pool\": \"pool\", \"train_pool\": \"pool\"}, \"score_kind\": \"official.pkl\", \"scores_release_id\": \"fixture-b\"}, \"label\": {\"expression\": \"Ref($close, -5) / Ref($close, -1) - 1\", \"horizon_days\": 5, \"name\": \"RET5\"}, \"range\": {\"end\": \"2026-12-16\", \"start\": \"2026-12-16\"}, \"topk_main_board\": {\"hit_rate\": 0.5, \"topk\": 1}}",
+    "manifest.json": "{\"asof\": \"2026-12-18\", \"created_at\": \"2026-12-18 17:30:00\", \"effective_from\": \"2026-12-21 09:30:00\", \"files\": [{\"name\": \"pred_latest.meta.json\", \"required\": true, \"sha256\": \"b1b313d4d5f449e71355840dafa0558ed160d0c17d7609417f8730a79182b6e8\", \"size\": 937}, {\"name\": \"pred_latest_day.json\", \"required\": true, \"sha256\": \"5533c50d5c4490316b585cf267ec3caf16979171de64dcc753c2e55a3b567cfd\", \"size\": 620}, {\"name\": \"latest_eval.json\", \"required\": true, \"sha256\": \"8f36025d58e92c99756da474436e5527eb0f468586a7e6a489353a6b762a7495\", \"size\": 1043}, {\"name\": \"accepted_factors.json\", \"required\": false, \"sha256\": \"8e743f18610c6aacf014ec2f486b17f5dd427e90016012057c1da61c07700dd0\", \"size\": 219}, {\"name\": \"factor_registry.json\", \"required\": false, \"sha256\": \"d46b3ee9ece60ecd3b068d18fbef294e4874b9354567129208f12854a9749ef6\", \"size\": 443}], \"missing_optional\": [\"factor_gates_latest.json\", \"weekly_report.json\"], \"model_version\": \"m1-2a12b3280eac97b8\", \"omitted_optional\": {}, \"optional_sources\": {\"accepted_factors.json\": {\"data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"usage\": \"research_factor_screen\"}}, \"provenance\": {\"container\": \"fixture-c\", \"report\": {\"evaluation_data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"evaluation_protocol\": \"scoped_eval_v2\", \"release_id\": \"fixture-c\", \"scope_id\": \"pool:main:8b1794d5c404\", \"score_kind\": \"official.pkl\"}, \"scores_owner\": \"fixture-b\"}, \"release_id\": \"fixture-c\", \"schema_version\": \"studio_snapshot_v1\", \"snapshot_id\": \"2026-12-18-d69fbc3d383164f8\", \"status\": \"complete\"}",
+    "pred_latest.meta.json": "{\"asof\": \"2026-12-18\", \"data_label\": \"untagged@2026-12-18\", \"data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"effective_from\": \"2026-12-21 09:30:00\", \"gate_report\": null, \"generated_at\": \"2026-12-18 17:00:00\", \"instruments\": \"pool\", \"job_run_id\": null, \"label\": {\"expression\": \"Ref($close, -5) / Ref($close, -1) - 1\", \"horizon_days\": 5, \"name\": \"RET5\"}, \"label_id\": \"RET5:3fdb9683e995\", \"model_data_cutoff\": null, \"model_version\": \"m1-2a12b3280eac97b8\", \"n_rows\": 4, \"n_tradeable_rows\": 4, \"official\": {\"conflict_range\": [\"2026-12-18\", \"2026-12-18\"], \"conflicting_dates\": 1, \"first_new\": null, \"identical_dates\": 1, \"last_date\": \"2026-12-18\", \"last_new\": null, \"n_dates\": 2, \"new_dates\": 0, \"replay_only_dates\": 0}, \"parent_release_id\": \"fixture-b\", \"producer\": \"online_update\", \"published_at\": \"2026-12-18 17:00:00\", \"release_asof\": \"2026-12-18\", \"release_id\": \"fixture-c\", \"signal_data_cutoff\": \"2026-12-18\", \"trained_at\": null}",
+    "pred_latest_day.json": "{\"asof\": \"2026-12-18\", \"label\": \"RET5 cross-section score\", \"label_id\": \"RET5:3fdb9683e995\", \"meta_asof\": \"2026-12-18\", \"n\": 2, \"published_at\": \"2026-12-18 17:00:00\", \"release_id\": \"fixture-c\", \"scores\": {\"000001\": 0.1, \"600000\": 0.4}, \"scores_data_version\": \"dv1-0b75b9b5debecc32d07c86d0e8cf8119\", \"scores_digest\": \"5d1c7963216b3e47ddc9\", \"scores_effective_from\": \"2026-12-21 09:30:00\", \"scores_model_version\": \"m1-2a12b3280eac97b8\", \"scores_published_at\": \"2026-12-18 17:00:00\", \"scores_release_id\": \"fixture-b\", \"scores_status\": \"forward_published\", \"signal_file\": \"official_tradeable.pkl\", \"source\": \"online_update\"}"
+   }
+  }
+ ]
+}

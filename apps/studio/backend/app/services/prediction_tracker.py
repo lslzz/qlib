@@ -2,29 +2,63 @@
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import threading
+from contextlib import contextmanager
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable, Iterator
 
 import pandas as pd
 
-from app.core.config import DEFAULT_QLIB_DATA_PATH, STORAGE_DIR
+from app.core.config import STORAGE_DIR, qlib_data_path
 
 _LOCK = threading.Lock()
 _PATH = STORAGE_DIR / "prediction_log.jsonl"
+FORMAL, DIAGNOSTIC = "formal", "diagnostic"
+OUTCOMES = {"up_1d": ("actual_return_1d", 1), "up_5d": ("actual_return_5d", 5),
+            "ret5_rank": ("actual_return_t1_t5", 5)}
 
 
-def _row_key(r: dict[str, Any]) -> tuple[str, str] | None:
+def clock() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+@contextmanager
+def _writing() -> Iterator[None]:
+    """Appends and settlements share one lock across threads and processes."""
+    _PATH.parent.mkdir(parents=True, exist_ok=True)
+    with _LOCK, _PATH.with_name(_PATH.name + ".lock").open("a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _version_key(r: dict[str, Any]) -> tuple:
+    if not r.get("record_kind"):
+        return ()
+    evs = r.get("events") or {}
+    return (r["record_kind"], r.get("model_bundle") or r.get("model_version"),
+            tuple(sorted((k, (v or {}).get("engine_version")) for k, v in evs.items())))
+
+
+def _row_key(r: dict[str, Any]) -> tuple | None:
     asof = str(r.get("asof") or "").strip()
     inst = str(r.get("instrument") or "").strip().upper()
     if not asof or not inst:
         return None
-    return (asof, inst)
+    return (asof, inst, *_version_key(r))
+
+
+def record_id(r: dict[str, Any]) -> str:
+    return "pr-" + hashlib.sha256(repr(_row_key(r)).encode()).hexdigest()[:16]
 
 
 def _merge_row(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    """Merge duplicate (asof, instrument) rows without overwriting initial signal.
+    """Merge duplicate rows without overwriting initial signal.
 
     Keeps the earliest logged stance/score so intraday refreshes never rewrite
     history, upgrades source to 'leader' when applicable, and preserves any
@@ -35,6 +69,8 @@ def _merge_row(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, 
         merged["source"] = "leader"
     if merged.get("name") is None and incoming.get("name") is not None:
         merged["name"] = incoming["name"]
+    if existing.get("record_kind"):
+        return merged
     for ret_field in ("actual_return_1d", "actual_return_5d", "actual_return_t1_t5", "filled_at",
                       "actual_return_1d_end", "actual_return_5d_end"):
         if merged.get(ret_field) is None and incoming.get(ret_field) is not None:
@@ -43,8 +79,7 @@ def _merge_row(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, 
 
 
 def _dedupe_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    order: list[tuple[str, str]] = []
+    by_key: dict[tuple, dict[str, Any]] = {}
     passthrough: list[dict[str, Any]] = []
     for r in rows:
         k = _row_key(r)
@@ -52,31 +87,30 @@ def _dedupe_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             passthrough.append(r)
             continue
         if k not in by_key:
-            by_key[k] = dict(r)
-            by_key[k]["instrument"] = k[1]
-            order.append(k)
+            by_key[k] = {**r, "instrument": k[1]}
         else:
             by_key[k] = _merge_row(by_key[k], r)
-    return [by_key[k] for k in order] + passthrough
+    return list(by_key.values()) + passthrough
 
 
-def append_predictions(rows: list[dict[str, Any]]) -> int:
-    """Idempotently upsert predictions keyed by (asof, instrument)."""
+def append_predictions(rows: list[dict[str, Any]], *, stamp: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+                       ) -> int:
+    """Idempotently append predictions keyed by session, instrument, versions and record kind.
+
+    ``stamp`` runs under the write lock so the commit time it records is the real one.
+    """
     if not rows:
         return 0
-    _PATH.parent.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with _LOCK:
+    with _writing():
+        ts = clock()
         existing = _dedupe_rows(_read_all())
-        by_key: dict[tuple[str, str], int] = {}
-        for idx, r in enumerate(existing):
-            k = _row_key(r)
-            if k is not None:
-                by_key[k] = idx
+        by_key = {k: idx for idx, r in enumerate(existing) if (k := _row_key(r)) is not None}
         added = 0
         changed = False
         for r in rows:
             payload = {"logged_at": ts, **r}
+            if stamp is not None:
+                payload = stamp(payload)
             k = _row_key(payload)
             if k is None:
                 existing.append(payload)
@@ -84,6 +118,8 @@ def append_predictions(rows: list[dict[str, Any]]) -> int:
                 changed = True
                 continue
             payload["instrument"] = k[1]
+            if payload.get("record_kind"):
+                payload["record_id"] = record_id(payload)
             if k in by_key:
                 idx = by_key[k]
                 merged = _merge_row(existing[idx], payload)
@@ -101,8 +137,8 @@ def append_predictions(rows: list[dict[str, Any]]) -> int:
 
 
 def deduplicate_predictions() -> dict[str, int]:
-    """Compact prediction_log.jsonl to unique (asof, instrument) rows."""
-    with _LOCK:
+    """Compact prediction_log.jsonl to unique records."""
+    with _writing():
         raw = _read_all()
         deduped = _dedupe_rows(raw)
         if len(deduped) != len(raw):
@@ -135,36 +171,75 @@ def _write_all(rows: list[dict[str, Any]]) -> None:
 
 def _close_after(s: pd.Series, k: int, n: int) -> float | None:
     """Close exactly ``n`` sessions ahead; a suspended session stays unsettled."""
-    if k + n >= len(s) or pd.isna(s.iloc[k + n]):
+    if k + n >= len(s) or pd.isna(s.iloc[k + n]) or not s.iloc[k + n] > 0:
         return None
     return float(s.iloc[k + n])
+
+
+def _outlier(v: Any) -> bool:
+    # Guard against legacy unadjusted price corruption (e.g. >150% in 5d)
+    return v is not None and abs(float(v)) > 1.5
+
+
+def pending_events(r: dict[str, Any]) -> list[str]:
+    if not r.get("asof") or not r.get("instrument"):
+        return []
+    out = []
+    for ev, (f, _) in OUTCOMES.items():
+        v = r.get(f)
+        if v is None or _outlier(v) or (r.get("record_kind") and not (r.get("settlements") or {}).get(ev)):
+            out.append(ev)
+    return out
+
+
+def _settle(r: dict[str, Any], ev: str, value: float, target: str, *, at: str, version: str | None,
+            reason: str | None) -> bool:
+    f, _ = OUTCOMES[ev]
+    book = r.setdefault("settlements", {})
+    hist = book.setdefault(ev, [])
+    prev = hist[-1]["value"] if hist else r.get(f)
+    if prev == value and (hist or not r.get("record_kind")):
+        return False
+    if prev is not None and reason is None:
+        return False
+    if prev is not None and not hist:
+        hist.append({"rev": 0, "value": prev, "target_session": r.get(f"{f}_end"),
+                     "available_at": r.get("filled_at"), "data_version": None, "reason": "legacy"})
+    hist.append({"rev": len(hist), "value": value, "target_session": target, "available_at": at,
+                 "data_version": version, "reason": reason or "initial"})
+    r[f] = value
+    r[f"{f}_end"] = target
+    return True
+
+
+def _provider_version() -> str | None:
+    from app.services.production.publication import data_version
+
+    try:
+        from app.services.production.config import load_pipeline_config
+
+        cfg = load_pipeline_config()
+        return data_version({"paths": {**cfg["paths"], "provider_uri": qlib_data_path()}})
+    except Exception:
+        return None
 
 
 def backfill_prediction_outcomes(
     max_rows: int = 500,
     *,
     force_recompute: bool = False,
+    reason: str | None = None,
+    through: str | None = None,
 ) -> dict[str, Any]:
     """用 Qlib 行情回填 asof 后 1日(T→T+1)、5日(T→T+5)及标签口径(T+1收→T+5收)收益。"""
-    with _LOCK:
+    if force_recompute and not reason:
+        reason = "forced_recompute"
+    with _writing():
         raw_rows = _read_all()
         rows = _dedupe_rows(raw_rows)
         deduped_changed = len(rows) != len(raw_rows)
-
-        def _needs_fill(r: dict[str, Any]) -> bool:
-            if not r.get("asof") or not r.get("instrument"):
-                return False
-            if force_recompute:
-                return True
-            if r.get("actual_return_5d") is None or r.get("actual_return_t1_t5") is None:
-                return True
-            # Guard against legacy unadjusted price corruption (e.g. >150% in 5d)
-            r5 = r.get("actual_return_5d")
-            if r5 is not None and abs(float(r5)) > 1.5:
-                return True
-            return False
-
-        pending = [r for r in rows if _needs_fill(r)][-max_rows:]
+        pending = [r for r in rows if r.get("asof") and r.get("instrument")
+                   and (force_recompute or pending_events(r))][-max_rows:]
         if not pending:
             if deduped_changed:
                 _write_all(rows)
@@ -175,13 +250,15 @@ def backfill_prediction_outcomes(
         asofs = [pd.Timestamp(str(r["asof"])) for r in pending]
         start = (min(asofs) - pd.Timedelta(days=5)).strftime("%Y-%m-%d")
         end = (max(asofs) + pd.Timedelta(days=40)).strftime("%Y-%m-%d")
+        if through:
+            end = min(end, through)
 
         try:
             import qlib
             from qlib.constant import REG_CN
             from qlib.data import D
 
-            qlib.init(provider_uri=DEFAULT_QLIB_DATA_PATH, region=REG_CN)
+            qlib.init(provider_uri=qlib_data_path(), region=REG_CN)
             df = D.features(instruments, ["$close"], start_time=start, end_time=end, freq="day")
         except Exception as e:
             if deduped_changed:
@@ -191,18 +268,23 @@ def backfill_prediction_outcomes(
         closes: dict[str, pd.Series] = {}
         if df is not None and not df.empty and isinstance(df.index, pd.MultiIndex):
             for inst, g in df.groupby(level=0):
-                s = g.droplevel(0)["$close"].sort_index()
-                closes[str(inst)] = s
+                closes[str(inst)] = g.droplevel(0)["$close"].sort_index()
 
         sessions = pd.DatetimeIndex(sorted(df.index.get_level_values(1).unique())) if closes else pd.DatetimeIndex([])
         cal_fn = getattr(D, "calendar", None)
         if closes and cal_fn is not None:
             sessions = pd.DatetimeIndex(cal_fn(start_time=start, end_time=end))
+        if through:
+            sessions = sessions[sessions <= pd.Timestamp(through)]
+        version = _provider_version() if any(r.get("record_kind") for r in pending) else None
+        at = clock()
         updated = 0
         for r in pending:
             inst = str(r.get("instrument") or "")
             asof = r.get("asof")
             if not inst or not asof or inst not in closes:
+                continue
+            if r.get("record_kind") and (cal_fn is None or not version):
                 continue
             s = closes[inst].reindex(sessions)
             k = sessions.searchsorted(pd.Timestamp(asof))
@@ -210,31 +292,41 @@ def backfill_prediction_outcomes(
                 continue
             base = float(s.iloc[k])
             c1, c5 = (_close_after(s, k, n) for n in (1, 5))
-            vals = {}
-            if c1:
-                vals.update(actual_return_1d=round(c1 / base - 1.0, 6),
-                            actual_return_1d_end=str(sessions[k + 1].date()))
-            if c5:
-                vals.update(actual_return_5d=round(c5 / base - 1.0, 6),
-                            actual_return_5d_end=str(sessions[k + 5].date()))
-                if c1:
-                    vals["actual_return_t1_t5"] = round(c5 / c1 - 1.0, 6)
-            row_changed = any(r.get(f) != v for f, v in vals.items())
+            vals = {"up_1d": (c1 / base - 1.0) if c1 else None, "up_5d": (c5 / base - 1.0) if c5 else None,
+                    "ret5_rank": (c5 / c1 - 1.0) if c1 and c5 else None}
+            row_changed = False
+            for ev, v in vals.items():
+                if v is None:
+                    continue
+                f, n = OUTCOMES[ev]
+                target = str(sessions[k + n].date())
+                want = ((r.get("events") or {}).get(ev) or {}).get("target_session")
+                if want and want != target:
+                    continue
+                why = reason if force_recompute else ("outlier_repair" if _outlier(r.get(f)) else None)
+                row_changed |= _settle(r, ev, round(v, 6), target, at=at, version=version, reason=why)
             if row_changed:
-                r.update(vals)
                 if c5:
-                    r["filled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            if row_changed:
+                    r["filled_at"] = at
                 updated += 1
 
         if updated or deduped_changed:
             _write_all(rows)
         filled = sum(1 for x in rows if x.get("actual_return_5d") is not None)
-        return {"updated": updated, "filled_total": filled, "pending": max(0, len(pending) - updated)}
+        left: dict[str, int] = {}
+        for x in pending:
+            for ev in pending_events(x):
+                left[ev] = left.get(ev, 0) + 1
+        return {"updated": updated, "filled_total": filled, "pending": max(0, len(pending) - updated),
+                "pending_events": left, "data_version": version}
 
 
 def learning_stats() -> dict[str, Any]:
-    rows = _dedupe_rows(_read_all())
+    seen: dict[tuple, dict[str, Any]] = {}
+    for r in _dedupe_rows(_read_all()):
+        if r.get("record_kind") != DIAGNOSTIC:
+            seen.setdefault((r.get("asof"), r.get("instrument")), r)
+    rows = list(seen.values())
     filled_5d = [r for r in rows if r.get("actual_return_5d") is not None]
     filled_1d = [r for r in rows if r.get("actual_return_1d") is not None]
     filled_t1_t5 = [r for r in rows if r.get("actual_return_t1_t5") is not None]

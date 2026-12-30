@@ -24,6 +24,10 @@ def load_pipeline_config(path: str | Path | None = None) -> dict[str, Any]:
         p = Path(paths.get(key, PROJECT_ROOT / "storage" / "production" / key.replace("_dir", "")))
         p.mkdir(parents=True, exist_ok=True)
         paths[key] = str(p)
+    if os.environ.get("QLIB_PROVIDER_PIN"):
+        from app.services.production.provider_version import apply_pin
+
+        return apply_pin(raw)
     return raw
 
 

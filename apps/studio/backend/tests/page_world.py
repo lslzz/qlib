@@ -43,7 +43,8 @@ def publish(cfg, asof=ASOF, shift=0):
 def ledger_dump(make) -> list:
     with make() as s:
         return [[tuple(getattr(r, c.name) for c in m.__table__.columns) for r in s.query(m).order_by(m.id)]
-                for m in (dbm.PortfolioConfig, dbm.PortfolioPosition, dbm.PortfolioTrade, dbm.PortfolioNavSnapshot)]
+                for m in (dbm.PortfolioConfig, dbm.PortfolioPosition, dbm.PortfolioTrade, dbm.PortfolioNavSnapshot, dbm.PortfolioLedgerEvent,
+                       dbm.PortfolioOrderRequest, dbm.PortfolioNavRevision, dbm.PortfolioDecisionEvent)]
 
 
 def make_world(tmp_path: Path, monkeypatch) -> SimpleNamespace:

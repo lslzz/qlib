@@ -11,9 +11,17 @@ paths:
   state_dir: /data/ai/qlib/apps/studio/storage/production/state
   factor_candidates: /data/ai/qlib/apps/studio/configs/production/factor_candidates.yaml
 
+data:
+  # Frozen admission contract calibrated on a clean span; missing or edited means blocked.
+  contract: configs/production/data_contract.json
+  admission_days: 3
+  require_admission: true
+
 market:
   instruments: csi300
-  # Train on the broader CSI800 pool; desk/eval still rank CSI300 + 主板.
+  # The desk selects from the main-board members of this pool.
+  execution_instruments: csi800
+  # Train on the broader CSI800 pool; instruments stays the research reference pool.
   train_instruments: csi800
   benchmark: SH000300
   tradeable_boards: [主板]
@@ -60,6 +68,9 @@ capabilities:
     risk_prepare_days: 40
     account: 100000000
     riskdata_root: /data/ai/qlib/apps/studio/storage/production/state/riskdata
+    weekly_replay:
+      standalone: true          # own research stage after portfolio
+      intraday_min_response: 0.95
   hyperparam:       # #4
     enabled: true
     n_trials: 30
@@ -233,6 +244,8 @@ ensemble:
   min_model_weight: 0.05
   max_model_weight: 0.35
   ema_span: 2
+  # Share of scored instruments every weighted member must cover; 2025-2026 minimum was 0.986.
+  min_member_coverage: 0.95
 
 segments:
   train: ["2015-01-01", "2023-12-31"]
@@ -254,8 +267,19 @@ evolution:
   long_lookback_days: 252
   promote_min_ic_lift: 0.001
   promote_min_icir_lift: -0.02
-  promote_long_icir_lift: 0.02
+  # The long window checks stability, so a candidate only has to stay within this drop.
+  long_icir_rule: noninferiority
+  promote_long_max_icir_drop: 0.02
   promote_long_max_ic_drop: 0.003
+  # Frozen with each candidate before its forward window opens.
+  promotion:
+    min_forward_days: 60
+    min_label_coverage: 0.98
+    min_weeks: 10
+    min_net_gain: 0.01
+    max_drawdown_worsening: 0.01
+    extension_days: 5
+    weekly_evidence: strict
   force_challenger_on_ic_drop: 0.008
   auto_factor_promote: true
   auto_factor_promote_max: 8
@@ -285,6 +309,7 @@ evolution:
       interpret: {timeout_sec: 1800, min_memory_gb: 1}
       official_report: {timeout_sec: 1800}
       portfolio: {timeout_sec: 5400}
+      weekly_replay: {timeout_sec: 1800, min_memory_gb: 2}
       hyperparam: {timeout_sec: 10800}
       challenger: {timeout_sec: 10800, min_memory_gb: 8}
       train: {timeout_sec: 10800, min_memory_gb: 8}
@@ -327,3 +352,8 @@ schedule:
   weekly_report_cron: "0 21 * * 5"
   # Friday after weekly: capability refresh (portfolio + interpret + official report)
   capabilities_cron: "30 21 * * 5"
+  # Documentation only; these take effect once installed in the host crontab.
+  freshness_cron: "30 21 * * 1-5"
+  prewarm_cron: "40 14 * * 5"
+  intraday_plan_cron: "43 14 * * 5"
+  intraday_review_cron: "48 14 * * 5"

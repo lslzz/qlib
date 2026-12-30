@@ -8,13 +8,14 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-QLIB_ROOT = Path("/data/ai/qlib")
+QLIB_ROOT = Path(os.environ.get("QLIB_ROOT") or "/data/ai/qlib")
 CN_DATA = QLIB_ROOT / ".qlib" / "qlib_data" / "cn_data"
 UA = "Mozilla/5.0 (compatible; QlibStudio/1.0)"
 

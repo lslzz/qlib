@@ -227,14 +227,17 @@ def load_latest_day_scores(tracking_uri: str) -> dict[str, Any]:
                 if meta.get("asof") and not out.get("asof"):
                     out["asof"] = meta["asof"]
                 out["release_id"] = cur.get("release_id")
-                src = meta
-                if cur.get("release_id") and out.get("asof"):
-                    from app.services.production.publication import day_owner, open_release
+                from app.services.production.publication import official_days, open_release, provenance_of
 
-                    src = day_owner(cfg, open_release(cfg, cur["release_id"]), str(out["asof"])).meta
-                out["scores_release_id"] = src.get("release_id")
-                out["model_version"] = src.get("model_version")
-                out["published_at"] = src.get("published_at")
+                own = {**{k: meta.get(k) for k in ("release_id", "model_version", "published_at", "effective_from",
+                                                   "data_version")},
+                       "owner": meta.get("release_id"), "problem": "legacy_unverified",
+                       "data_quality": (meta.get("data_admission") or {}).get("status")}
+                if cur.get("release_id") and out.get("asof"):
+                    day = str(out["asof"])[:10]
+                    own = official_days(cfg, open_release(cfg, cur["release_id"]), [day], official=prod_pred)[day]
+                    out["model_bundle"] = own.get("bundle")
+                out.update(provenance_of(own))
                 return out
     except Exception as e:
         warnings.append(f"production signal skipped: {e}")

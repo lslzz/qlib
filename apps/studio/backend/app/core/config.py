@@ -41,6 +41,16 @@ RDAGENT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Keep market data on the /data volume (not the system disk home).
 DEFAULT_QLIB_DATA_PATH = os.environ.get("QLIB_STUDIO_DEFAULT_DATA_PATH") or str(QLIB_REPO_ROOT / "qlib_data" / "cn_data")
+
+
+def qlib_data_path() -> str:
+    """The batch's pinned provider when one is set, else the entry resolved once."""
+    pinned = os.environ.get("QLIB_PROVIDER_PIN")
+    if pinned:
+        return pinned
+    return os.path.realpath(DEFAULT_QLIB_DATA_PATH)
+
+
 DEFAULT_MLFLOW_DIR = Path(os.environ.get("QLIB_STUDIO_DEFAULT_MLFLOW_DIR") or QLIB_REPO_ROOT / "examples" / "mlruns")
 DEFAULT_SAFE_WORKING_DIR = str(QLIB_REPO_ROOT / "examples")
 

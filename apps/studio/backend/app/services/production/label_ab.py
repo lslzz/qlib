@@ -77,7 +77,8 @@ def run_label_ab(
             row.update(
                 {
                     "ok": True,
-                    "train": {"asof": meta.get("asof"), "n_rows": meta.get("n_rows")},
+                    "train": {"asof": meta.get("asof"), "n_rows": meta.get("n_rows"),
+                              "segments": meta.get("segments"), "time_contract": meta.get("time_contract")},
                     "econ_eval": ev,
                     "ic": _ic_mean(ev),
                     "hit_rate": ((ev.get("topk_main_board") or {}).get("hit_rate")),

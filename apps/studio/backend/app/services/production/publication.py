@@ -96,6 +96,79 @@ def _day(x: Any) -> str:
     return str(pd.Timestamp(x).date())
 
 
+def clock() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def section_digest(rows: pd.DataFrame) -> str:
+    """Content digest of one cross-section, independent of pickle layout."""
+    s = rows["score"].sort_index()
+    h = hashlib.sha256()
+    for (_, i), v in zip(s.index, s.to_numpy(dtype="float64")):
+        h.update(f"{i}={v:.10g};".encode())
+    return h.hexdigest()[:20]
+
+
+def release_bundle(meta: dict[str, Any], models: str | None = None) -> str:
+    body = {"models": models if models is not None else meta.get("model_version"),
+            "weights": meta.get("ensemble_weights"), "norm": meta.get("ensemble_norm"),
+            "ema": meta.get("ensemble_ema_span")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def official_days(cfg: dict[str, Any], rel: Release, days: list[str], *, name: str = OFFICIAL,
+                  official: pd.DataFrame | None = None) -> dict[str, dict[str, Any]]:
+    """Who published each official session and when it became usable.
+
+    A day without a known owner release gets ``problem``; the container release
+    is never substituted as its owner.
+    """
+    try:
+        ledger = rel.ledger()
+    except (OSError, ValueError):
+        return {d: {"session": d, "problem": "ledger_unreadable"} for d in days}
+    official = rel.load(name) if official is None else official
+    owners: dict[str, Release | None] = {}
+    out: dict[str, dict[str, Any]] = {}
+    for d in days:
+        oid = ledger.get(d)
+        row: dict[str, Any] = {"session": d, "container": rel.release_id, "owner": oid}
+        out[d] = row
+        if not oid:
+            row["problem"] = "owner_missing"
+            continue
+        if oid not in owners:
+            try:
+                owners[oid] = rel if oid == rel.release_id else open_release(cfg, oid)
+            except (PublishError, ValueError):
+                owners[oid] = None
+        o = owners[oid]
+        if o is None:
+            row["problem"] = "owner_unknown"
+            continue
+        m, man = o.meta, o.manifest
+        rows = _rows_on(official, [d])
+        row.update({k: m.get(k) for k in ("model_version", "data_version", "label_id", "generated_at",
+                                          "published_at", "effective_from")})
+        row["data_quality"] = (m.get("data_admission") or {}).get("status")
+        row.update(weights=m.get("ensemble_weights"), bundle=release_bundle(m), producer=man.get("producer"),
+                   digest=section_digest(rows) if len(rows) else None, n=int(len(rows)))
+        recorded = (man.get("day_digests") or {}).get(d) if name == OFFICIAL else None
+        if man.get("legacy_replay"):
+            row["problem"] = "legacy_unverified"
+        elif not man.get("parent"):
+            row["problem"] = "genesis_unverified"
+        elif d != man.get("official", {}).get("last_new"):
+            row["problem"] = "backfilled"
+        elif not m.get("published_at") or not m.get("effective_from"):
+            row["problem"] = "timestamp_missing"
+        elif rows.empty:
+            row["problem"] = "section_missing"
+        elif recorded and recorded != row["digest"]:
+            row["problem"] = "section_altered"
+    return out
+
+
 def current_release_id(cfg: dict[str, Any]) -> str | None:
     p = _signal_dir(cfg) / CURRENT_FILE
     if not p.is_file():
@@ -145,6 +218,14 @@ def open_release(cfg: dict[str, Any], release_id: str, *, verify: bool = False) 
 def open_current(cfg: dict[str, Any]) -> Release | None:
     rid = current_release_id(cfg)
     return open_release(cfg, rid) if rid else None
+
+
+def provenance_of(row: dict[str, Any]) -> dict[str, Any]:
+    """The provenance every page shows for one official session."""
+    status = row.get("problem") or "official"
+    return {"scores_release_id": row.get("owner"), "scores_status": status, "reference_only": status != "official",
+            **{k: row.get(k) for k in ("published_at", "effective_from", "data_version", "data_quality",
+                                       "model_version")}}
 
 
 def day_owner(cfg: dict[str, Any], rel: Release, day: str) -> Release:
@@ -207,6 +288,30 @@ def _normalize(pred: pd.DataFrame | pd.Series) -> pd.DataFrame:
     if pred.empty:
         raise PublishError("pred is empty")
     return pred[["score"]].sort_index()
+
+
+def check_scores(cfg: dict[str, Any], pred: pd.DataFrame, meta: dict[str, Any]) -> None:
+    """Scores entering a release must be finite and cover the expected session."""
+    import numpy as np
+
+    bad = ~np.isfinite(pred["score"].to_numpy(dtype="float64"))
+    if bad.any():
+        raise PublishError(f"pred has {int(bad.sum())} non-finite scores")
+    if "instrument" not in pred.index.names:
+        raise PublishError("pred needs an instrument level")
+    expected = meta.get("expected_session")
+    last = _day(pred.index.get_level_values("datetime").max())
+    if expected and last != str(expected):
+        raise PublishError(f"pred ends {last}, expected {expected}")
+    scope = meta.get("execution_scope") or {}
+    if scope.get("pool") and scope.get("membership") == "verified":
+        from app.services.production.universe import ExecutionScope
+
+        es = ExecutionScope.from_cfg(cfg, pool=scope["pool"])
+        day = pred.xs(pd.Timestamp(last), level="datetime").index
+        outside = set(map(str, day)) - es.members(last, tradeable_only=False)
+        if outside:
+            raise PublishError(f"{len(outside)} scores on {last} are outside {scope['pool']}")
 
 
 def _dates(pred: pd.DataFrame) -> list[str]:
@@ -323,6 +428,21 @@ def refresh_mirrors(cfg: dict[str, Any], release: Release | None = None) -> list
     return list(MIRRORS.values())
 
 
+_MIRROR_HASH: dict[str, tuple[tuple, str]] = {}
+
+
+def _mirror_sha(path: Path) -> str:
+    """Hash a mirror once per file identity so status polling stays cheap."""
+    st = path.stat()
+    key = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    hit = _MIRROR_HASH.get(str(path))
+    if hit and hit[0] == key:
+        return hit[1]
+    digest = _sha256(path)
+    _MIRROR_HASH[str(path)] = (key, digest)
+    return digest
+
+
 def mirrors_in_sync(cfg: dict[str, Any]) -> tuple[bool, list[str]]:
     rel = open_current(cfg)
     if rel is None:
@@ -330,7 +450,7 @@ def mirrors_in_sync(cfg: dict[str, Any]) -> tuple[bool, list[str]]:
     sd = _signal_dir(cfg)
     files = rel.manifest.get("files") or {}
     stale = [dst for src, dst in MIRRORS.items()
-             if not (sd / dst).is_file() or _sha256(sd / dst) != files.get(src, {}).get("sha256")]
+             if not (sd / dst).is_file() or _mirror_sha(sd / dst) != files.get(src, {}).get("sha256")]
     return not stale, stale
 
 
@@ -339,6 +459,30 @@ def _append_receipt(cfg: dict[str, Any], receipt: dict[str, Any]) -> None:
         f.write(json.dumps(receipt, ensure_ascii=False, default=str) + "\n")
         f.flush()
         os.fsync(f.fileno())
+
+
+def recover_receipts(cfg: dict[str, Any]) -> list[str]:
+    """Append receipts missing for committed releases on the current lineage."""
+    with publish_lock(cfg):
+        log = releases_root(cfg) / RECEIPTS
+        seen = set()
+        if log.is_file():
+            for line in log.read_text(encoding="utf-8").splitlines():
+                try:
+                    seen.add(json.loads(line)["release_id"])
+                except (ValueError, KeyError):
+                    continue
+        missing, cur = [], current_release_id(cfg)
+        while cur and cur not in seen and cur not in missing:
+            missing.append(cur)
+            cur = open_release(cfg, cur).manifest.get("parent")
+        for rid in reversed(missing):
+            r = open_release(cfg, rid)
+            _append_receipt(cfg, {"release_id": rid, "parent": r.manifest.get("parent"),
+                                  "producer": r.manifest.get("producer"), "published_at": r.meta.get("published_at"),
+                                  "job_run_id": r.meta.get("job_run_id"), "data_version": r.meta.get("data_version"),
+                                  "asof": r.meta.get("asof"), "path": str(r.path), "recovered": True})
+        return missing
 
 
 def _bootstrap_legacy(cfg: dict[str, Any]) -> str | None:
@@ -359,7 +503,7 @@ def _bootstrap_legacy(cfg: dict[str, Any]) -> str | None:
     rid = _new_release_id("legacy_import")
     dates = _dates(pred)
     meta = {**meta, "release_id": rid, "parent_release_id": None, "producer": "legacy_import",
-            "legacy_replay": True, "official": {"first_date": dates[0], "last_date": dates[-1], "n_dates": len(dates)}}
+            "legacy_replay": True, "legacy_published_at": meta.get("published_at"), "effective_from": None, "official": {"first_date": dates[0], "last_date": dates[-1], "n_dates": len(dates)}}
     root = releases_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
     _write_release(
@@ -383,7 +527,21 @@ def ensure_bootstrapped(cfg: dict[str, Any]) -> str | None:
 
 
 def data_version(cfg: dict[str, Any]) -> str | None:
-    """Release tag and calendar end of the provider in use."""
+    """Content digest of the provider in use."""
+    from app.services.production import provider_version as pv
+
+    paths = cfg.get("paths") or {}
+    uri = paths.get("provider_uri")
+    if not uri or isinstance(uri, dict):
+        return None
+    pinned = os.environ.get(pv.PIN_ENV)
+    if pinned and os.environ.get(pv.VERSION_ENV) and str(Path(uri).resolve()) == pinned:
+        return os.environ[pv.VERSION_ENV]
+    return pv.content_version(uri, paths.get("state_dir"))
+
+
+def data_label(cfg: dict[str, Any]) -> str | None:
+    """Display-only release tag and calendar end of the provider in use."""
     paths = cfg.get("paths") or {}
     uri = paths.get("provider_uri")
     if not uri:
@@ -395,7 +553,9 @@ def data_version(cfg: dict[str, Any]) -> str | None:
     if not days:
         return None
     end, tag = days[-1], "untagged"
-    status = Path(paths.get("qlib_root") or "/data/ai/qlib") / ".qlib" / "update_state" / "data_update_status.json"
+    if not paths.get("qlib_root"):
+        return f"{tag}@{end}"
+    status = Path(paths["qlib_root"]) / ".qlib" / "update_state" / "data_update_status.json"
     try:
         st = json.loads(status.read_text(encoding="utf-8"))
         if st.get("calendar_end") == end and st.get("tag"):
@@ -417,7 +577,9 @@ def effective_from(cfg: dict[str, Any], published_at: str, signal_cutoff: str) -
     """First session after the signal cutoff whose open is still ahead of publication."""
     from datetime import timedelta
 
-    days: list[str] = []
+    from app.services.production.time_contract import exchange_calendar
+
+    days: list[str] = list(exchange_calendar(cfg)[0])
     uri = (cfg.get("paths") or {}).get("provider_uri")
     if uri:
         for name in ("day.txt", "day_future.txt"):
@@ -453,7 +615,8 @@ def history_classes(cfg: dict[str, Any], rel: Release) -> dict[str, int]:
         ts = m.get("created_at")
         if not ts or m.get("legacy_replay") or not m.get("parent"):
             out["legacy_unverified"] += 1
-        elif d in nxt and ts > f"{nxt[d]} 15:00:00":
+        elif d != (m.get("official") or {}).get("last_new") or (
+                d in nxt and max(ts, m.get("effective_from") or "") > f"{nxt[d]} 14:45:00"):
             out["research_replay"] += 1
         else:
             out["forward_published"] += 1
@@ -512,8 +675,23 @@ def publish_release(
     from app.services.production.universe import filter_pred_tradeable
 
     pred = _normalize(pred)
+    check_scores(cfg, pred, meta)
+    from app.services.production.provider_version import check_pin
+
+    try:
+        check_pin(cfg)
+    except RuntimeError as e:
+        raise PublishError(str(e)) from e
+    used = data_version(cfg)
+    if meta.get("input_data_version") and meta["input_data_version"] != used:
+        raise PublishError(f"signal was computed on {meta['input_data_version']}, provider is {used}")
     root = releases_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
+    if current_release_id(cfg):
+        try:
+            recover_receipts(cfg)
+        except (OSError, PublishError, ValueError):
+            pass
     with publish_lock(cfg):
         cur = current_release_id(cfg)
         if base is not ANY_BASE and base != cur:
@@ -524,13 +702,19 @@ def publish_release(
         official, ledger, report = extend_official(
             prev.load(OFFICIAL) if prev else None, prev.ledger() if prev else None, pred, rid
         )
-        tradeable = filter_pred_tradeable(official, cfg)
+        from app.services.production.universe import ExecutionScope
+
+        scope = ExecutionScope.from_cfg(cfg)
+        tradeable = scope.restrict(official) if scope.verified and not scope.unknown_on(max(ledger)) \
+            else filter_pred_tradeable(official, cfg)
         replay_dates = _dates(pred)
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now = clock()
         models = _models_ref(cfg, meta, model_dir)
         contract = {
             "model_version": models["model_version"],
-            "data_version": data_version(cfg),
+            "data_version": used,
+            "data_label": data_label(cfg),
+            "job_run_id": os.environ.get("QLIB_JOB_RUN_ID"),
             "label_id": label_id(meta.get("label") or cfg.get("label")),
             "trained_at": models["trained_at"],
             "model_data_cutoff": models["model_data_cutoff"],
@@ -562,6 +746,8 @@ def publish_release(
             ledger=ledger, meta=rel_meta,
             manifest_extra={"producer": producer, "parent": cur, "created_at": now,
                             "replay_range": [replay_dates[0], replay_dates[-1]], "official": rel_meta["official"],
+                            "day_digests": {report["last_new"]: section_digest(_rows_on(official, [report["last_new"]]))}
+                            if report.get("last_new") else {},
                             "models": models, **contract},
         )
         try:
@@ -584,8 +770,14 @@ def publish_release(
         except Exception as e:
             mirror_error = str(e)
         receipt = {"release_id": rid, "parent": cur, "producer": producer, "published_at": now,
+                   "job_run_id": contract["job_run_id"], "data_version": used, "asof": rel_meta["asof"],
+                   "release_asof": replay_dates[-1],
                    "path": str(path), "official": rel_meta["official"], "mirror_error": mirror_error}
-        _append_receipt(cfg, receipt)
+        try:
+            _append_receipt(cfg, receipt)
+        except OSError as e:
+            # The pointer already moved; recover_receipts rebuilds this line from the manifest.
+            receipt["receipt_error"] = str(e)
         try:
             keep = int((cfg.get("publication") or {}).get("keep_release_payloads") or 40)
             receipt["pruned"] = prune_releases(cfg, keep=keep)
@@ -620,10 +812,67 @@ def republish(cfg: dict[str, Any], release_id: str, *, producer: str, base: Any 
     old = open_release(cfg, release_id, verify=True)
     keep = {k: v for k, v in old.meta.items()
             if k not in {"release_id", "parent_release_id", "producer", "published_at", "official",
-                         "release_asof", "n_rows", "n_tradeable_rows", "signal_path", "generated_at"}}
+                         "release_asof", "n_rows", "n_tradeable_rows", "signal_path", "generated_at",
+                         "input_data_version", "expected_session", "job_run_id", "data_admission",
+                         "execution_scope"}}
     keep.update(extra or {})
     keep["republished_from"] = release_id
     return publish_release(cfg, old.load(PRED), keep, producer=producer, base=base, **kw)
+
+
+def release_references(cfg: dict[str, Any]) -> dict[str, list[str]]:
+    """Releases whose payload other live work still needs, with the reason for each.
+
+    Raises on an unreadable reference so that pruning stops instead of guessing.
+    """
+    from app.services.production.research_store import candidates_for, root as research_root
+
+    refs: dict[str, list[str]] = {}
+
+    def add(rid: Any, why: str) -> None:
+        if rid:
+            refs.setdefault(str(rid), []).append(why)
+
+    def read(f: Path) -> dict[str, Any]:
+        return json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
+
+    sd = _signal_dir(cfg)
+    pins = read(releases_root(cfg) / PINS)
+    for role, rid in pins.items():
+        add(rid, f"pin:{role}")
+    cands = sd / "candidates"
+    for d in sorted(cands.iterdir()) if cands.is_dir() else ():
+        if not d.is_dir() or d.name.startswith("."):
+            continue
+        st = read(d / "state.json")
+        if not st.get("status"):
+            raise PublishError(f"candidate {d.name} has no readable state")
+        if st["status"] not in ("shadow", "awaiting_approval", "research_comparison"):
+            continue
+        tag = f"candidate:{d.name}"
+        add(st.get("base_release"), tag)
+        add((st.get("long_window") or {}).get("base_release"), tag)
+        add((st.get("approval_intent") or {}).get("previous_release"), tag)
+        add(st.get("release_id"), tag)
+    state = Path(cfg["paths"]["state_dir"]) if cfg["paths"].get("state_dir") else None
+    if state is not None:
+        champ = state / str((cfg.get("evolution") or {}).get("snapshot_dir") or "champion_snapshot")
+        add(read(champ / "snapshot_meta.json").get("release_id"), "champion_snapshot")
+        last = read(state / "last_promotion.json")
+        if last and not last.get("rollback"):
+            add(last.get("previous_release"), "rollback_chain")
+            add(last.get("release_id"), "rollback_chain")
+        for q in read(state / "ops" / "research_queue.json").values():
+            add((q or {}).get("expected_release_id"), "research_queue")
+        for f in candidates_for(cfg, "state_dir", "last_weekly_replay.json"):
+            rep = read(f)
+            add((rep.get("signal") or {}).get("release_id") or rep.get("input_release_id"), "weekly_report")
+    runs = research_root(cfg) / "runs"
+    for d in sorted(runs.iterdir()) if runs.is_dir() and not cfg.get("research_run") else ():
+        if d.is_dir() and not (d / "run.json").is_file():
+            add(read(d / "inputs.json").get("release_id"), f"research_run:{d.name}")
+    add(read(sd.parent / "snapshots" / "CURRENT.json").get("release_id"), "snapshot")
+    return refs
 
 
 def prune_releases(cfg: dict[str, Any], *, keep: int = 40, protect: tuple[str, ...] = ()) -> list[str]:
@@ -633,7 +882,7 @@ def prune_releases(cfg: dict[str, Any], *, keep: int = 40, protect: tuple[str, .
         return []
     cur = current_release_id(cfg)
     rels = sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
-    keep_ids = {p.name for p in rels[-keep:]} | {cur} | set(protect) | pinned_ids(cfg)
+    keep_ids = {p.name for p in rels[-keep:]} | {cur} | set(protect) | set(release_references(cfg))
     pruned = []
     for p in rels:
         if p.name in keep_ids:

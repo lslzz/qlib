@@ -8,21 +8,48 @@ from typing import Any
 import pandas as pd
 
 
+# MLflow settings in effect before an in-process research run redirected them.
+_pre_research_mlflow: tuple[str, str | None] | None = None
+
+
+def _restore_mlflow() -> None:
+    import os
+
+    from qlib.config import C
+
+    global _pre_research_mlflow
+    if _pre_research_mlflow is None:
+        return
+    uri, env = _pre_research_mlflow
+    _pre_research_mlflow = None
+    C.__dict__["_default_config"]["exp_manager"]["kwargs"]["uri"] = uri
+    if env is None:
+        os.environ.pop("QLIB_MLFLOW_URI", None)
+    else:
+        os.environ["QLIB_MLFLOW_URI"] = env
+
+
 def ensure_qlib(cfg: dict[str, Any], provider_uri: str | dict | None = None) -> None:
     import os
 
     import qlib
     from qlib.constant import REG_CN
 
+    global _pre_research_mlflow
     mlflow_uri = (cfg.get("paths") or {}).get("mlflow_uri")
+    if not cfg.get("research_run") and not os.environ.get("QLIB_RESEARCH_STAGE"):
+        _restore_mlflow()
     if mlflow_uri:
         os.environ["MLFLOW_TRACKING_URI"] = str(mlflow_uri)
         if cfg.get("research_run"):
             from qlib.config import C
 
+            exp = C.__dict__["_default_config"]["exp_manager"]["kwargs"]
+            if _pre_research_mlflow is None:
+                _pre_research_mlflow = (exp["uri"], os.environ.get("QLIB_MLFLOW_URI"))
             os.environ["QLIB_MLFLOW_URI"] = str(mlflow_uri)
             # Qlib ignores MLFLOW_TRACKING_URI and resets its defaults on every init().
-            C.__dict__["_default_config"]["exp_manager"]["kwargs"]["uri"] = str(mlflow_uri)
+            exp["uri"] = str(mlflow_uri)
 
     uri = provider_uri if provider_uri is not None else cfg["paths"]["provider_uri"]
     init_kwargs: dict[str, Any] = {"provider_uri": uri, "region": REG_CN}

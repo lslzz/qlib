@@ -46,7 +46,7 @@ def test_three_missed_sessions_still_flags_stale(tmp_path):
     assert retrain and reason.startswith("stale_or_unknown_age")
 
 
-def test_without_calendar_falls_back_to_natural_days(tmp_path, monkeypatch):
+def test_without_calendar_age_is_unknown(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path, None, "2026-12-25")
 
     class _Fixed(online.datetime):
@@ -55,4 +55,5 @@ def test_without_calendar_falls_back_to_natural_days(tmp_path, monkeypatch):
             return cls(2026, 12, 28, 20, 40)
 
     monkeypatch.setattr(online, "datetime", _Fixed)
-    assert online._signal_age_days(cfg) == 3.0
+    assert online._signal_age_days(cfg) is None
+    assert online.need_retrain(cfg) == (False, "unknown_signal_age")

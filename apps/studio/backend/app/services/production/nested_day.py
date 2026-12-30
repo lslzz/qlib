@@ -24,13 +24,10 @@ def _hf_provider(cfg: dict[str, Any] | None = None) -> Path | None:
     candidates = []
     if configured:
         candidates.append(Path(str(configured)))
-    candidates.extend(
-        [
-            Path("/data/ai/qlib/qlib_data/cn_data_1min_latest"),
-            Path("/data/ai/qlib/qlib_data/cn_data_1min"),
-            Path.home() / ".qlib" / "qlib_data" / "cn_data_1min",
-        ]
-    )
+    root = ((cfg or {}).get("paths") or {}).get("qlib_root")
+    if root:
+        candidates.extend(Path(root) / "qlib_data" / n for n in ("cn_data_1min_latest", "cn_data_1min"))
+        candidates.append(Path(root) / ".qlib" / "qlib_data" / "cn_data_1min")
     found: list[tuple[str, Path]] = []
     for p in candidates:
         if p.exists() and any(p.iterdir()) and (p / "calendars").exists():

@@ -36,7 +36,7 @@ class Sender:
 def test_dedupe_recovery_and_retry(tmp_path):
     s = Sender(fail=True)
     kw = dict(target="2026-12-29", stage="online", reason="timeout", send=s)
-    assert alerts.raise_alert(tmp_path, **kw)["delivery"] == "failed"
+    assert alerts.raise_alert(tmp_path, **kw)["delivery"] == "timeout"
     s.fail = False
     assert alerts.raise_alert(tmp_path, **kw)["delivery"] == "sent"
     assert alerts.raise_alert(tmp_path, **kw)["action"] == "suppressed"
@@ -126,7 +126,7 @@ def test_research_lane_releases_core_lock(tmp_path):
 def test_manual_cli_zero_style_failure_is_reported(env):  # noqa: F811
     cfg = env["cfg"]
     rid = pub.current_release_id(cfg)
-    ok = {"online": {"ok": True, "release_id": rid, "asof": FRI}, "eval_error": "boom"}
+    ok = {"started_at": "2000-01-01 00:00:00", "online": {"ok": True, "release_id": rid, "asof": FRI}, "eval_error": "boom"}
     assert jobs.report_result(cfg, "daily", ok, daily=True) == 0
     assert [a["stage"] for a in alerts.active_alerts(env["state"])] == ["daily.eval"]
     assert jobs.report_result(cfg, "daily", {"online": {"ok": False, "error": "x"}}, daily=True) == 3
@@ -150,6 +150,16 @@ def test_cli_daily_exit_reflects_publication(env, monkeypatch):  # noqa: F811
     assert cli.main(["daily"]) == 3
     rid = pub.current_release_id(env["cfg"])
     monkeypatch.setattr(cli, "run_daily", lambda c: {"online": {"ok": True, "release_id": rid, "asof": FRI}})
+    assert cli.main(["daily"]) == 3  # an earlier receipt does not prove this run
+
+    from app.services.production import admission
+    monkeypatch.setattr(admission, "target_session", lambda c, now=None: {"target": FRI, "calendar_source": "t"})
+
+    def publish(c):
+        env["meta"]()
+        return {"online": {"ok": True, "release_id": pub.current_release_id(c), "asof": FRI}}
+
+    monkeypatch.setattr(cli, "run_daily", publish)
     assert cli.main(["daily"]) == 0
 
 
@@ -171,6 +181,7 @@ def test_first_day_after_holiday_and_missing_start(env):  # noqa: F811
     fut = env["provider"] / "calendars/day_future.txt"
     days = [d for d in fut.read_text().split() if d not in ("2026-12-14", "2026-12-15")]
     fut.write_text("\n".join(days))
+    env["meta"]()
     assert _fresh(env, "2026-12-15T21:30")["status"] == "ok"
     rep = _fresh(env, "2026-12-16T21:30")
     assert rep["expected"]["daily_run_day"] == "2026-12-16" and rep["expected"]["floor"] == FRI
@@ -215,3 +226,99 @@ def test_shell_wrappers(tmp_path):
     assert r.returncode == 0 and json.loads(r.stdout)["delivery"] == "skipped" and time.monotonic() - start < 30
     r = subprocess.run([str(SCRIPTS / "alert.sh"), "--resolve", "x"], env=e, capture_output=True, text=True, timeout=60)
     assert json.loads(r.stdout)["action"] == "recovered"
+
+
+def _publish(cfg, asof=FRI):
+    import pandas as pd
+
+    idx = pd.MultiIndex.from_product([pd.to_datetime([asof]), ["SH600000"]], names=["datetime", "instrument"])
+    out = pub.publish_release(cfg, pd.DataFrame({"score": [1.0]}, index=idx), {}, producer="online_update")
+    return {"started_at": ops_state.now_s(), "online": {**out, "ok": True}}
+
+
+def _target(monkeypatch, day=FRI):
+    from app.services.production import admission
+
+    monkeypatch.setattr(admission, "target_session", lambda c, now=None: {"target": day, "calendar_source": "t"})
+
+
+def test_batch_receipt_binds_run_data_and_release(env, monkeypatch):  # noqa: F811
+    cfg = env["cfg"]
+    _target(monkeypatch)
+    with jobs.batch(cfg) as b:
+        res = _publish(cfg)
+        v = jobs.assess_daily(cfg, res)
+        assert v["core_ok"] and v["chain"]["run_id"] == b["run_id"]
+        assert v["chain"]["receipt_data_version"] == b["data_version"]
+        assert jobs.report_result(cfg, "daily", res, daily=True) == 0
+    assert jobs.batch_receipt(cfg, b["run_id"])["core_ok"]
+    assert jobs.batch_receipt(cfg, "other")["publication"] == "unknown"
+    with jobs.batch(cfg):
+        v = jobs.assess_daily(cfg, res)
+    assert v["publication"] == "previous_batch" and not v["core_ok"]
+
+
+def test_superseded_and_future_batches_are_not_success(env, monkeypatch):  # noqa: F811
+    cfg = env["cfg"]
+    _target(monkeypatch)
+    with jobs.batch(cfg) as b:
+        a = _publish(cfg)
+        newer = _publish(cfg)["online"]["release_id"]
+        v = jobs.assess_daily(cfg, a)
+        assert v["publication"] == "superseded" and v["receipt"]["release_id"] == a["online"]["release_id"]
+        assert jobs.report_result(cfg, "daily", a, daily=True) == 3
+    assert not (env["state"] / "ops/results/daily.json").exists()
+    assert pub.current_release_id(cfg) == newer and not jobs.batch_receipt(cfg, b["run_id"])["core_ok"]
+    _target(monkeypatch, "2026-12-10")
+    with jobs.batch(cfg):
+        assert jobs.assess_daily(cfg, _publish(cfg))["failures"][-1][1] == "future_asof"
+
+
+def test_lagged_target_warns_and_blocks_beyond_tolerance(env, monkeypatch):  # noqa: F811
+    cfg = env["cfg"]
+    _target(monkeypatch, "2026-12-14")
+    with jobs.batch(cfg):
+        v = jobs.assess_daily(cfg, _publish(cfg))
+    assert v["core_ok"] and v["failures"][0][1] == "data_lagging"
+    _target(monkeypatch, "2026-12-15")
+    with jobs.batch(cfg):
+        assert jobs.assess_daily(cfg, _publish(cfg))["failures"][-1][1] == "stale_signal"
+
+
+def test_late_task_cannot_overwrite_or_resolve_newer(env):  # noqa: F811
+    cfg = env["cfg"]
+    ops_state.write(env["state"] / "ops/results/daily.json", {"job_run_id": "B", "started_at": "2099-01-01 00:00:00"})
+    jobs.report_result(cfg, "daily", {"started_at": f"{FRI} 20:30:00", "online": {"ok": False}}, daily=True)
+    assert ops_state.read(env["state"] / "ops/results/daily.json")["job_run_id"] == "B"
+    s = Sender()
+    alerts.raise_alert(env["state"], target="2026-12-15", stage="x", reason="r", send=s)
+    assert alerts.resolve(env["state"], "x", send=s, target=FRI)["action"] == "none"
+    assert alerts.resolve(env["state"], "x", send=s, target="2026-12-15")["action"] == "recovered"
+
+
+def test_im_recovery_does_not_close_business_fault(tmp_path):
+    s = Sender(fail=True)
+    for _ in range(3):
+        alerts.raise_alert(tmp_path, target=FRI, stage="online", reason="r", send=s)
+    assert alerts.active_alerts(tmp_path)[0]["count"] == 3
+    s.fail = False
+    alerts.raise_alert(tmp_path, target=FRI, stage="online", reason="r", detail="other text", send=s)
+    assert len(alerts.active_alerts(tmp_path)) == 1
+    assert alerts.resolve(tmp_path, "online", send=s, target=FRI)["action"] == "recovered"
+    counts = ops_state.read(tmp_path / "ops/alerts/delivery_counts.json")
+    assert counts == {"timeout": 3, "sent": 2}
+
+
+def test_freshness_flags_same_day_revision_future_and_weekly(env):  # noqa: F811
+    cfg = env["cfg"]
+    f = env["provider"] / "features/sh600000/volume.day.bin"
+    raw = f.read_bytes()
+    f.write_bytes(raw[:-4] + b"\x00\x00\x80\x3f")
+    names = {c["name"]: c for c in _fresh(env, f"{FRI}T21:30")["checks"]}
+    assert names["signal_data_version"]["severity"] == "fail"
+    cfg["capabilities"] = {"portfolio": {"weekly_replay": {"standalone": True}}}
+    (env["state"] / "last_weekly_replay.json").write_text(json.dumps({"protocol": "weekly_desk_replay_v1"}))
+    names = {c["name"]: c for c in _fresh(env, f"{FRI}T21:30")["checks"]}
+    assert "outdated protocol" in names["weekly_replay"]["detail"]
+    names = {c["name"]: c for c in _fresh(env, "2026-12-10T21:30")["checks"]}
+    assert "future" in names["data_fresh"]["detail"] and "future" in names["signal_matches_data"]["detail"]

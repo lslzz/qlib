@@ -63,9 +63,9 @@ def _hs300_trend(asof: str | None) -> float | None:
         import qlib
         from qlib.constant import REG_CN
         from qlib.data import D
-        from app.core.config import DEFAULT_QLIB_DATA_PATH
+        from app.core.config import qlib_data_path
 
-        qlib.init(provider_uri=DEFAULT_QLIB_DATA_PATH, region=REG_CN)
+        qlib.init(provider_uri=qlib_data_path(), region=REG_CN)
         end = asof or pd.Timestamp.today().strftime("%Y-%m-%d")
         start = (pd.Timestamp(end) - pd.Timedelta(days=120)).strftime("%Y-%m-%d")
         df = D.features(["SH000300"], ["$close"], start_time=start, end_time=end, freq="day")
@@ -104,10 +104,10 @@ def _breadth(asof: str | None) -> float | None:
         import qlib
         from qlib.constant import REG_CN
         from qlib.data import D
-        from app.core.config import DEFAULT_QLIB_DATA_PATH
+        from app.core.config import qlib_data_path
         from app.services.leader_service import _is_a_share
 
-        qlib.init(provider_uri=DEFAULT_QLIB_DATA_PATH, region=REG_CN)
+        qlib.init(provider_uri=qlib_data_path(), region=REG_CN)
         pool = D.list_instruments(D.instruments("csi300"), start_time=asof, end_time=asof, as_list=True)
         pool = [p for p in pool if _is_a_share(p)]
         chg = D.features(pool, ["$change"], start_time=asof, end_time=asof, freq="day")

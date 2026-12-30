@@ -151,6 +151,7 @@ def decision_focus(
         asof=result.get("asof"),
         run_id=result.get("run_id"),
         release_id=result.get("release_id"),
+        provenance=result.get("provenance") or {},
         universe=result.get("universe") or "自选特别关注",
         note=result.get("note") or "",
         market_state=_sub(MarketStateBlock, result.get("market_state") or {}),

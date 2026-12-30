@@ -19,13 +19,14 @@ from app.services.production.fitted_state import FittedStateError
 from app.services.production.publication import (
     current_release_id,
     current_signal_paths,
+    data_version,
     publish_release,
     read_current_meta,
 )
 from app.services.production.train_ensemble import (
     _ensemble_blend_params,
-    average_ensemble,
     combine_ensemble,
+    member_drift,
 )
 
 
@@ -39,11 +40,7 @@ def _sessions_after(cfg: dict[str, Any], asof: str) -> int | None:
 
 
 def _signal_age_days(cfg: dict[str, Any]) -> float | None:
-    """Signal age in trading sessions behind the provider calendar.
-
-    Falls back to natural days only when the provider calendar is unavailable,
-    so a Friday signal on Monday is 1 session old, not 3 days.
-    """
+    """Signal age in trading sessions behind the provider calendar; None when unknown."""
     meta = read_current_meta(cfg)
     if not meta:
         return None
@@ -52,9 +49,7 @@ def _signal_age_days(cfg: dict[str, Any]) -> float | None:
         if not asof:
             return None
         sessions = _sessions_after(cfg, asof)
-        if sessions is not None:
-            return float(sessions)
-        return float((pd.Timestamp(datetime.now().date()) - pd.Timestamp(asof)).days)
+        return None if sessions is None else float(sessions)
     except Exception:
         return None
 
@@ -70,7 +65,9 @@ def need_retrain(cfg: dict[str, Any] | None = None) -> tuple[bool, str]:
         return True, "missing_signal"
     age = _signal_age_days(cfg)
     max_age = float((cfg.get("online") or {}).get("max_signal_age_days", 2))
-    if age is None or age > max_age:
+    if age is None:
+        return False, "unknown_signal_age"
+    if age > max_age:
         return True, f"stale_or_unknown_age:{age}"
     weekday = datetime.now().weekday()
     if weekday == int((cfg.get("online") or {}).get("retrain_weekday", 6)):
@@ -87,7 +84,17 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     import qlib
     from qlib.constant import REG_CN
 
+    from app.services.production import admission
+
     provider = cfg["paths"]["provider_uri"]
+    used_version = data_version(cfg)
+    admitted = None
+    if admission.required(cfg):
+        rep = admission.admit(cfg, held=admission.holdings())
+        admitted = admission.summary(rep)
+        if admitted["status"] == "blocked":
+            reasons = sorted(admitted["blocked"], key=lambda r: (r != "unknown_baseline", r))
+            raise DataBlocked("data_admission_blocked:" + ",".join(reasons[:8]))
     qlib.init(provider_uri=provider, region=REG_CN)
     end = calendar_end(provider)
     model_dir = Path(cfg["paths"]["signal_dir"]) / "models"
@@ -96,9 +103,27 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     pred_map, fitted, pinned_ensemble, built = _predict_live_members(cfg, model_dir, end)
     used = sorted(pred_map)
     norm, ema_span, weights = live_blend(cfg, prev, fitted, pinned_ensemble, used)
-    ens = combine_ensemble(pred_map, weights=weights, norm=norm, ema_span=ema_span)
+    if weights is None and fitted.get("mode") == "legacy_unpinned" and prev.get("models") \
+            and sorted(prev["models"]) != used:
+        raise FittedStateError(f"loaded members {used} differ from live {sorted(prev['models'])}; refuse to re-weight")
+    scope = blend_scope(cfg, end)
+    blend: dict[str, Any] = {}
+    ens = combine_ensemble(pred_map, weights=weights, norm=norm, ema_span=ema_span, diagnostics=blend, scope=scope)
+    _check_coverage(cfg, blend)
+    prev_blend = (prev.get("blend") or {}).get("blend_id")
+    blend["previous_blend_id"] = prev_blend
+    blend["continuous"] = prev_blend == blend["blend_id"] if prev_blend else None
+    from app.services.production.universe import ExecutionScope, scopes
+
     meta = {
         "calendar_end": end,
+        "expected_session": str(end)[:10],
+        "input_data_version": used_version,
+        "data_admission": admitted,
+        "blend": blend,
+        "member_drift": _drift(cfg, pred_map, weights),
+        "execution_scope": ExecutionScope.from_cfg(cfg).describe(),
+        "scope": scopes(cfg),
         "mode": "update_online_pred",
         "models": used,
         "label": cfg["label"],
@@ -118,13 +143,78 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "ensemble_weights": weights,
         "valid_model_metrics": prev.get("valid_model_metrics"),
         "fitted_state": fitted,
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "generated_at": _clock(),
     }
     for k in ("trained_at", "model_data_cutoff", "segments", "time_contract", "candidate_id", "approved_by",
               "approved_at", "gate_report", "extra_feature_ids", "trained_models"):
         if k in prev:
             meta[k] = prev[k]
     return publish_release(cfg, ens, meta, producer="online_update", base=base)
+
+
+def _drift(cfg: dict[str, Any], pred_map: dict[str, pd.DataFrame], weights: dict[str, float] | None,
+           window: int = 20) -> dict[str, Any]:
+    from app.services.production.evaluate import compute_ic_metrics, eligibility
+    from app.services.production.evaluation_contract import _slice, normalize_index, planned_sessions
+    from app.services.production.time_contract import provider_calendar
+
+    out = member_drift(pred_map, weights, window)
+    try:
+        from qlib.data import D
+
+        days = planned_sessions(cfg, provider_calendar(cfg["paths"]["provider_uri"]), lookback_days=window)
+        parts = {n: _slice(normalize_index(pred_map[n]), days[0], days[-1]) for n in out["members"]}
+        E, _ = eligibility(cfg, days, list(parts.values()))
+        codes = sorted(set(E.get_level_values("instrument")))
+        y = normalize_index(D.features(codes, [cfg["label"]["expression"]], start_time=days[0],
+                                       end_time=days[-1]).iloc[:, 0])
+        y = y.reindex(E)
+        for n, x in parts.items():
+            ic = compute_ic_metrics(x[x.index.isin(E)], y)
+            out["members"][n]["rolling_ic"] = {"mean": ic["ic_mean"], "rank_mean": ic["rank_ic_mean"],
+                                               "n_days": ic["n_days"]}
+        out["rolling_ic_window"] = [days[0], days[-1]]
+    except Exception as e:
+        out["rolling_ic_error"] = f"{type(e).__name__}: {e}"
+    out["warnings"] = sorted(f"{n}:{why}" for n, m in out["members"].items() for why, hit in (
+        ("missing", m["missing_rate"] > 0),
+        ("dispersion", m["dispersion_vs_window"] is not None and not 0.5 <= m["dispersion_vs_window"] <= 2),
+        ("negative_rolling_ic", ((m.get("rolling_ic") or {}).get("mean") or 0) < 0)) if hit)
+    return out
+
+
+class DataBlocked(RuntimeError):
+    pass
+
+
+def blend_scope(cfg: dict[str, Any], end: str) -> Any:
+    """The cross-section every member is normalized on."""
+    from app.services.production import admission
+    from app.services.production.universe import ExecutionScope
+
+    scope = ExecutionScope.from_cfg(cfg, tradeable_only=False)
+    why = scope.unknown_on(str(end)[:10])
+    if why and (admission.required(cfg) or (cfg.get("market") or {}).get("require_scope")):
+        raise FittedStateError(f"execution scope {scope.pool} unavailable on {end}: {why}")
+    return None if why else scope
+
+
+def _check_coverage(cfg: dict[str, Any], blend: dict[str, Any]) -> None:
+    if not blend.get("coverage_loss"):
+        blend["coverage_gate"] = "complete"
+        return
+    floor = (cfg.get("ensemble") or {}).get("min_member_coverage")
+    msg = f"{blend['intersection']}/{blend['union']} instruments have every member on {blend['session']}"
+    if floor is None:
+        from app.services.production import ops_state
+
+        state = (cfg.get("paths") or {}).get("state_dir")
+        if state:
+            ops_state.write(Path(state) / "last_blend_diagnostic.json", {**blend, "coverage_gate": "undefined"})
+        raise FittedStateError(f"{msg}; ensemble.min_member_coverage is undefined, diagnostic only")
+    if blend["coverage"] < float(floor):
+        raise FittedStateError(f"{msg}; below ensemble.min_member_coverage {floor}")
+    blend["coverage_gate"] = float(floor)
 
 
 def live_blend(
@@ -179,6 +269,13 @@ def _predict_live_members(
 
     manifest = fs.read_manifest(model_dir)
     if manifest is not None:
+        frozen = manifest.get("extra_feature_exprs") or manifest.get("extra_feature_ids") or {}
+        if frozen:
+            from app.services.production.factor_promote import frozen_feature_problems
+
+            held = frozen_feature_problems(cfg, frozen)
+            if held:
+                raise fs.FittedStateError(f"frozen features are no longer trusted: {', '.join(held)}")
         members = fs.load_members(model_dir, manifest)
         test_start = ((manifest.get("segments") or {}).get("test") or [None])[0] or cfg["segments"]["test_start"]
         dataset = fs.load_fitted_dataset(model_dir, manifest, start=str(test_start), end=end)
@@ -202,6 +299,12 @@ def _predict_live_members(
         # Pre-manifest dir: only safe when inference has no fitted processor state.
         # Pin feature set to live signal meta so dim matches saved models.
         built = build_handler_dataset(cfg, end, align_signal_meta=True)
+        if built.get("extra_feature_exprs"):
+            from app.services.production.factor_promote import frozen_feature_problems
+
+            held = frozen_feature_problems(cfg, built["extra_feature_exprs"])
+            if held:
+                raise fs.FittedStateError(f"frozen features are no longer trusted: {', '.join(held)}")
         dataset = built["dataset"]
         stateful = fs.stateful_infer_processors(dataset.handler)
         if stateful:
@@ -253,12 +356,24 @@ def run_online_step(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         meta = update_online_pred(cfg)
     except Exception as e:
+        age = _signal_age_days(cfg)
+        state = ("data_blocked" if isinstance(e, DataBlocked) else
+                 "model_missing" if isinstance(e, FileNotFoundError) else
+                 "model_invalid" if isinstance(e, (FittedStateError, ValueError)) else "inference_failed")
         return {
             "ok": False,
+            "status": state,
             "error": f"update_failed:{e}",
-            "signal_age_sessions": _signal_age_days(cfg),
+            "signal_age_sessions": age,
+            "signal_age_unknown": age is None,
             "online_decision": decision,
         }
     meta["ok"] = True
     meta["online_decision"] = decision
     return meta
+
+
+def _clock() -> str:
+    from app.services.production.publication import clock
+
+    return clock()

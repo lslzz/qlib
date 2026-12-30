@@ -37,14 +37,17 @@ def _make_provider(root: Path, *, patched: int = PATCHED, drop_last_for: str | N
         factor = np.full(n, 0.5)
         close = raw_close * factor
         volume = rng.uniform(1e5, 2e5, n)
-        amount = 0.1 * close * volume
-        vwap = close * (1 + rng.uniform(0.002, 0.01, n))
+        vwap = close * (1 + rng.uniform(-0.01, 0.01, n))
+        amount = 0.1 * vwap * volume
         change = np.concatenate([[np.nan], close[1:] / close[:-1] - 1])
         if patched:
             amount[-patched:] = close[-patched:] * volume[-patched:]
             vwap[-patched:] = close[-patched:]
             factor[-patched:] = 1.0
         for field, arr in {
+            "open": close,
+            "high": close * 1.02,
+            "low": close * 0.98,
             "close": close,
             "volume": volume,
             "amount": amount,
@@ -102,3 +105,183 @@ def test_read_field_window_pads_outside_bin_span(tmp_path):
     assert list(out[2:5]) == [1.0, 2.0, 3.0]
     assert np.isnan(out[5:]).all()
     assert np.isnan(read_field_window(tmp_path, "SH600009", "close", 0, 2)).all()
+
+
+def _wide(root: Path, n: int = 100):
+    import shutil
+
+    from app.services.production.data_audit import calibrate_contract
+
+    days = _make_provider(root, patched=0)
+    codes = [f"SH6{i:05d}" for i in range(100, 100 + n)]
+    for i, c in enumerate(codes):
+        shutil.copytree(root / "features" / CODES[i % 3].lower(), root / "features" / c.lower())
+    line = lambda cs: "".join(f"{c}\t{days[0]}\t{days[-1]}\n" for c in cs)
+    (root / "instruments/all.txt").write_text(line([*codes, "SH000300"]))
+    for pool in ("csi300", "csi800"):
+        (root / "instruments" / f"{pool}.txt").write_text(line(codes))
+    return days, codes, calibrate_contract(root, start=days[0], end=days[14], source="test")
+
+
+def _edit(root: Path, code: str, field: str, fn) -> None:
+    f = root / "features" / code.lower() / f"{field}.day.bin"
+    x = np.fromfile(f, dtype="<f4")
+    fn(x[1:])
+    x.tofile(f)
+
+
+def _audit(root, contract, **kw):
+    from app.services.production.data_audit import contract_audit
+
+    return contract_audit(root, contract=contract, **{"holdings": (), **kw})
+
+
+def test_contract_audit_passes_clean_and_counts_every_field(tmp_path):
+    days, codes, contract = _wide(tmp_path / "p")
+    rep = _audit(tmp_path / "p", contract, execution=("csi800", lambda c: c != codes[0]))
+    assert rep["status"] == "ok", rep["blocked"] + rep["degraded"]
+    sc = rep["sessions"][0]["scopes"]
+    assert set(sc) == {"all", "csi300", "csi800", "execution", "holdings", "benchmark"}
+    assert sc["csi800"]["fields"]["amount"]["expected"] == 100 and sc["execution"]["expected"] == 99
+    assert _audit(tmp_path / "p", None)["blocked"] == ["unknown_baseline"]
+    assert _audit(tmp_path / "p", contract, holdings=None)["degraded"] == ["holdings_unverified"]
+
+
+def test_whole_field_missing_blocks_even_with_full_close(tmp_path):
+    root = tmp_path / "p"
+    days, codes, contract = _wide(root)
+    for c in codes:
+        _edit(root, c, "amount", lambda x: x.__setitem__(-1, np.nan))
+    rep = _audit(root, contract)
+    f = rep["sessions"][0]["scopes"]["csi800"]["fields"]
+    assert f["close"]["valid"] == 100 and f["amount"]["valid"] == 0 and f["amount"]["unknown"] == 100
+    assert rep["status"] == "blocked" and f"field_all_missing:csi800:amount:{days[-1]}" in rep["blocked"]
+
+
+def test_only_one_instrument_updated_is_rejected(tmp_path):
+    root = tmp_path / "p"
+    days, codes, contract = _wide(root)
+    for c in codes[1:]:
+        _edit(root, c, "close", lambda x: x.__setitem__(-1, np.nan))
+    rep = _audit(root, contract, suspensions={days[-1]: [codes[1]]})
+    close = rep["sessions"][0]["scopes"]["csi800"]["fields"]["close"]
+    assert f"low_coverage:csi800:close:{days[-1]}" in rep["blocked"]
+    assert (close["expected"], close["valid"], close["verified_suspension"]) == (100, 1, 1)
+    assert close["denominator_after_exceptions"] == 99
+
+
+def test_empty_pool_and_stale_membership_block(tmp_path):
+    root = tmp_path / "p"
+    days, codes, contract = _wide(root)
+    (root / "instruments/csi300.txt").write_text("")
+    (root / "instruments/csi800.txt").write_text("".join(f"{c}\t{days[0]}\t{days[-2]}\n" for c in codes))
+    rep = _audit(root, contract)
+    assert "empty_pool:csi300" in rep["blocked"] and f"stale_membership:csi800:{days[-2]}" in rep["blocked"]
+
+
+def test_window_wide_unit_error_cannot_hide_in_its_own_median(tmp_path):
+    root = tmp_path / "p"
+    days, codes, contract = _wide(root)
+    for c in codes:
+        _edit(root, c, "amount", lambda x: x.__imul__(10))
+    rep = _audit(root, contract, days=5)
+    assert {f"amount_unit_break:{d}" for d in days[-5:]} <= set(rep["blocked"])
+    assert rep["anomalies"] and rep["anomalies"][0]["rule"] == "vwap_unit_mismatch"
+
+
+def test_missing_and_future_sessions_and_tampered_contract(tmp_path):
+    import json
+
+    from app.services.production.data_audit import load_contract
+
+    root = tmp_path / "p"
+    days, _, contract = _wide(root, n=10)
+    assert f"future_session:{days[-1]}" in _audit(root, contract, target_session=days[-2])["blocked"]
+    assert "missing_session:2099-01-01" in _audit(root, contract, target_session="2099-01-01")["blocked"]
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps(contract))
+    assert load_contract(path) == json.loads(path.read_text())
+    path.write_text(json.dumps({**contract, "amount_ratio_median": 1.0}))
+    assert load_contract(path) is None
+
+
+def test_impact_table_lists_cells_and_influence(tmp_path):
+    from app.services.production.data_audit import impact_table
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    days = _make_provider(a, patched=2)
+    _make_provider(b, patched=0)
+    t = impact_table(a, b, start=days[0], end=days[-1])
+    assert t["sessions"] == days[-2:] and set(t["fields"]) == {"amount", "factor", "vwap"}
+    assert t["rows"][0]["rebuildable"] and t["feature_influence_until"] == days[-1]
+    assert t["influence_sessions_beyond_calendar"] == 60 + 10 + 5
+
+
+def test_audit_cli_modes_stay_read_only(tmp_path, monkeypatch):
+    import importlib.util
+    import json
+    import sys
+
+    root = tmp_path / "p"
+    days, codes, _ = _wide(root, n=20)
+    before = _snapshot(root)
+    spec = importlib.util.spec_from_file_location(
+        "audit_cli", Path(__file__).resolve().parents[2] / "scripts" / "audit_cn_data_contract.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    def run(*argv):
+        monkeypatch.setattr(sys, "argv", ["audit", "--provider", str(root), *argv])
+        return cli.main()
+
+    contract, rep, imp = (tmp_path / f"{n}.json" for n in ("c", "r", "i"))
+    assert run("--calibrate", days[0], days[14], "--out", str(contract)) == 0
+    assert run("--contract", str(contract), "--days", "2", "--holdings-verified", "--out", str(rep)) == 0
+    body = json.loads(rep.read_text())
+    assert body["status"] == "ok" and body["data_version"].startswith("dv1-")
+    assert run("--contract", str(tmp_path / "none.json"), "--out", str(rep)) == 2
+    assert run("--impact-against", str(root), "--since", days[0], "--out", str(imp)) == 0
+    body = json.loads(imp.read_text())
+    assert body["new_version"] == body["old_version"] and not body["rows"]
+    assert run("--contract", str(contract), "--out", str(root / "x.json")) == 1
+    assert _snapshot(root) == before
+
+
+def test_admission_cache_is_bound_to_content_and_rechecks_future(tmp_path):
+    import json
+    from datetime import datetime
+
+    from app.services.production import admission
+
+    root, state = tmp_path / "p", tmp_path / "state"
+    state.mkdir()
+    days, codes, contract = _wide(root, n=20)
+    cal = tmp_path / "cal.txt"
+    cal.write_text("\n".join([*days, "2099-01-01"]))
+    cpath = tmp_path / "c.json"
+    cpath.write_text(json.dumps(contract))
+    cfg = {"paths": {"provider_uri": str(root), "state_dir": str(state)},
+           "market": {"instruments": "csi300", "execution_instruments": "csi800"},
+           "data": {"contract": str(cpath), "admission_days": 1, "exchange_calendar": str(cal)}}
+    early = admission.admit(cfg, now=datetime.fromisoformat(f"{days[-1]} 10:00"), held=[])
+    assert f"future_session:{days[-1]}" in early["blocked"]
+    late = admission.admit(cfg, now=datetime.fromisoformat(f"{days[-1]} 17:00"), held=[])
+    assert late["status"] == "ok" and late["key"] == early["key"]
+    for c in codes:
+        _edit(root, c, "amount", lambda x: x.__setitem__(-1, np.nan))
+    changed = admission.admit(cfg, now=datetime.fromisoformat(f"{days[-1]} 17:00"), held=[])
+    assert changed["status"] == "blocked" and changed["data_version"] != late["data_version"]
+
+
+def test_holdings_lookup_never_creates_a_database(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db import database
+    from app.services.production import admission
+
+    db = tmp_path / "none.db"
+    engine = create_engine(f"sqlite:///{db}")
+    monkeypatch.setattr(database, "engine", engine)
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine))
+    assert admission.holdings() is None and not db.exists()

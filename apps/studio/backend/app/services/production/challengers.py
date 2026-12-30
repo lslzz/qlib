@@ -109,8 +109,9 @@ def run_signal_challengers(
             promote_ok, reason = g["promote"], g["reason"]
             ic = _ic_mean(ev)
             row.update({"eval": ev, "champion_eval": short.get("champion"), "promote": promote_ok,
-                        "gate_reason": reason, "ic": ic, "criteria": g.get("criteria"),
-                        "comparison": {k: short.get(k) for k in ("status", "range", "coverage")}})
+                        "gate_reason": reason, "ic": ic, "criteria": g.get("criteria"), "identity": g.get("identity"),
+                        "comparison": {k: short.get(k) for k in ("status", "range", "coverage", "sessions",
+                                                                 "topk_paired")}})
             n_compared += 1
             if promote_ok and ic is not None:
                 ranked.append((name, float(ic), pred, ev, reason))
@@ -119,6 +120,7 @@ def run_signal_challengers(
         out["candidates"][name] = row
 
     out["n_compared"] = n_compared
+    out["attempts"] = sorted(k for k, r in out["candidates"].items() if "gate_reason" in r and not r.get("stale"))
     if promote and ranked and n_compared == 1 and ranked[0][0] == "rolling_online":
         out.update(decision="research_only", research_winner="rolling_online",
                    gate_reason="rolling_online_is_research_candidate")

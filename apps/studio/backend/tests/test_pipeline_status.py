@@ -95,3 +95,86 @@ def test_prewarm_status_hides_details(cfg):
     pw = _view(cfg)["prewarm"]
     assert pw["ok"] is False and pw["release_id"] == "r"
     assert pw["pages"][0]["reason"] == "failed" and "secret" not in json.dumps(pw)
+
+
+def _publish(cfg, day="2026-12-29"):
+    idx = pd.MultiIndex.from_tuples([(pd.Timestamp(day), "SH600000")], names=["datetime", "instrument"])
+    return pub.publish_release(cfg, pd.DataFrame({"score": [1.0]}, index=idx), {"ensemble_weights": {"m": 1.0}},
+                               producer="t")["release_id"]
+
+
+def test_empty_panel_names_every_gap(cfg):
+    v = _view(cfg)
+    assert v["champion"]["state"] == "none" and v["candidate"]["state"] == "no_active"
+    assert [m["key"] for m in v["candidate"]["configured"]["missing"]][0] == "min_forward_days"
+    assert v["candidate"]["configured"]["missing"][0]["unit"] == "mature_sessions"
+    assert v["weekly"]["state"] == "not_scheduled" and v["snapshot"]["state"] == "missing"
+    assert {"unknown_calendar", "data_missing"} <= set(v["chain"]["issues"])
+    json.dumps(v)
+
+
+def test_chain_flags_revisions_future_dates_and_late_runs(cfg):
+    rid = _publish(cfg)
+    upd = Path(cfg["paths"]["qlib_root"]) / ".qlib/update_state/data_update_status.json"
+    ops_state.write(upd, {"status": "ok", "calendar_end": "2026-12-29", "data_version": "v2"})
+    ops_state.write(_st(cfg) / "ops/results/daily.json", {
+        "core_ok": False, "publication": "previous_batch", "job_run_id": "b", "at": "2026-12-29 20:00:00",
+        "receipt": {"release_id": rid, "job_run_id": "a"}})
+    ops_state.write(_st(cfg) / "ops/results/daily.late.json", {"job_run_id": "z", "at": "2026-12-29 20:30:00"})
+    v = _view(cfg)
+    assert v["daily"]["state"] == "previous_batch"
+    assert {"receipt_of_other_run", "late_run_superseded"} <= set(v["chain"]["issues"])
+    rel = pub.open_current(cfg)
+    chain = ps._chain(cfg, {"calendar_end": "2026-12-29", "data_version": "v2"},
+                      {"asof": "2026-12-29", "data_version": "v1", "release_id": rel.release_id}, None, None, None, NOW)
+    assert "same_day_revision" in chain["issues"]
+    ops_state.write(upd, {"status": "ok", "calendar_end": "2026-12-30"})
+    assert "future_data" in _view(cfg)["chain"]["issues"]
+    assert v["champion"]["state"] == "genesis_unverified" and v["champion"]["scores_release_id"] == rid
+    _publish(cfg)
+    assert _view(cfg)["champion"]["scores_release_id"] == rid
+
+
+def test_weekly_and_prewarm_states(cfg):
+    rid = _publish(cfg)
+    cfg["capabilities"] = {"portfolio": {"weekly_replay": {"standalone": True}}}
+    assert _view(cfg)["weekly"]["state"] == "missing"
+    f = _st(cfg) / "last_weekly_replay.json"
+    ops_state.write(f, {"protocol": "weekly_desk_replay_v1", "ok": True})
+    assert _view(cfg)["weekly"]["state"] == "outdated_protocol"
+    from app.services.production.weekly_replay import PROTOCOL
+
+    ops_state.write(f, {"protocol": PROTOCOL, "ok": True, "run_id": "r", "signal": {"release_id": rid,
+                                                                                   "forward_dates": 0},
+                        "runs": {"dynamic": {"end": "2026-12-25", "n_weeks": 10, "n_rebalances": 11}}})
+    ops_state.write(_st(cfg) / "last_portfolio.json", {"enhanced_indexing": {"ok": False,
+                                                                             "blocked_reason": "benchmark_weights"}})
+    wk = _view(cfg)["weekly"]
+    assert wk["state"] == "ok" and wk["report"]["forward_dates"] == 0 and wk["report"]["n_weeks"] == 10
+    assert wk["portfolio"]["enhanced_indexing"]["status"] == "blocked"
+    ops_state.write(_st(cfg) / "ops/prewarm.json", {"ok": True, "release_id": rid, "finished_at": "2026-12-29 20:00:00",
+                                                    "pages": [{"page": "a", "release_id": rid},
+                                                              {"page": "b", "release_id": "x"}]})
+    pw = _view(cfg)["prewarm"]
+    assert pw["expired"] and pw["mixed_versions"] and pw["current"]
+    f.write_text("{")
+    assert _view(cfg)["weekly"]["state"] == "unreadable"
+
+
+def test_candidate_progress_comes_from_frozen_terms(tmp_path, monkeypatch):
+    from test_candidate_lifecycle import World
+
+    from app.services.production import candidates as cand
+
+    w = World(tmp_path, monkeypatch)
+    cid = w.stage()
+    cand.submit(w.cfg, cid)
+    w.run(3)
+    c = ps.pipeline_status(w.cfg, now=NOW, live_scopes=lambda: [])["candidate"]
+    a = c["active"]
+    assert c["state"] == "shadow" and a["forward_days"] == 3 and a["required_forward_days"] == 15
+    assert a["required_weeks"] == 2 and a["earliest_maturity"] and a["frozen_terms"]["ready"]
+    w.run(17)
+    c = ps.pipeline_status(w.cfg, now=NOW, live_scopes=lambda: [])["candidate"]
+    assert c["state"] == "awaiting_approval" and c["active"]["next_step"] == "manual_approval"
+    assert c["active"]["complete_weeks"] == 3

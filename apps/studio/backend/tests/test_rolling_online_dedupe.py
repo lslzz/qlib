@@ -119,6 +119,10 @@ def test_repeat_inference_and_restore_stay_in_research_dir(cfg, monkeypatch):
                                      names=["datetime", "instrument"])
     m = OnlineManager([])
     m.studio_time_contract = ro._manager_contract_id(cfg)
+    m.studio_identity = ro._rolling_identity(cfg, ro._build_rolling_task(cfg, CAL[-1]))
+    ro._stamp_history(cfg, m)
+    monkeypatch.setattr(ro, "_recorders", lambda mgr: [
+        {"experiment": "e", "recorder": "r", "status": "FINISHED", "segments": {"test": ["2025-12-30", "2025-12-31"]}}])
     m.signals = pd.Series([0.1, 0.2], index=idx)
     m.marker = 1
     ro._save_manager(m, ro._manager_path(cfg))
@@ -153,3 +157,125 @@ def test_daily_online_ignores_rolling(monkeypatch):
     monkeypatch.setattr(online, "_signal_age_days", lambda c: None)
     out = online.run_online_step({"online": {"prefer_rolling_online": True}})
     assert out["ok"] is False and out["online_decision"]["rolling_error"] == "rolling_isolated"
+
+
+def _market(root: Path, days: list[str], codes: list[str]) -> None:
+    import numpy as np
+
+    rng = np.random.default_rng(5)
+    (root / "calendars").mkdir(parents=True)
+    (root / "instruments").mkdir()
+    (root / "calendars" / "day_future.txt").write_text("\n".join(days) + "\n")
+    for pool in ("all", "csi300"):
+        (root / "instruments" / f"{pool}.txt").write_text("".join(f"{c}\t{days[0]}\t{days[-1]}\n" for c in codes))
+    n = len(days)
+    for c in codes:
+        ret = rng.normal(0, 0.01, n)
+        close = 10 * np.cumprod(1 + ret)
+        vol = 1e6 * np.exp(rng.normal(0, 0.2, n))
+        d = root / "features" / c.lower()
+        d.mkdir(parents=True)
+        for k, v in {"close": close, "open": close * 0.999, "high": close * 1.01, "low": close * 0.99,
+                     "vwap": close, "factor": np.ones(n), "volume": vol, "amount": vol * close * 0.1,
+                     "change": ret}.items():
+            np.concatenate([[0.0], v]).astype("<f4").tofile(d / f"{k}.day.bin")
+
+
+def _live_state(cfg) -> dict[str, bytes]:
+    sig = Path(cfg["paths"]["signal_dir"])
+    return {str(f.relative_to(sig)): f.read_bytes() for f in sig.rglob("*") if f.is_file()}
+
+
+def test_incremental_resume_matches_a_full_run_and_refuses_changed_inputs(tmp_path, monkeypatch):
+    import copy
+
+    import numpy as np
+
+    from app.services.production import factor_promote
+    from app.services.production import publication as pub
+
+    monkeypatch.setattr(factor_promote, "load_extra_features", lambda c, names=None: [])
+    monkeypatch.setenv("STUDIO_QLIB_KERNELS", "1")
+    import os
+
+    from qlib.config import C
+
+    exp = C.__dict__["_default_config"]["exp_manager"]["kwargs"]
+    monkeypatch.setitem(exp, "uri", exp["uri"])
+    for k in ("MLFLOW_TRACKING_URI", "QLIB_MLFLOW_URI"):
+        monkeypatch.setenv(k, os.environ.get(k, exp["uri"]))
+    days = [d for d in pd.bdate_range("2025-01-06", periods=200).strftime("%Y-%m-%d") if d != "2025-05-01"]
+    codes = [f"SH6000{i:02d}" for i in range(6)]
+    prov = tmp_path / "cn"
+    _market(prov, days, codes)
+
+    def conf(name: str) -> dict:
+        base = tmp_path / name
+        paths = {k: str(base / k) for k in ("signal_dir", "state_dir", "report_dir")}
+        for v in paths.values():
+            Path(v).mkdir(parents=True)
+        return {"paths": {**paths, "provider_uri": str(prov), "mlflow_uri": f"file:{base / 'mlruns'}"},
+                "research_run": {"run_id": name}, "label": {"expression": RET5, "name": "RET5"},
+                "market": {"instruments": "csi300"},
+                "segments": {"train": [days[60], days[110]], "valid": [days[111], days[140]],
+                             "test_start": days[141]},
+                "capabilities": {"rolling_online": {"rolling_step": 10, "model": {
+                    "class": "LinearModel", "module_path": "qlib.contrib.model.linear",
+                    "kwargs": {"estimator": "ridge", "alpha": 1.0}}}}}
+
+    def upto(n: int) -> None:
+        (prov / "calendars" / "day.txt").write_text("\n".join(days[:n]) + "\n")
+
+    inc = conf("inc")
+    upto(160)
+    sig = Path(inc["paths"]["signal_dir"])
+    (sig / "models").mkdir()
+    (sig / "models" / "m.pkl").write_bytes(b"live")
+    idx = pd.MultiIndex.from_product([pd.to_datetime([days[159]]), codes], names=["datetime", "instrument"])
+    pub.publish_release(inc, pd.DataFrame({"score": 0.1}, index=idx), {}, producer="t")
+    live = _live_state(inc)
+
+    first = ro.run_rolling_online(inc, mode="first")
+    assert first["ok"], first
+    upto(175)
+    again = ro.run_rolling_online(inc)
+    assert again["ok"] and again["n_tasks"] > first["n_tasks"], again
+    resumed = pd.read_pickle(ro.signal_path(inc))
+    assert not resumed.index.has_duplicates
+    assert str(resumed.index.get_level_values("datetime").max().date()) == days[174]
+    assert ro.run_rolling_online(inc)["ok"]
+    pd.testing.assert_frame_equal(pd.read_pickle(ro.signal_path(inc)), resumed)
+
+    full = conf("full")
+    assert ro.run_rolling_online(full, mode="first")["ok"]
+    whole = pd.read_pickle(ro.signal_path(full))
+    pd.testing.assert_frame_equal(resumed, whole, check_exact=False, rtol=1e-4, atol=1e-5)
+
+    rows = json.loads((ro.research_dir(inc) / "recorders.json").read_text())["tasks"]
+    for r in rows:
+        s = {k: [days.index(x) for x in v] for k, v in r["segments"].items()}
+        assert s["train"][1] + 5 < s["valid"][0] and s["valid"][1] + 5 < s["test"][0]
+    assert ro._task_problem(inc, [rows[0], *rows[2:]], resumed).startswith("task_gap")
+    assert ro._task_problem(inc, [], resumed) == "no_tasks"
+
+    other = copy.deepcopy(inc)
+    other["capabilities"]["rolling_online"]["rolling_step"] = 20
+    assert "identity_mismatch:rolling_step" in ro.run_rolling_online(other)["error"]
+
+    from qlib.workflow.online.manager import OnlineManager
+
+    saved = ro._manager_path(inc).read_bytes()
+    with monkeypatch.context() as p:
+        p.setattr(OnlineManager, "routine", lambda self: (_ for _ in ()).throw(RuntimeError("interrupted")))
+        with pytest.raises(RuntimeError, match="interrupted"):
+            ro.run_rolling_online(inc)
+    assert ro._manager_path(inc).read_bytes() == saved
+
+    f = prov / "features" / codes[0].lower() / "close.day.bin"
+    v = np.fromfile(f, "<f4")
+    v[100] *= 1.01
+    v.tofile(f)
+    assert "identity_mismatch:data_version" in ro.run_rolling_online(inc)["error"]
+    assert ro._manager_path(inc).read_bytes() == saved
+    pd.testing.assert_frame_equal(pd.read_pickle(ro.signal_path(inc)), resumed)
+    assert _live_state(inc) == live

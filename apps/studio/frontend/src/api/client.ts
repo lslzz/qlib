@@ -33,6 +33,7 @@ import type {
   PipelineOperations,
   PortfolioConfig,
   PortfolioDashboardResponse,
+  PortfolioDecisionEvent,
   UniverseRankingsResponse,
   StockSearchResponse,
   WatchlistItem,
@@ -391,6 +392,10 @@ export async function executePortfolioRebalance(payload: {
   trade_date?: string;
   signal_asof?: string | null;
   release_id?: string;
+  plan_id?: string;
+  scores_release_id?: string;
+  review_deadline?: string;
+  account_version?: string;
   source: "manual" | "simulated";
   idempotency_key: string;
 }): Promise<ExecuteResult> {
@@ -422,8 +427,16 @@ export async function recordPortfolioSnapshot(): Promise<{
   snap_date: string;
   total_equity: number;
   position_count: number;
+  revision?: number;
+  unchanged?: boolean;
+  stale_marks?: Record<string, string>;
+  benchmark_status?: string;
 }> {
   return request(`${BASE}/portfolio/snapshot`, { method: "POST" });
+}
+
+export async function fetchPortfolioDecisions(limit = 20): Promise<{ items: PortfolioDecisionEvent[] }> {
+  return request(`${BASE}/portfolio/decisions?limit=${limit}`);
 }
 
 // Phase 5: RD-Agent API

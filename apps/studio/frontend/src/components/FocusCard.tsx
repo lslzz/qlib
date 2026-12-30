@@ -1,6 +1,35 @@
 import type { AccountIntent, EventBlock, FocusItem, StrategyRank } from "../types/api";
 import ConstraintBanner from "./ConstraintBanner";
-import { priceSourceLabel } from "./EvidenceInfo";
+import { blockLabel, priceSourceLabel } from "./EvidenceInfo";
+
+const CALIBRATION_REASON: Record<string, string> = {
+  insufficient_samples: "同版本样本不足",
+  insufficient_dates: "独立日期不足",
+  insufficient_bucket: "邻近概率桶样本不足",
+  no_input: "缺少输入",
+};
+
+const EXCLUDED_LABEL: Record<string, string> = {
+  legacy_percentile: "旧分位倒推",
+  no_events: "旧日志无事件",
+  wrong_event: "事件不符",
+  diagnostic_record: "诊断记录",
+  time_unknown: "时间未知",
+  other_version: "其他版本",
+  incomplete_record: "记录不完整",
+  late: "迟到",
+  wrong_target: "目标日不符",
+  duplicate: "重复",
+  immature: "未成熟",
+  outcome_not_yet_known: "结果尚不可得",
+  invalid_outcome: "结果无效",
+};
+
+function excludedText(excluded?: Record<string, number>): string {
+  return Object.entries(excluded || {})
+    .map(([k, n]) => `${EXCLUDED_LABEL[k] || k} ${n}`)
+    .join("、");
+}
 
 function pct(v: number | null | undefined, digits = 2): string {
   if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -53,7 +82,9 @@ function EventTile({ event, fallback }: { event?: EventBlock; fallback: string }
     );
   }
   const rank = event.kind === "cross_section_rank";
-  const calibrated = event.calibrated_p_up != null;
+  const calibrated = event.calibration_status === "calibrated" && event.calibrated_p_up != null;
+  const excluded = excludedText(event.excluded);
+  const shown = event.p_up;
   return (
     <div
       className="bg-surface-container-low rounded p-2 space-y-0.5"
@@ -74,7 +105,7 @@ function EventTile({ event, fallback }: { event?: EventBlock; fallback: string }
             {event.asof || "—"} · {event.model_version || "模型未标注"}
           </div>
         </>
-      ) : event.p_up == null ? (
+      ) : shown == null ? (
         <>
           <div className="text-sm text-on-surface-variant">{event.direction_label}</div>
           <div className="text-[10px] text-on-surface-variant">{event.headline}</div>
@@ -83,15 +114,27 @@ function EventTile({ event, fallback }: { event?: EventBlock; fallback: string }
         <>
           <div className="flex items-baseline gap-1.5">
             <span className={`font-label-mono tabular-nums ${directionTone(event.direction)}`}>
-              {prob(event.p_up)}
+              {prob(shown)}
             </span>
             <span className={`text-[11px] ${directionTone(event.direction)}`}>{event.direction_label}</span>
           </div>
-          <div className="text-[10px] text-on-surface-variant">
-            原始 {prob(event.raw_p_up)} ·{" "}
+          <div className={`text-[10px] ${calibrated ? "text-on-surface-variant" : "text-tertiary"}`}>
             {calibrated
-              ? `校准 ${prob(event.calibrated_p_up)}（${event.n_samples} 样本/${event.n_dates} 日）`
-              : "未校准"}
+              ? `已校准 · 原始估算 ${prob(event.raw_p_up)}`
+              : `原始估算 · 未校准：${CALIBRATION_REASON[event.calibration_reason || ""] || event.calibration_reason || "样本不足"}`}
+          </div>
+          <div
+            className="text-[10px] text-on-surface-variant"
+            title={[event.training_cutoff && `训练截止 ${event.training_cutoff}`, excluded && `排除：${excluded}`]
+              .filter(Boolean)
+              .join(" · ")}
+          >
+            同版本样本 {event.admitted_samples ?? 0} 条 / {event.admitted_dates ?? 0} 日
+            {event.sample_scope === "watchlist_and_leaders" ? " · 仅自选与龙头" : ""}
+          </div>
+          {excluded && <div className="text-[10px] text-on-surface-variant">已排除：{excluded}</div>}
+          <div className="text-[10px] font-label-mono text-on-surface-variant">
+            目标日 {event.target_session || "未知"}
           </div>
           <div className="text-[10px] font-label-mono text-on-surface-variant break-all">
             {event.asof || "—"} · {event.calibration_version || event.engine_version}
@@ -125,7 +168,9 @@ function IntentRow({ intent }: { intent: AccountIntent }) {
           : intent.label}
       </span>
       {intent.held_shares > 0 && <span className="text-on-surface-variant">持有 {intent.held_shares} 股</span>}
-      {intent.action && !intent.executable && <span className="text-tertiary">价格仅供参考</span>}
+      {intent.action && !intent.executable && (
+        <span className="text-tertiary">不可模拟成交：{intent.blocked_note || blockLabel(intent.blocked) || "价格仅供参考"}</span>
+      )}
       <span className="text-on-surface-variant">{intent.reason}</span>
     </div>
   );
@@ -213,18 +258,20 @@ export default function FocusCard({
 
       <div className={`grid gap-2 text-sm ${compact ? "grid-cols-2" : "grid-cols-2 md:grid-cols-4"}`}>
         <div className="bg-surface-container-low rounded p-2">
-          <div className="text-[11px] text-on-surface-variant">执行台排名</div>
+          <div className="text-[11px] text-on-surface-variant">{item.strategy.pool || "执行台排名"}</div>
           <div className="font-label-mono tabular-nums text-primary" title={item.strategy.pool}>
             {strategyText(item.strategy)}
           </div>
-          {item.strategy.percentile != null && (
-            <div className="text-[10px] text-on-surface-variant font-label-mono">
-              分位 {item.strategy.percentile.toFixed(0)}% · {item.strategy.asof}
-            </div>
+          <div className="text-[10px] text-on-surface-variant font-label-mono">
+            {item.strategy.percentile != null ? `分位 ${item.strategy.percentile.toFixed(0)}% · ` : ""}
+            分数日 {item.strategy.asof || "—"}
+          </div>
+          {item.strategy.reference_only !== false && item.strategy.status === "ranked" && (
+            <div className="text-[10px] text-tertiary">非正式信号，仅作参考</div>
           )}
         </div>
         <div className="bg-surface-container-low rounded p-2">
-          <div className="text-[11px] text-on-surface-variant">Qlib 原始分</div>
+          <div className="text-[11px] text-on-surface-variant">研究分数（Qlib 原始分）</div>
           <div className="font-label-mono tabular-nums">{item.model_score ?? "无"}</div>
         </div>
         {!compact && (

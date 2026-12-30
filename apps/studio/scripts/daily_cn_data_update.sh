@@ -9,7 +9,7 @@
 #   daily_cn_data_update.sh --skip-qrun
 #   daily_cn_data_update.sh --skip-challenger  # evolve without full retrain
 #   daily_cn_data_update.sh --retry-release    # off-peak retry: install a new release only
-#   daily_cn_data_update.sh --allow-sina-patch # opt-in interim patch (vwap estimated, amount NaN)
+#   daily_cn_data_update.sh --allow-sina-patch # stage an interim patch for inspection only
 #
 # Release download is resumable; the tarball is validated + audited out-of-place before
 # an atomic swap. Freshness status: $STATE_DIR/data_update_status.json.
@@ -192,6 +192,31 @@ RELEASE_ERROR=""
 CAL_END=""
 [[ -f "$CN_DATA/calendars/day.txt" ]] && CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
 
+INSTALLER="$SCRIPTS/cn_data_release_install.py"
+# The sealed provider records its own tag; finish bookkeeping a crashed run left behind.
+RECON="$("$VENV/bin/python" - "$CN_DATA" <<'PY'
+import json, os, sys
+from pathlib import Path
+tree = Path(os.path.realpath(sys.argv[1]))
+man = tree.with_name(tree.name + ".manifest.json")
+if tree.parent.name.endswith(".versions") and man.is_file():
+    m = json.loads(man.read_text(encoding="utf-8"))
+    src = m.get("source") or {}
+    print(m["data_version"], src.get("tag") or "-", m["calendar"]["end"] or "-", src.get("archive_sha256") or "-")
+else:
+    print("- - - -")
+PY
+)"
+read -r DATA_VERSION SEALED_TAG SEALED_END SEALED_SHA <<< "$RECON"
+if [[ "$SEALED_TAG" != "-" && "$SEALED_TAG" != "$PREV" ]]; then
+  log "recovering interrupted install: provider is sealed as $SEALED_TAG, state says ${PREV:-none}"
+  patch_yaml_end "$QRUN_YAML" "$SEALED_END"
+  patch_yaml_end "$STUDIO_YAML" "$SEALED_END"
+  echo "$SEALED_END" > "$STATE_DIR/last_release_calendar_end"
+  echo "$SEALED_TAG" > "$STATE_FILE.tmp.$$" && mv "$STATE_FILE.tmp.$$" "$STATE_FILE"
+  PREV="$SEALED_TAG"
+fi
+
 if [[ "$SKIP_GITHUB" -eq 1 ]]; then
   log "skip GitHub full release (--skip-github); calendar_end=$CAL_END"
 else
@@ -229,9 +254,20 @@ else:
     raise SystemExit("qlib_bin.tar.gz not found in release assets")
 PY
 )"
+    DIGEST="$("$VENV/bin/python" - "$REL_JSON" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(next((str(a.get("digest") or "") for a in d.get("assets", []) if a.get("name") == "qlib_bin.tar.gz"), "").removeprefix("sha256:"))
+PY
+)"
     log "latest tag=$TAG"
+    REVISED=0
+    if [[ "$PREV" == "$TAG" && -n "$DIGEST" && "$SEALED_SHA" != "-" && "$DIGEST" != "$SEALED_SHA" ]]; then
+      REVISED=1
+      log "release $TAG was revised upstream ($SEALED_SHA -> $DIGEST)"
+    fi
 
-    if [[ "$FORCE" -eq 0 && "$PREV" == "$TAG" ]]; then
+    if [[ "$FORCE" -eq 0 && "$REVISED" -eq 0 && "$PREV" == "$TAG" ]]; then
       log "Already on tag=$TAG (calendar_end=$CAL_END); skip download, continue patch/evolve"
     else
       TAR="$WORKDIR/qlib_bin_${TAG}.tar.gz"
@@ -254,7 +290,7 @@ PY
         INSTALL_RC=0
         INSTALL_OUT="$("$VENV/bin/python" "$QLIB_ROOT/apps/studio/scripts/cn_data_release_install.py" install \
           --tar "$TAR" --cn-data "$CN_DATA" --keep "$KEEP_BACKUPS" \
-          --min-codes "${QLIB_RELEASE_MIN_CODES:-1000}" "${MIN_END_ARGS[@]}")" || INSTALL_RC=$?
+          --min-codes "${QLIB_RELEASE_MIN_CODES:-1000}" --tag "$TAG" --sha256 "$DIGEST" "${MIN_END_ARGS[@]}")" || INSTALL_RC=$?
         log "install rc=$INSTALL_RC $INSTALL_OUT"
         if [[ "$INSTALL_RC" -ne 0 ]]; then
           RELEASE_ERROR="release_rejected:$TAG"
@@ -264,8 +300,9 @@ PY
           DATA_UPDATED=1
           patch_yaml_end "$QRUN_YAML" "$CAL_END"
           patch_yaml_end "$STUDIO_YAML" "$CAL_END"
-          echo "$TAG" > "$STATE_FILE"
+          DATA_VERSION="$("$VENV/bin/python" -c 'import json,sys; print(json.loads(sys.argv[1])["data_version"])' "$INSTALL_OUT")"
           echo "$CAL_END" > "$STATE_DIR/last_release_calendar_end"
+          echo "$TAG" > "$STATE_FILE.tmp.$$" && mv "$STATE_FILE.tmp.$$" "$STATE_FILE"
           rm -f "$STATE_DIR/last_intraday_patch"
           log "state updated: tag=$TAG"
           find "$WORKDIR" -maxdepth 1 -name 'qlib_bin_*.tar.gz' ! -name "qlib_bin_${TAG}.tar.gz" -delete 2>/dev/null || true
@@ -283,84 +320,28 @@ fi
 # Interim patch when official release lags (weekdays). Catch up day-by-day up to yesterday
 # (avoid patching an incomplete session before close).
 TODAY="$(date '+%Y-%m-%d')"
-DOW="$(date '+%u')"  # 1=Mon .. 5=Fri
 # Releases normally trail by one session; only a lag beyond that is "stale".
-read -r PATCH_UNTIL LAG_FLOOR CAL_SOURCE < <("$VENV/bin/python" - "$CN_DATA/calendars/day_future.txt" <<'PY'
-import sys
-from datetime import datetime, timedelta
-from pathlib import Path
-now = datetime.now()
-upto = now.date() if now.hour >= 16 else now.date() - timedelta(days=1)
-cal = Path(sys.argv[1])
-days = cal.read_text().split() if cal.is_file() else []
-if days and days[-1] >= now.date().isoformat():
-    past = [d for d in days if d <= upto.isoformat()]
-    print(past[-1], past[-2], "calendar")
-else:
-    def back(d):
-        while d.weekday() >= 5:
-            d -= timedelta(days=1)
-        return d
-    t = back(upto)
-    print(t, back(t - timedelta(days=1)), "weekdays")
+read -r PATCH_UNTIL LAG_FLOOR CAL_SOURCE SESSION PROVIDER_MATCH < <(cd "$QLIB_ROOT/apps/studio" && PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}" \
+  "$VENV/bin/python" - "$CN_DATA" <<'PY'
+import os, sys
+from datetime import datetime
+from app.services.production.admission import target_session
+from app.services.production.config import load_pipeline_config
+cfg = load_pipeline_config()
+same = os.path.realpath(cfg["paths"]["provider_uri"]) == os.path.realpath(sys.argv[1])
+cfg["paths"]["provider_uri"] = sys.argv[1]
+now = os.environ.get("QLIB_UPDATE_NOW")
+t = target_session(cfg, datetime.fromisoformat(now) if now else None)
+print(t["target"] or "-", t.get("previous") or "-", t["calendar_source"] if t["target"] else "unknown",
+      int(bool(t.get("is_session"))), int(same))
 PY
 )
-if [[ "$CAL_SOURCE" != "calendar" ]]; then
-  log "WARN: no future trading calendar; falling back to weekdays"
+if [[ "$PROVIDER_MATCH" != "1" ]]; then
+  set_status status=unknown reason=provider_mismatch calendar_end="$CAL_END" data_version="$DATA_VERSION"
+  alert data.provider provider_mismatch "$TODAY" "流水线配置的行情目录与日更目录不一致，停止更新信号"
+  log "==== failed (provider mismatch) ===="
+  exit 5
 fi
-if [[ "$DOW" -le 5 && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" && "$ALLOW_SINA" -eq 0 ]]; then
-  if [[ "$CAL_END" < "$LAG_FLOOR" ]]; then
-    set_status status=stale reason="${RELEASE_ERROR:-release_lag}" calendar_end="$CAL_END" expected="$PATCH_UNTIL" tag="$(cat "$STATE_FILE" 2>/dev/null || true)"
-    alert data.stale "${RELEASE_ERROR:-release_lag}" "$PATCH_UNTIL" \
-      "数据停更：calendar_end=$CAL_END，期望 $PATCH_UNTIL，原因 ${RELEASE_ERROR:-release_lag}；未做 Sina 补丁（需要时加 --allow-sina-patch）"
-  else
-    set_status status=lagging reason="${RELEASE_ERROR:-release_lag}" calendar_end="$CAL_END" expected="$PATCH_UNTIL" tag="$(cat "$STATE_FILE" 2>/dev/null || true)"
-    log "calendar_end=$CAL_END trails $PATCH_UNTIL by one session (normal release lag); no interim patch"
-  fi
-elif [[ "$DOW" -le 5 && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" ]]; then
-  log "calendar_end=$CAL_END < patch_until=$PATCH_UNTIL; --allow-sina-patch: sina scaled patch + dump_update"
-  PATCH_OK=0
-  # Limit catch-up loops to avoid runaway (max 5 trading days).
-  for _i in 1 2 3 4 5; do
-    CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
-    [[ "$CAL_END" < "$PATCH_UNTIL" ]] || break
-    CSV_DIR="$WORKDIR/scaled_patch_csv"
-    if ! "$VENV/bin/python" "$QLIB_ROOT/apps/studio/scripts/patch_cn_data_today_scaled.py" --workers 12; then
-      log "WARN: scaled csv build failed at calendar_end=$CAL_END"
-      break
-    fi
-    if ! (
-      cd "$QLIB_ROOT"
-      "$VENV/bin/python" scripts/dump_bin.py dump_update \
-        --data_path "$CSV_DIR" \
-        --qlib_dir "$CN_DATA" \
-        --include_fields open,close,high,low,volume,amount,factor,change,adjclose,vwap \
-        --date_field_name date \
-        --symbol_field_name symbol \
-        --max_workers 16
-    ); then
-      log "WARN: dump_update failed after scaled csv"
-      break
-    fi
-    CAL_END="$(tail -n 1 "$CN_DATA/calendars/day.txt" | tr -d '[:space:]')"
-    echo "${CAL_END}-sina-scaled" > "$STATE_DIR/last_intraday_patch"
-    log "patched+dumped calendar_end=$CAL_END"
-    patch_yaml_end "$QRUN_YAML" "$CAL_END"
-    patch_yaml_end "$STUDIO_YAML" "$CAL_END"
-    PATCH_OK=1
-    DATA_UPDATED=1
-  done
-  if [[ "$PATCH_OK" -eq 0 ]]; then
-    log "WARN: interim patch did not advance calendar; continue with calendar_end=$CAL_END"
-  fi
-  set_status status=interim_patched reason="${RELEASE_ERROR:-release_lag}" calendar_end="$CAL_END" expected="$PATCH_UNTIL" estimated_fields=vwap missing_fields=amount
-elif [[ -n "$CAL_END" && ! "$CAL_END" < "$PATCH_UNTIL" ]] || [[ "$DOW" -gt 5 ]]; then
-  set_status status=ok calendar_end="$CAL_END" tag="$(cat "$STATE_FILE" 2>/dev/null || true)" release_error="$RELEASE_ERROR"
-fi
-if [[ -n "$CAL_END" && ! "$CAL_END" < "$LAG_FLOOR" ]]; then
-  "$SCRIPTS/alert.sh" --resolve data.stale >/dev/null || true
-fi
-
 # Align csi*/all instrument ends with calendar (avoid stale prediction pool).
 stage instruments_sync
 log "sync instrument ends"
@@ -372,6 +353,54 @@ from app.services.production.instruments_sync import sync_instrument_ends
 print(sync_instrument_ends())
 PY
 ) || log "WARN: instruments sync failed"
+
+if [[ "$DATA_VERSION" == "-" && -n "$CAL_END" ]]; then
+  DATA_VERSION="$("$VENV/bin/python" "$INSTALLER" version --cn-data "$CN_DATA" | "$VENV/bin/python" -c 'import json,sys; print(json.load(sys.stdin)["data_version"])')" || DATA_VERSION="-"
+  log "unsealed provider data_version=$DATA_VERSION"
+fi
+
+if [[ "$CAL_SOURCE" == "unknown" ]]; then
+  log "WARN: no trading calendar covers today; target session unknown"
+  set_status status=unknown reason=unknown_calendar calendar_end="$CAL_END" tag="$(cat "$STATE_FILE" 2>/dev/null || true)" \
+    data_version="$DATA_VERSION"
+  alert data.calendar unknown_calendar "$TODAY" "无法确认目标交易日，行情状态未知"
+  PATCH_UNTIL=""; LAG_FLOOR=""
+else
+  "$SCRIPTS/alert.sh" --resolve data.calendar >/dev/null || true
+fi
+[[ "$LAG_FLOOR" == "-" ]] && LAG_FLOOR=""
+if [[ "$SESSION" == "1" && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" && "$ALLOW_SINA" -eq 0 ]]; then
+  if [[ "$CAL_END" < "$LAG_FLOOR" ]]; then
+    set_status status=stale reason="${RELEASE_ERROR:-release_lag}" calendar_end="$CAL_END" expected="$PATCH_UNTIL" data_version="$DATA_VERSION" tag="$(cat "$STATE_FILE" 2>/dev/null || true)"
+    alert data.stale "${RELEASE_ERROR:-release_lag}" "$PATCH_UNTIL" \
+      "数据停更：calendar_end=$CAL_END，期望 $PATCH_UNTIL，原因 ${RELEASE_ERROR:-release_lag}；未做 Sina 补丁（需要时加 --allow-sina-patch）"
+  else
+    set_status status=lagging reason="${RELEASE_ERROR:-release_lag}" calendar_end="$CAL_END" expected="$PATCH_UNTIL" data_version="$DATA_VERSION" tag="$(cat "$STATE_FILE" 2>/dev/null || true)"
+    log "calendar_end=$CAL_END trails $PATCH_UNTIL by one session (normal release lag); no interim patch"
+  fi
+elif [[ "$SESSION" == "1" && -n "$CAL_END" && "$CAL_END" < "$PATCH_UNTIL" ]]; then
+  # The Sina source has neither amount nor VWAP, so its output stays in a staging copy
+  # and never replaces the live provider.
+  log "calendar_end=$CAL_END < patch_until=$PATCH_UNTIL; --allow-sina-patch: staging only"
+  CSV_DIR="$WORKDIR/scaled_patch_csv"
+  PATCH_RC=0
+  QLIB_PATCH_CN_DATA="$(readlink -f "$CN_DATA")" "$VENV/bin/python" "$SCRIPTS/patch_cn_data_today_scaled.py" \
+    --workers 12 --out "$CSV_DIR" || PATCH_RC=$?
+  log "staged patch rc=$PATCH_RC; not installed (no amount/vwap facts)"
+  set_status status=stale reason=interim_patch_not_admissible calendar_end="$CAL_END" expected="$PATCH_UNTIL" \
+    tag="$(cat "$STATE_FILE" 2>/dev/null || true)" data_version="$DATA_VERSION" staged_patch="$CSV_DIR"
+elif [[ -z "$PATCH_UNTIL" ]]; then
+  :
+elif [[ -n "$CAL_END" && ! "$CAL_END" < "$PATCH_UNTIL" ]]; then
+  set_status status=ok calendar_end="$CAL_END" expected="$PATCH_UNTIL" tag="$(cat "$STATE_FILE" 2>/dev/null || true)" \
+    release_error="$RELEASE_ERROR" data_version="$DATA_VERSION"
+elif [[ "$SESSION" == "0" ]]; then
+  set_status status=no_session calendar_end="$CAL_END" expected="$PATCH_UNTIL" tag="$(cat "$STATE_FILE" 2>/dev/null || true)" \
+    data_version="$DATA_VERSION"
+fi
+if [[ -n "$CAL_END" && -n "$LAG_FLOOR" && ! "$CAL_END" < "$LAG_FLOOR" ]]; then
+  "$SCRIPTS/alert.sh" --resolve data.stale >/dev/null || true
+fi
 
 if [[ "$SKIP_QRUN" -eq 1 ]]; then
   log "skip evolve (--data-only/--skip-qrun) data_updated=$DATA_UPDATED"
@@ -404,6 +433,21 @@ if [[ "$RC" -ne 0 ]]; then
   alert daily.publication "exit_$RC" "${CAL_END:-$TODAY}" "日更未发布新信号（exit $RC），继续沿用上一版"
   log "==== failed (evolve-daily exit $RC) data_updated=$DATA_UPDATED ===="
   exit "$RC"
+fi
+# Read the result the pipeline recorded for this very run.
+RECEIPT_RC=0
+RECEIPT="$(cd "$QLIB_ROOT/apps/studio" && PYTHONPATH="$QLIB_ROOT/apps/studio/backend${PYTHONPATH:+:$PYTHONPATH}" "$VENV/bin/python" -c '
+import json, os, sys
+from app.services.production import jobs
+from app.services.production.config import load_pipeline_config
+r = jobs.batch_receipt(load_pipeline_config(), os.environ["QLIB_JOB_RUN_ID"])
+print(json.dumps(r, ensure_ascii=False))
+sys.exit(0 if r["core_ok"] else 4)')" || RECEIPT_RC=$?
+log "receipt $RECEIPT"
+if [[ "$RECEIPT_RC" -ne 0 ]]; then
+  alert daily.publication "unconfirmed" "${CAL_END:-$TODAY}" "日更进程退出为 0，但本批没有可确认的发布回执"
+  log "==== failed (unconfirmed publication) data_updated=$DATA_UPDATED ===="
+  exit 4
 fi
 "$SCRIPTS/alert.sh" --resolve daily.publication >/dev/null || true
 log "==== done (data + evolve-daily) data_updated=$DATA_UPDATED ===="

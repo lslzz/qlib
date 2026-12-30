@@ -9,12 +9,13 @@ Examples:
   python production_pipeline.py status
   python production_pipeline.py publication [status|verify|bootstrap]   # versioned live releases
   python production_pipeline.py publication snapshot            # export a JSON snapshot for lslzz
-  python production_pipeline.py candidates [list|advance]
+  python production_pipeline.py candidates [list|terms|advance]
   python production_pipeline.py candidates submit <candidate_id>
   python production_pipeline.py candidates approve <candidate_id> <approver> [note]
   python production_pipeline.py candidates dismiss <candidate_id> <who> [note]
   python production_pipeline.py candidates rollback <candidate_id> <who> [note]
   python production_pipeline.py focus-record <who>   # log today's focus events once
+  python production_pipeline.py calibration-report [asof]   # walk-forward Brier per event
   python production_pipeline.py factor-gates
   python production_pipeline.py train [Alpha158]          # research lane; stages a candidate
   python production_pipeline.py train-alpha360
@@ -77,6 +78,15 @@ def _report(cfg, task: str, result: dict, *, daily: bool) -> int:
         return 3 if daily else 0
 
 
+def _batch(cfg, task: str, fn, *, daily: bool) -> int:
+    from app.services.production.jobs import batch
+
+    with batch(cfg, task):
+        out = fn()
+        _print(out)
+        return _report(cfg, task, out, daily=daily)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(argv or sys.argv[1:])
     if not argv or argv[0] in {"-h", "--help"}:
@@ -106,17 +116,14 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_pipeline_config()
 
     if cmd == "daily":
-        out = run_daily(cfg)
-        _print(out)
-        return _report(cfg, "daily", out, daily=True)
+        return _batch(cfg, "daily", lambda: run_daily(cfg), daily=True)
     elif cmd in {"evolve-daily", "evolve_daily"}:
         from app.services.production.evolve import run_evolve_daily
 
         skip = any(a in {"--skip-challenger", "--skip_challenger"} for a in argv[1:])
         force = any(a in {"--force-challenger", "--force_challenger"} for a in argv[1:])
-        out = run_evolve_daily(cfg, skip_challenger=skip, force_challenger=force)
-        _print(out)
-        return _report(cfg, "daily", out, daily=True)
+        return _batch(cfg, "daily", lambda: run_evolve_daily(cfg, skip_challenger=skip, force_challenger=force),
+                      daily=True)
     elif cmd in {"evolve", "evolution"}:
         from app.services.production.evolve import evolution_status, run_evolve_steps
 
@@ -125,13 +132,13 @@ def main(argv: list[str] | None = None) -> int:
         else:
             skip = any(a in {"--skip-challenger", "--skip_challenger"} for a in argv[1:])
             force = any(a in {"--force-challenger", "--force_challenger"} for a in argv[1:])
-            out = run_evolve_steps(cfg, skip_challenger=skip, force_challenger=force)
-            _print(out)
-            return _report(cfg, "evolve", {"evolve": out, "started_at": out.get("started_at")}, daily=False)
+            def evolve() -> dict:
+                out = run_evolve_steps(cfg, skip_challenger=skip, force_challenger=force)
+                return {"evolve": out, "started_at": out.get("started_at")}
+
+            return _batch(cfg, "evolve", evolve, daily=False)
     elif cmd == "weekly":
-        out = run_weekly_report(cfg)
-        _print(out)
-        return _report(cfg, "weekly", out, daily=False)
+        return _batch(cfg, "weekly", lambda: run_weekly_report(cfg), daily=False)
     elif cmd == "research":
         from app.services.production import research
 
@@ -166,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         elif sub == "snapshot":
             from app.services.production.snapshot_export import export_snapshot
 
-            _print(export_snapshot(cfg))
+            _print(export_snapshot(cfg, expect_release=argv[2] if len(argv) > 2 else None))
         else:
             print("usage: publication [status|verify|bootstrap|snapshot]")
             return 2
@@ -176,6 +183,13 @@ def main(argv: list[str] | None = None) -> int:
         sub = argv[1] if len(argv) > 1 else "list"
         if sub == "list":
             _print(cand.list_candidates(cfg))
+        elif sub == "terms":
+            from app.services.production.evolve import _evo_cfg
+
+            terms = cand.acceptance_terms(_evo_cfg(cfg))
+            _print(terms)
+            if not terms["ready"]:
+                return 1
         elif sub == "advance":
             _print(cand.advance(cfg))
         elif sub == "submit" and len(argv) > 2:
@@ -187,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
         elif sub == "rollback" and len(argv) > 3:
             _print(cand.rollback(cfg, argv[2], by=argv[3], note=" ".join(argv[4:])))
         else:
-            print("usage: candidates [list|advance|submit <id>|approve <id> <approver>|dismiss <id> <who>"
+            print("usage: candidates [list|terms|advance|submit <id>|approve <id> <approver>|dismiss <id> <who>"
                   "|rollback <id> <who>]")
             return 2
     elif cmd == "focus-record":
@@ -197,6 +211,18 @@ def main(argv: list[str] | None = None) -> int:
             print("usage: focus-record <who>")
             return 2
         _print(record_daily_focus(job=argv[1]))
+    elif cmd == "calibration-report":
+        from app.services import probability_calibrate as pc
+
+        hist, days = pc.load_history(), pc.market_sessions() or pc.provider_days()
+        asof = argv[1] if len(argv) > 1 else (pc.provider_days() or [""])[-1]
+        from app.services.prediction_tracker import clock
+
+        cutoff = pc.training_cutoff(asof, clock(), days)
+        bundles = sorted({r.get("model_bundle") for r in hist if r.get("model_bundle")}) or [None]
+        _print([pc.calibration_report(e, hist, asof=asof, cutoff=cutoff, engine_version=v, model_version=b,
+                                      calendar=days)
+                for b in bundles for e, v in (("up_1d", pc.ENGINE_1D), ("up_5d", pc.ENGINE_5D))])
     elif cmd in {"factor-gates", "factors"}:
         _print(run_factor_gates(cfg))
     elif cmd in {"factor-promote", "promote"}:
@@ -212,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd in {"train-alpha360", "alpha360"}:
         _print(train_alpha360(cfg, publish=False))
     elif cmd == "online":
-        _print(run_online_step(cfg))
+        return _batch(cfg, "online", lambda: {"online": run_online_step(cfg)}, daily=True)
     elif cmd in {"rolling-online", "rolling"}:
         from app.services.production import research
         from app.services.production.rolling_online import restore_previous_manager, run_rolling_online

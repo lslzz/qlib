@@ -64,60 +64,123 @@ def _normalize_score_matrix(mat: pd.DataFrame, norm: str) -> pd.DataFrame:
     raise ValueError(f"unsupported ensemble norm: {norm}")
 
 
+BLEND_PROTOCOL = "strict_intersection_v1"
+
+
+class EnsembleError(ValueError):
+    """The frozen ensemble cannot be reproduced on this input."""
+
+
+def blend_id(weights: dict[str, float], norm: str, ema_span: int, start: str | None, pool: str | None = None) -> str:
+    import hashlib
+
+    body = json.dumps([BLEND_PROTOCOL, sorted((k, round(float(v), 12)) for k, v in weights.items()), norm,
+                       int(ema_span), start, pool])
+    return "bl1-" + hashlib.sha256(body.encode()).hexdigest()[:16]
+
+
+def _weights(pred_map: dict[str, pd.DataFrame], weights: dict[str, float] | None) -> dict[str, float]:
+    if weights is None:
+        return {n: 1.0 / len(pred_map) for n in pred_map}
+    missing = sorted(n for n, w in weights.items() if n not in pred_map and float(w) > 0)
+    extra = sorted(set(pred_map) - set(weights))
+    if missing or extra:
+        raise EnsembleError(f"weights do not match members (missing {missing}, unweighted {extra}); "
+                            "refuse to re-weight")
+    raw = {n: float(weights[n]) for n in pred_map}
+    if any(not np.isfinite(v) or v < 0 for v in raw.values()):
+        raise EnsembleError("ensemble weights must be finite and non-negative")
+    total = sum(raw.values())
+    if total <= 0:
+        raise EnsembleError("ensemble weights sum to zero")
+    return {n: v / total for n, v in raw.items()}
+
+
+def _day(x: Any) -> str:
+    return str(pd.Timestamp(x).date())
+
+
 def combine_ensemble(
     pred_map: dict[str, pd.DataFrame],
     *,
     weights: dict[str, float] | None = None,
     norm: str = "zscore",
     ema_span: int = 1,
+    diagnostics: dict[str, Any] | None = None,
+    scope: Any = None,
 ) -> pd.DataFrame:
-    """Vectorized cross-sectional ensemble blend with optional weights and causal EMA.
+    """Cross-sectional blend over the intersection of every positive-weight member.
 
-    ``norm``: ``zscore`` | ``clip_z`` | ``rank`` | ``rank_gauss``.
-    ``ema_span``: causal per-instrument EWM span along datetime (1 = disabled; zero lookahead).
+    A member with no usable cross-section on any session fails the blend. An
+    instrument missing one member gets no score that session, so weights are
+    never redistributed per cell. ``ema_span`` is a causal EWM from the first
+    session of the input; callers keep that start fixed.
     """
     if not pred_map:
         raise ValueError("empty pred_map")
-    names = [n for n in pred_map if weights is None or n in weights]
-    if not names:
-        names = list(pred_map.keys())
-        weights = None
-
-    if weights is None:
-        w_map = {n: 1.0 / len(names) for n in names}
-    else:
-        raw = {n: max(float(weights.get(n, 0.0)), 0.0) for n in names}
-        s = sum(raw.values())
-        w_map = {n: (v / s if s > 0 else 1.0 / len(names)) for n, v in raw.items()}
+    w_map = _weights(pred_map, weights)
+    names = [n for n in w_map if w_map[n] > 0]
 
     sample = pred_map[names[0]]
     is_mi = isinstance(sample.index, pd.MultiIndex) and "datetime" in (sample.index.names or [])
     if not is_mi:
-        frames = [pred_map[n]["score"].rename(n) for n in names]
-        wide = pd.concat(frames, axis=1)
+        wide = pd.concat([pred_map[n]["score"].rename(n) for n in names], axis=1).replace([np.inf, -np.inf], np.nan)
         z = (wide - wide.mean()) / wide.std(ddof=0).replace(0, np.nan)
-        w = pd.Series(w_map)
-        return z.mul(w, axis=1).sum(axis=1).to_frame(name="score").sort_index()
+        w = pd.Series({n: w_map[n] for n in names})
+        return z.mul(w, axis=1).sum(axis=1, min_count=len(names)).dropna().to_frame(name="score").sort_index()
 
-    acc: pd.DataFrame | None = None
-    wsum: pd.DataFrame | None = None
+    mats: dict[str, pd.DataFrame] = {}
+    outside: dict[str, int] = {}
     for n in names:
-        wt = w_map[n]
-        if wt <= 0:
-            continue
-        mat = pred_map[n]["score"].unstack(level="instrument").sort_index()
-        nm = _normalize_score_matrix(mat, norm)
-        vm = nm.notna().astype(float) * wt
-        mf = nm.fillna(0.0) * wt
-        if acc is None:
-            acc = mf
-            wsum = vm
-        else:
-            acc = acc.add(mf, fill_value=0.0)
-            wsum = wsum.add(vm, fill_value=0.0)
-    assert acc is not None and wsum is not None
-    out_mat = acc.div(wsum.replace(0, np.nan))
+        sc = pred_map[n]["score"]
+        if scope is not None:
+            kept = scope.restrict(sc)
+            outside[n] = int(len(sc) - len(kept))
+            sc = kept
+        mats[n] = sc.astype("float64").unstack(level="instrument").sort_index()
+    index = sorted(set().union(*(m.index for m in mats.values())))
+    cols = sorted(set().union(*(m.columns for m in mats.values())))
+    if not index:
+        raise EnsembleError("no member cross-section to blend")
+    index = pd.DatetimeIndex(index)
 
+    normed: dict[str, pd.DataFrame] = {}
+    member_info: dict[str, Any] = {}
+    problems: list[str] = []
+    for n in names:
+        raw = mats[n].reindex(index=index, columns=cols)
+        fin = raw.where(np.isfinite(raw))
+        n_fin = fin.notna().sum(axis=1)
+        const = (n_fin > 0) & (fin.std(axis=1, ddof=0).fillna(0) <= 0)
+        nm = _normalize_score_matrix(fin, norm)
+        nm = nm.where(np.isfinite(nm))
+        n_norm = nm.notna().sum(axis=1)
+        empty = n_fin == 0
+        lost = (n_norm < n_fin) & ~const
+        bad = empty | const | lost | (n_norm == 0)
+        for d in index[bad.to_numpy()][:5]:
+            why = "no_finite_scores" if empty[d] else "constant_cross_section" if const[d] else "invalid_normalized"
+            problems.append(f"{n}:{_day(d)}:{why}")
+        normed[n] = nm
+        member_info[n] = {
+            "weight": w_map[n], "finite_raw": int(n_fin.sum()), "finite_normalized": int(n_norm.sum()),
+            "last_finite_raw": int(n_fin.iloc[-1]), "last_finite_normalized": int(n_norm.iloc[-1]),
+            "missing_days": int(empty.sum()), "constant_days": int(const.sum()),
+            **({"outside_pool": outside[n]} if n in outside else {}),
+        }
+    if problems:
+        raise EnsembleError("member unusable: " + ", ".join(problems[:10]))
+
+    stack = np.stack([normed[n].to_numpy() for n in names])
+    w_vec = np.array([w_map[n] for n in names])[:, None, None]
+    ok = np.isfinite(stack)
+    eff = (ok * w_vec).sum(axis=0)
+    full = ok.all(axis=0)
+    seen = ok.any(axis=0)
+    blended = np.where(full, (np.where(ok, stack, 0.0) * w_vec).sum(axis=0), np.nan)
+    out_mat = pd.DataFrame(blended, index=index, columns=cols)
+
+    union_n, full_n = seen.sum(axis=1), full.sum(axis=1)
     span = int(ema_span or 1)
     if span > 1:
         # Strictly causal per-instrument EMA along datetime (past & present only)
@@ -126,10 +189,81 @@ def combine_ensemble(
         out_mat = out_mat.ewm(span=span, min_periods=1).mean().where(out_mat.notna())
         std = out_mat.std(axis=1, ddof=0).replace(0, np.nan)
         out_mat = out_mat.sub(out_mat.mean(axis=1), axis=0).div(std, axis=0)
+    out_mat = out_mat.where(np.isfinite(out_mat))
 
-    s = out_mat.stack().rename("score")
+    if diagnostics is not None:
+        last = seen[-1]
+        diagnostics.update({
+            "protocol": BLEND_PROTOCOL,
+            "blend_id": blend_id(w_map, norm, span, _day(index[0]), getattr(scope, "pool", None)),
+            "members": member_info, "zero_weight": sorted(n for n in w_map if w_map[n] <= 0),
+            "session": _day(index[-1]), "union": int(union_n[-1]), "intersection": int(full_n[-1]),
+            "coverage_loss": int(union_n[-1] - full_n[-1]),
+            "coverage": float(full_n[-1] / union_n[-1]) if union_n[-1] else 0.0,
+            "effective_weight_min": float(eff[-1][last].min()) if last.any() else 0.0,
+            "effective_weight_mean": float(eff[-1][last].mean()) if last.any() else 0.0,
+            "coverage_loss_all": int((union_n - full_n).sum()),
+            "ema": {"span": span, "replay_start": _day(index[0]), "mode": "fixed_start_replay" if span > 1 else "off"},
+        })
+        if scope is not None:
+            exp = scope.members(_day(index[-1]))
+            diagnostics.update(expected=len(exp), pool_coverage=float(full_n[-1] / len(exp)) if exp else 0.0)
+
+    s = out_mat.stack().dropna().rename("score")
     s.index.names = ["datetime", "instrument"]
+    if s.empty or s.index.get_level_values("datetime").max() != index[-1]:
+        raise EnsembleError(f"blend has no scores on {_day(index[-1])}")
     return s.to_frame().sort_index()
+
+
+def ema_extend(state: dict[str, Any] | None, blended: pd.DataFrame, *, identity: str, span: int,
+               ) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Advance an adjusted EWM incrementally; equivalent to a full replay with the same identity."""
+    if state is not None and state.get("identity") != identity:
+        raise EnsembleError("EMA state belongs to another blend; replay from the fixed start")
+    decay = 1.0 - 2.0 / (span + 1.0)
+    num = dict((state or {}).get("num") or {})
+    den = dict((state or {}).get("den") or {})
+    rows = []
+    for _, row in blended.iterrows():
+        for k in list(num):
+            num[k] *= decay
+            den[k] *= decay
+        cur = {}
+        for k, v in row.items():
+            if np.isfinite(v):
+                num[k] = num.get(k, 0.0) + float(v)
+                den[k] = den.get(k, 0.0) + 1.0
+                cur[k] = num[k] / den[k]
+        rows.append(pd.Series(cur, index=blended.columns, dtype=float))
+    out = pd.DataFrame(rows, index=blended.index)
+    return out, {"identity": identity, "num": num, "den": den}
+
+
+def member_drift(pred_map: dict[str, pd.DataFrame], weights: dict[str, float] | None = None,
+                 window: int = 20) -> dict[str, Any]:
+    """Descriptive per-member drift on the last session; never changes weights."""
+    names = [n for n in pred_map if weights is None or float(weights.get(n, 0)) > 0]
+    long = pd.concat({n: pred_map[n]["score"].astype(float) for n in names}, axis=1)
+    days = long.index.get_level_values("datetime")
+    tail = sorted(days.unique())[-window:]
+    long = long[days.isin(tail)]
+    last = long.xs(tail[-1], level="datetime")
+    out: dict[str, Any] = {"session": _day(tail[-1]), "window": len(tail), "members": {}}
+    for n in names:
+        v = last[n].replace([np.inf, -np.inf], np.nan)
+        f = v.dropna()
+        daily = long[n].groupby(level="datetime").std()
+        out["members"][n] = {
+            "mean": float(f.mean()) if len(f) else None, "std": float(f.std(ddof=0)) if len(f) else None,
+            "q": [float(x) for x in f.quantile([0.1, 0.5, 0.9])] if len(f) else None,
+            "missing_rate": float(v.isna().mean()),
+            "dispersion_vs_window": float(daily.iloc[-1] / daily.mean()) if daily.mean() > 0 else None,
+        }
+    corr = last.corr(method="spearman") if len(names) > 1 else None
+    out["rank_corr"] = {a: {b: None if pd.isna(corr.loc[a, b]) else round(float(corr.loc[a, b]), 4)
+                            for b in names if b != a} for a in names} if corr is not None else {}
+    return out
 
 
 def average_ensemble(
@@ -181,32 +315,55 @@ def compute_valid_icir_weights(
     names = list(valid_pred_map.keys())
     if not names:
         return {}, {}
+    from app.services.production.evaluation_contract import check_weights, normalize_index
+    from app.services.production.universe import ExecutionScope, scopes
+
+    segs = cfg.get("segments") or {}
+    v_start, v_end = (str(x) for x in (valid_segment or segs.get("valid", ["2024-01-01", "2024-12-31"])))
+    scope = ExecutionScope.from_cfg(cfg)
+    vmaps = {n: normalize_index(valid_pred_map[n]) for n in names}
+    first = vmaps[names[0]].index.get_level_values("datetime")
+    lo = max(v_start, str(first.min().date()))
+    hi = min(v_end, str(first.max().date()))
+    days = sorted({str(d.date()) for d in first.unique() if lo <= str(d.date()) <= hi})
+    known = scope.verified and bool(days) and not any(scope.unknown_on(d) for d in (days[0], days[-1]))
     try:
         from qlib.data import D
 
-        segs = cfg.get("segments") or {}
-        v_start, v_end = valid_segment or segs.get("valid", ["2024-01-01", "2024-12-31"])
-        eval_insts = D.instruments(cfg["market"]["instruments"])
-        lbl = D.features(eval_insts, [cfg["label"]["expression"]], start_time=v_start, end_time=v_end)
-        lbl.columns = ["score"]
-        lbl = lbl.swaplevel().sort_index()
-        lbl_mb = filter_pred_tradeable(lbl, cfg)["score"].unstack(level="instrument").sort_index()
-    except Exception:
-        try:
-            y_df = dataset.prepare("valid", col_set="label", data_key="infer")
-            y_s = y_df.iloc[:, 0] if isinstance(y_df, pd.DataFrame) else y_df
-            lbl_df = y_s.rename("score").to_frame()
-            lbl_mb = filter_pred_tradeable(lbl_df, cfg)["score"].unstack(level="instrument").sort_index()
-        except Exception as e:
+        pool = sorted(c for c, v in scope.spans.items() if (c in scope._ok and any(a <= hi and b >= lo for a, b in v))) \
+            if known else D.instruments(scopes(cfg)["label_pool"])
+        lbl = D.features(pool, [cfg["label"]["expression"]], start_time=lo, end_time=hi)
+        lbl = normalize_index(lbl.iloc[:, 0]).astype(float)
+        source = "provider"
+    except Exception as e:
+        lbl = _proven_backup_labels(cfg, dataset, lo, hi)
+        source = "dataset_raw"
+        if lbl is None:
             raise InsufficientSample(f"valid labels unavailable: {e}") from e
+    lbl = lbl.where(np.isfinite(lbl))
+    if known:
+        E = scope.table(days)
+    else:
+        E = normalize_index(filter_pred_tradeable(vmaps[names[0]], cfg)).index
+        E = E[E.get_level_values("datetime").isin(pd.DatetimeIndex(days))]
+    common = E
+    scores = {}
+    for n in names:
+        x = vmaps[n]["score"].astype(float)
+        x = x[np.isfinite(x.to_numpy())]
+        scores[n] = x
+        common = common.intersection(x.index)
+    y = lbl.reindex(common).dropna()
+    lbl_mb = y.unstack(level="instrument").sort_index()
+    sample = {"expected": int(len(E)), "finite_all_members": int(len(common)), "labeled": int(len(y)),
+              "window": [lo, hi], "label_source": source, "scope_id": scope.scope_id,
+              "membership": "verified" if known else "observed_cross_section"}
 
     metrics: dict[str, dict[str, float]] = {}
     icirs: list[float] = []
     for n in names:
-        mat = valid_pred_map[n]["score"].unstack(level="instrument").sort_index()
-        cols = mat.columns.intersection(lbl_mb.columns)
-        a = mat[cols]
-        b = lbl_mb.reindex(a.index)[cols]
+        b = lbl_mb
+        a = scores[n].reindex(y.index).unstack(level="instrument").reindex(index=b.index, columns=b.columns)
         keep = (a.notna() & b.notna()).sum(axis=1) >= 20
         a, b = a[keep], b[keep]
         if len(a) < 10:
@@ -224,9 +381,13 @@ def compute_valid_icir_weights(
         rdenom = np.sqrt((arc**2).sum(axis=1) * (brc**2).sum(axis=1)).replace(0, np.nan)
         ric_s = ((arc * brc).sum(axis=1) / rdenom).dropna()
 
-        ic_m = float(ic_s.mean()) if len(ic_s) else 0.0
-        ic_sd = float(ic_s.std()) if len(ic_s) > 1 else 0.0
-        icir = ic_m / ic_sd if ic_sd > 1e-12 else 0.0
+        if len(ic_s) < 10:
+            raise InsufficientSample(f"{n}: only {len(ic_s)} valid days with a defined IC")
+        ic_m = float(ic_s.mean())
+        ic_sd = float(ic_s.std())
+        if not ic_sd > 1e-12:
+            raise InsufficientSample(f"{n}: valid ICIR undefined")
+        icir = ic_m / ic_sd
         ric_m = float(ric_s.mean()) if len(ric_s) else 0.0
         ric_sd = float(ric_s.std()) if len(ric_s) > 1 else 0.0
         ricir = ric_m / ric_sd if ric_sd > 1e-12 else 0.0
@@ -245,7 +406,33 @@ def compute_valid_icir_weights(
         dict(zip(names, icirs)), temperature=max(float(temperature), 1e-4),
         min_weight=min_weight, max_weight=max_weight,
     )
+    bad = check_weights(weights, min_weight=min_weight, max_weight=max_weight, members=names)
+    if bad:
+        raise ValueError(f"invalid valid weights: {bad}")
+    for m in metrics.values():
+        m["sample"] = sample
     return weights, metrics
+
+
+def _proven_backup_labels(cfg, dataset, lo: str, hi: str) -> pd.Series | None:
+    """Raw dataset labels only when pool, expression and window provably match."""
+    from app.services.production.evaluation_contract import normalize_index
+    from app.services.production.universe import scopes
+
+    try:
+        h = dataset.handler
+        label_exprs = h.data_loader.fields["label"][0]
+        if list(label_exprs) != [cfg["label"]["expression"]] or str(h.instruments) != str(scopes(cfg)["label_pool"]):
+            return None
+        seg = dataset.segments["valid"]
+        if str(pd.Timestamp(seg[0]).date()) > lo or str(pd.Timestamp(seg[1]).date()) < hi:
+            return None
+        y_df = dataset.prepare("valid", col_set="label", data_key="raw")
+        y = normalize_index((y_df.iloc[:, 0] if isinstance(y_df, pd.DataFrame) else y_df).astype(float))
+        d = y.index.get_level_values("datetime")
+        return y[(d >= pd.Timestamp(lo)) & (d <= pd.Timestamp(hi))]
+    except Exception:
+        return None
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -460,8 +647,14 @@ def _train_into_staging(
                 )
             except ValueError as e:
                 weight_fallback = f"equal_weights:{e}"
-        ens = combine_ensemble(pred_map, weights=ens_weights, norm=norm, ema_span=ema_span)
-        ens_tradeable = filter_pred_tradeable(ens, cfg)
+        from app.services.production.online import blend_scope
+        from app.services.production.universe import ExecutionScope, scopes
+
+        blend: dict[str, Any] = {}
+        ens = combine_ensemble(pred_map, weights=ens_weights, norm=norm, ema_span=ema_span, diagnostics=blend,
+                               scope=blend_scope(cfg, end))
+        exec_scope = ExecutionScope.from_cfg(cfg)
+        ens_tradeable = exec_scope.restrict(ens) if exec_scope.verified else filter_pred_tradeable(ens, cfg)
         R.save_objects(**{"pred.pkl": ens, "pred_tradeable.pkl": ens_tradeable})
         recorder = R.get_recorder()
         try:
@@ -492,12 +685,17 @@ def _train_into_staging(
         "generated_at": now,
         "model_data_cutoff": built.get("model_data_cutoff"),
         "extra_feature_ids": built.get("extra_feature_ids") or {},
+        "blend": blend,
+        "train_data_version": (built.get("task_manifest") or {}).get("data_version"),
+        "task_key": (built.get("task_manifest") or {}).get("cache_key"),
         "asof": asof,
         "calendar_end": end,
         "dataset": kind,
         "handler_class": built.get("handler_class"),
         "extra_features": built.get("extra_features") or [],
         "instruments": built.get("instruments"),
+        "scope": {**scopes(cfg), "train_pool": built.get("instruments"), "execution": exec_scope.describe()},
+        "weight_bounds": [min_w, max_w],
         "label": cfg["label"],
         "segments": built.get("segments"),
         "time_contract": built.get("time_contract"),

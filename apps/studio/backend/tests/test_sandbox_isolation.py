@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from app.core.config import PROJECT_ROOT, STORAGE_DIR
@@ -64,3 +65,68 @@ def test_outbound_network_is_blocked():
 
     with socket.socket() as s, pytest.raises(ConnectionRefusedError, match="sandbox"):
         s.connect(("203.0.113.1", 80))
+
+
+def test_scratch_minute_data_and_mlflow_stay_in_sandbox():
+    from qlib.config import C
+
+    from app.services.production import nested_day, scratch
+
+    root = STORAGE_DIR.resolve()
+    assert _inside(scratch.DEFAULT_ROOT, root)
+    assert _inside(C.__dict__["_default_config"]["exp_manager"]["kwargs"]["uri"], root)
+    assert nested_day._hf_provider(load_pipeline_config()) is None
+    assert nested_day._hf_provider({}) is None
+
+
+def test_child_process_resolves_the_same_sandbox():
+    import json
+    import subprocess
+    import sys
+
+    code = ("import json; from app.core.config import STORAGE_DIR, settings; "
+            "from app.services.production.config import load_pipeline_config; "
+            "print(json.dumps([str(STORAGE_DIR), settings.database_url, *load_pipeline_config()['paths'].values()]))")
+    backend = PROJECT_ROOT / "backend"
+    out = json.loads(subprocess.run([sys.executable, "-c", code], cwd=backend, check=True, capture_output=True,
+                                    text=True).stdout)
+    for v in out:
+        assert _inside(v.removeprefix("sqlite:///"), STORAGE_DIR.resolve()), v
+
+
+def test_cleanup_refuses_foreign_paths(tmp_path):
+    import pytest
+    from conftest import cleanup_sandbox
+
+    with pytest.raises(PermissionError):
+        cleanup_sandbox(tmp_path)
+
+
+def test_child_and_production_ports_are_unreachable():
+    import socket
+    import subprocess
+    import sys
+
+    import pytest
+
+    with socket.socket() as s, pytest.raises(ConnectionRefusedError, match="sandbox"):
+        s.connect_ex(("127.0.0.1", 8000))
+    code = "import socket; socket.socket().connect(('203.0.113.1', 80))"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert "test sandbox blocks" in r.stderr
+
+
+def test_shell_and_api_entries_resolve_to_sandbox():
+    import json
+    import subprocess
+    import sys
+
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    r = subprocess.run(["bash", str(PROJECT_ROOT / "scripts" / "alert.sh"), "sandbox", "probe", "--dry-run"],
+                       env={**os.environ, "QLIB_PYTHON": sys.executable}, capture_output=True, text=True)
+    assert json.loads(r.stdout) and (Path(load_pipeline_config()["paths"]["state_dir"]) / "ops").exists()
+    body = TestClient(app).get("/api/production/status")
+    assert body.status_code == 200 and "/data/ai/qlib/" not in body.text

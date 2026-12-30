@@ -39,14 +39,20 @@ def _deliver(d: Path, event: dict[str, Any], title: str, body: str, send: Callab
         res = (send or send_alert)(title, body, dry_run=dry_run) if dry_run else (send or send_alert)(title, body)
     except Exception as e:
         res = {"ok": False, "sent": False, "reason": f"send_failed:{type(e).__name__}"}
+    why = scrub(res.get("reason"), 120) if res.get("reason") else None
     delivery = "sent" if res.get("sent") else (
-        "dry_run" if res.get("dry_run") else "skipped" if res.get("reason") == "webhook_not_configured" else "failed")
-    row = {**event, "at": ops_state.now_s(), "title": title, "body": body, "delivery": delivery,
-           "delivery_reason": res.get("reason")}
+        "dry_run" if res.get("dry_run") else "skipped" if res.get("reason") == "webhook_not_configured"
+        else "timeout" if why and "time" in why.lower() and "out" in why.lower() else "failed")
+    row = {**event, "at": ops_state.now_s(), "title": scrub(title), "body": _URL.sub("<url>", body),
+           "delivery": delivery, "delivery_reason": why}
+    counts = ops_state.read(d / "delivery_counts.json") or {}
+    counts[delivery] = counts.get(delivery, 0) + 1
+    ops_state.write(d / "delivery_counts.json", counts)
     with (d / "history.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
     ops_state.write(d / "latest.json", row)
-    return {"action": event["kind"], "delivery": delivery, "reason": res.get("reason"), "key": event["key"]}
+    return {"action": event["kind"], "delivery": delivery, "reason": why, "key": event["key"],
+            "log": "ops/alerts/history.jsonl"}
 
 
 def raise_alert(state: Path | str, *, target: str, stage: str, reason: str, detail: str = "", title: str | None = None,
@@ -68,25 +74,28 @@ def raise_alert(state: Path | str, *, target: str, stage: str, reason: str, deta
                  "severity": severity}
         out = _deliver(d, event, head, body, send, dry_run)
         if not dry_run:
-            book[key] = {**event, "delivery": out["delivery"], "first_seen": ops_state.now_s(), "count": 1,
-                         "detail": scrub(detail)}
+            book[key] = {**event, "delivery": out["delivery"], "count": (prev or {}).get("count", 0) + 1,
+                         "first_seen": (prev or {}).get("first_seen") or ops_state.now_s(),
+                         "last_seen": ops_state.now_s(), "detail": scrub(detail)}
         return out
 
 
 def resolve(state: Path | str, stage: str, *, send: Callable[..., dict[str, Any]] | None = None,
-            dry_run: bool = False) -> dict[str, Any]:
-    """Clear open alerts of ``stage`` and announce recovery once."""
+            dry_run: bool = False, target: str | None = None) -> dict[str, Any]:
+    """Clear open alerts of ``stage`` up to ``target`` and announce recovery once."""
     stage = ops_state.safe_name(stage)
     if not (ops_state.peek_dir(state) / "alerts" / "active.json").is_file():
         return {"action": "none"}
     with _book(state) as (d, book):
-        keys = [k for k, v in book.items() if v.get("stage") == stage]
+        keys = [k for k, v in book.items() if v.get("stage") == stage
+                and (target is None or str(v.get("target") or "") <= ops_state.safe_name(target))]
         if not keys:
             return {"action": "none"}
         reasons = ", ".join(sorted({book[k]["reason"] for k in keys}))
-        out = _deliver(d, {"kind": "recovered", "key": f"*|{stage}", "stage": stage, "reason": reasons},
+        out = _deliver(d, {"kind": "recovered", "key": f"*|{stage}", "stage": stage, "reason": reasons,
+                           "target": target},
                        f"[qlib] {stage} 已恢复", f"- 阶段：{stage}\n- 此前原因：{reasons}", send, dry_run)
-        if not dry_run and out["delivery"] != "failed":
+        if not dry_run and out["delivery"] not in ("failed", "timeout"):
             for k in keys:
                 book.pop(k)
         return out

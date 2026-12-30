@@ -128,6 +128,40 @@ def _held_back(cfg: dict[str, Any], f: dict[str, Any], parked: set[str]) -> str 
     return "parked" if name in parked else None
 
 
+def frozen_feature_problems(cfg: dict[str, Any], features: dict[str, str] | list[dict[str, Any]]) -> list[str]:
+    """Why a frozen model's extra features can no longer be trusted; columns are never dropped."""
+    reg = {str(f.get("name")): f for f in load_promoted(cfg).get("factors") or [] if isinstance(f, dict)}
+    items = features.items() if isinstance(features, dict) else ((f["name"], f["expression"]) for f in features)
+    out = []
+    for name, ident in items:
+        row = reg.get(name)
+        expr = ident if not str(ident).startswith("f1-") else (row or {}).get("expression")
+        if not expr:
+            out.append(f"{name}:unknown_expression")
+            continue
+        bad = factor_problem(expr) or quarantine_reason(cfg, name, expr)
+        if not bad and str(ident).startswith("f1-") and validate_factor(expr).factor_id != ident:
+            bad = "identity_mismatch"
+        if bad:
+            out.append(f"{name}:{bad}")
+    return out
+
+
+def factor_states(cfg: dict[str, Any], live_meta: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    reg = load_promoted(cfg)
+    parked = {str(x).strip() for x in reg.get("parked") or [] if isinstance(x, str)}
+    live = set((live_meta or {}).get("extra_features") or [])
+    out = []
+    for f in reg.get("factors") or []:
+        if not isinstance(f, dict):
+            continue
+        held = _held_back(cfg, f, parked)
+        state = "in_model" if f.get("name") in live else (
+            "parked" if held == "parked" else "quarantined" if held else "registered")
+        out.append({"name": f.get("name"), "state": state, "reason": held, "data_version": f.get("data_version")})
+    return out
+
+
 def quarantined_factors(cfg: dict[str, Any] | None = None) -> list[dict[str, str]]:
     """Promoted factors currently held back from new training, with reasons."""
     cfg = cfg or load_pipeline_config()

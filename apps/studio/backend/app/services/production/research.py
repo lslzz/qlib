@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -80,6 +81,24 @@ STAGES: dict[str, Stage] = {
 }
 
 
+def weekly_plan(cfg: dict[str, Any]) -> str:
+    """``off``, ``inline`` (inside portfolio all), ``standalone`` or ``conflict``."""
+    w = ((cfg.get("capabilities") or {}).get("portfolio") or {}).get("weekly_replay") or {}
+    inline, alone = bool(w.get("enabled")), bool(w.get("standalone"))
+    return "conflict" if inline and alone else "inline" if inline else "standalone" if alone else "off"
+
+
+def latest_weekly(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    from app.services.production.research_store import candidates_for
+
+    for p in candidates_for(cfg, "state_dir", "last_weekly_replay.json"):
+        rec = ops_state.read(p)
+        if isinstance(rec, dict):
+            sig = rec.get("signal") if isinstance(rec.get("signal"), dict) else {}
+            return {**rec, "release_id": sig.get("release_id") or rec.get("release_id") or rec.get("input_release_id")}
+    return None
+
+
 def queue_path(cfg: dict[str, Any]) -> Path:
     return ops_state.peek_dir(cfg) / "research_queue.json"
 
@@ -98,8 +117,11 @@ def enqueue(cfg: dict[str, Any], stage: str, reason: str) -> dict[str, Any]:
     """Ask for a heavy stage without running it on the caller's path."""
     if stage not in STAGES:
         raise ValueError(f"unknown research stage: {stage}")
+    from app.services.production.publication import current_release_id
+
+    expect = current_release_id(cfg)
     with _queue(cfg) as q:
-        q.setdefault(stage, {"reason": reason, "queued_at": ops_state.now_s()})
+        q.setdefault(stage, {"reason": reason, "queued_at": ops_state.now_s(), "expected_release_id": expect})
     return {"ok": True, "skipped": True, "status": "deferred", "stage": stage, "reason": reason}
 
 
@@ -149,7 +171,9 @@ def workspace(cfg: dict[str, Any], run_id: str) -> tuple[Path, dict[str, Any]]:
                 o = pub.releases_root(cfg) / owner
                 if (o / pub.MANIFEST).is_file() and (o / pub.META).is_file():
                     (rel_dst / owner).mkdir()
-                    for f in (pub.MANIFEST, pub.META):
+                    for f in (pub.MANIFEST, pub.META, pub.LEDGER):
+                        if not (o / f).is_file():
+                            continue
                         shutil.copy2(o / f, rel_dst / owner / f)
         for f in src_sig.glob("pred_*"):
             if f.is_file():
@@ -174,13 +198,24 @@ def workspace(cfg: dict[str, Any], run_id: str) -> tuple[Path, dict[str, Any]]:
     conf["paths"]["research_root"] = str(root(cfg))
     # Persistent so a resumed rolling manager still finds its experiments.
     conf["paths"]["mlflow_uri"] = f"file:{(root(cfg) / 'mlruns').resolve()}"
+    from app.services.production import provider_version as pv
+
+    uri = cfg["paths"].get("provider_uri")
+    tree = Path(uri).resolve() if uri else None
+    version = pub.data_version(cfg)
+    if tree is not None:
+        conf["paths"]["provider_uri"] = str(tree)
     cache = root(cfg) / "cache"
     caps = conf.setdefault("capabilities", {})
     port = caps.setdefault("portfolio", {})
-    risk_src, risk_dst = Path(port.get("riskdata_root") or Path(cfg["paths"]["state_dir"]) / "riskdata"), cache / "riskdata"
-    if risk_src.is_dir() and not risk_dst.exists():
+    risk_src = Path(port.get("riskdata_root") or Path(cfg["paths"]["state_dir"]) / "riskdata")
+    # Risk data is derived from provider content, so each provider version has its own cache.
+    risk_dst = cache / "riskdata" / (version or "unversioned")
+    seed = ops_state.read(risk_src / "identity.json") or {}
+    if risk_src.is_dir() and not risk_dst.exists() and version and seed.get("data_version") == version:
         # Seed once so the lane starts warm while never writing the production cache.
-        tmp = cache / f".riskdata-{run_id}"
+        risk_dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = risk_dst.parent / f".riskdata-{run_id}"
         shutil.copytree(risk_src, tmp)
         os.replace(tmp, risk_dst)
     port["riskdata_root"] = str(risk_dst)
@@ -195,8 +230,22 @@ def workspace(cfg: dict[str, Any], run_id: str) -> tuple[Path, dict[str, Any]]:
         conf["paths"]["factor_candidates"] = str(wd / "factor_candidates.yaml")
         if Path(fc).is_file():
             shutil.copy2(fc, wd / "factor_candidates.yaml")
-    conf["research_run"] = {"run_id": run_id, "release_id": rel.release_id if rel else None,
-                            "data_version": pub.data_version(cfg), "created_at": ops_state.now_s()}
+    ledger = rel.ledger() if rel else {}
+    owners = sorted(set(ledger.values()))
+    conf_body = {k: v for k, v in cfg.items() if k != "paths"}
+    conf["research_run"] = {
+        "run_id": run_id, "release_id": rel.release_id if rel else None,
+        "data_version": version, "created_at": ops_state.now_s(),
+        "provider_path": str(tree) if tree else None,
+        "provider_entry": str(pv.resolve_entry(uri)) if uri else None,
+        "provider_immutable": bool(tree and tree.parent.name.endswith(".versions")),
+        "signal_asof": rel.meta.get("asof") if rel else None,
+        "signal_start": min(ledger) if ledger else None,
+        "data_end": (tree / "calendars" / "day.txt").read_text().split()[-1] if version and tree else None,
+        "owners": owners,
+        "owners_digest": hashlib.sha256(json.dumps(ledger, sort_keys=True).encode()).hexdigest()[:16],
+        "config_digest": hashlib.sha256(json.dumps(conf_body, sort_keys=True, default=str).encode()).hexdigest()[:16],
+        "output_dir": str(wd)}
     (wd / "pipeline.yaml").write_text(
         yaml.safe_dump(json.loads(json.dumps(conf, default=str)), allow_unicode=True, sort_keys=False),
         encoding="utf-8")
@@ -244,22 +293,34 @@ _DECLARED = {
 def _store_json(cfg: dict[str, Any], conf: dict[str, Any], src: Path, dst: Path, *, merge: bool = False) -> None:
     obj = json.loads(_rebase(src.read_text(encoding="utf-8"), cfg, conf))
     if isinstance(obj, dict) and dst.name.startswith("last_"):
-        stamp = {"research_run_id": conf["research_run"]["run_id"],
-                 "input_release_id": conf["research_run"]["release_id"]}
+        rr = conf["research_run"]
+        stamp = {"research_run_id": rr["run_id"], "input_release_id": rr["release_id"],
+                 "input_data_version": rr.get("data_version"), "input_created_at": rr.get("created_at"),
+                 "config_digest": rr.get("config_digest")}
+        prev_run = (ops_state.read(dst) or {}).get("research_run_id") if dst.is_file() else None
+        if prev_run and prev_run > rr["run_id"]:
+            raise RuntimeError(f"{dst.name} already holds newer run {prev_run}")
         if merge:
             prev = ops_state.read(locate(cfg, "state_dir", dst.name)) or {}
             obj = {**prev, **{k: v for k, v in obj.items() if k != "started_at"}}
+            if dst.name == "last_portfolio.json":
+                parts = partial_parts({"components": components(obj)})
+                obj.update(failed=parts, status="degraded" if parts else "ok")
         obj.update(stamp)
     ops_state.write(dst, obj)
 
 
 def _store_dir(cfg: dict[str, Any], conf: dict[str, Any], src: Path, dst: Path) -> None:
     run_id = conf["research_run"]["run_id"]
+    if (prev := (ops_state.read(dst / ".run.json") or {}).get("run_id")) and prev > run_id:
+        raise RuntimeError(f"{dst.name} already holds newer run {prev}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp, old = dst.with_name(f".{dst.name}.in-{run_id}"), dst.with_name(f".{dst.name}.out-{run_id}")
     shutil.copytree(src, tmp)
     for f in tmp.rglob("*.json"):
         f.write_text(_rebase(f.read_text(encoding="utf-8"), cfg, conf), encoding="utf-8")
+    ops_state.write(tmp / ".run.json", {"run_id": run_id, "release_id": conf["research_run"]["release_id"],
+                                        "data_version": conf["research_run"].get("data_version")})
     if dst.exists():
         os.replace(dst, old)
     os.replace(tmp, dst)
@@ -311,7 +372,7 @@ def _result_problem(name: str, result: dict[str, Any]) -> tuple[str, str] | None
         return "failed", str(result.get("error") or result.get("blocked_reason") or result.get("reason") or "failed")
     if name == "portfolio":
         runs = {k: v for k, v in result.items() if isinstance(v, dict) and "ok" in v}
-        if runs and not any(v.get("ok") for v in runs.values() if v is not result.get("riskdata")):
+        if runs and not any(v.get("ok") and not v.get("skipped") for k, v in runs.items() if k != "riskdata"):
             return "blocked", ",".join(result.get("blocked") or runs)
     if name in ("rolling_baseline", "ddgda") and (result.get("harvested") or {}).get("ok") is False:
         return "harvest_failed", str(result["harvested"].get("error"))
@@ -320,6 +381,50 @@ def _result_problem(name: str, result: dict[str, Any]) -> tuple[str, str] | None
     if name == "hyperparam" and not result.get("best_params"):
         return "failed", "no_completed_trial"
     return None
+
+
+PORTFOLIO_PARTS = ("riskdata", "topk_dropout", "soft_topk", "enhanced_indexing", "weekly_replay")
+
+
+def components(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Per-strategy outcome of a composite stage."""
+    out = {}
+    for k in PORTFOLIO_PARTS:
+        v = result.get(k)
+        if not isinstance(v, dict):
+            continue
+        st = str(v.get("status") or ("skipped" if v.get("skipped") else "ok" if v.get("ok") else "failed"))
+        if v.get("blocked_reason") and not v.get("ok"):
+            st = "blocked"
+        why = v.get("blocked_reason") or v.get("error") or v.get("reason")
+        out[k] = {"status": st, "reason": alerts.scrub(why) if why else None}
+    return out
+
+
+def partial_parts(rec: dict[str, Any]) -> list[str]:
+    return [k for k, v in (rec.get("components") or {}).items()
+            if v["status"] not in ("ok", "skipped", "not_scheduled", "standalone")]
+
+
+def _inputs_moved(cfg: dict[str, Any], conf: dict[str, Any]) -> tuple[str, str] | None:
+    from app.services.production import provider_version as pv
+    from app.services.production.publication import current_release_id
+
+    rr = conf["research_run"]
+    pinned = rr.get("provider_path")
+    if pinned and pv.content_version(pinned, cfg["paths"]["state_dir"]) != rr["data_version"]:
+        return "input_changed", "provider_updated_during_stage"
+    entry = rr.get("provider_entry") or cfg["paths"].get("provider_uri")
+    if entry and pinned and str(Path(entry).resolve()) != pinned:
+        return "superseded", f"newer_provider:{pv.content_version(entry, cfg['paths']['state_dir'])}"
+    now = current_release_id(cfg)
+    if now != rr.get("release_id"):
+        return "superseded", f"newer_release:{now}"
+    return None
+
+
+def _pythonpath() -> str:
+    return os.pathsep.join(filter(None, (str(STUDIO / "backend"), os.environ.get("PYTHONPATH"))))
 
 
 def _seed_ddgda(cfg: dict[str, Any], conf: dict[str, Any]) -> None:
@@ -339,8 +444,6 @@ def _seed_ddgda(cfg: dict[str, Any], conf: dict[str, Any]) -> None:
 
 def run_stage(cfg: dict[str, Any], conf: dict[str, Any], wd: Path, name: str, *,
               runner: Callable[..., dict[str, Any]] | None = None, args: tuple[str, ...] | None = None) -> dict[str, Any]:
-    from app.services.production.publication import data_version
-
     stage = STAGES[name]
     run_id = conf["research_run"]["run_id"]
     state = Path(cfg["paths"]["state_dir"])
@@ -353,34 +456,41 @@ def run_stage(cfg: dict[str, Any], conf: dict[str, Any], wd: Path, name: str, *,
             shutil.copytree(s, d)
     before = {(k, n): _fingerprint(Path(w[k]) / n) for k, n in _outputs(stage)}
     known = _candidates(conf)
+    from app.services.production import provider_version as pv
+
     env = {k: v for k, v in os.environ.items() if k not in ("QLIB_JOB_RUN_ID", "QLIB_JOB_LANE", "TMPDIR",
-                                                            "JOBLIB_TEMP_FOLDER")}
-    env.update(QLIB_RESEARCH_STAGE=name, QLIB_STUDIO_PIPELINE_CONFIG=str(wd / "pipeline.yaml"), PYTHONPATH=str(STUDIO / "backend"),
-               QLIB_SCRATCH_ROOT=str(wd / "scratch"))
+                                                            "JOBLIB_TEMP_FOLDER", pv.PIN_ENV, pv.VERSION_ENV,
+                                                            pv.ENTRY_ENV)}
+    env.update(QLIB_RESEARCH_STAGE=name, QLIB_STUDIO_PIPELINE_CONFIG=str(wd / "pipeline.yaml"),
+               PYTHONPATH=_pythonpath(), QLIB_SCRATCH_ROOT=str(wd / "scratch"))
+    rr = conf["research_run"]
+    if rr.get("data_version"):
+        env.update({pv.PIN_ENV: rr["provider_path"], pv.VERSION_ENV: rr["data_version"],
+                    pv.ENTRY_ENV: rr["provider_entry"]})
     env.setdefault("STUDIO_QLIB_KERNELS", str(max(1, (os.cpu_count() or 4) - 2)))
     if w.get("mlflow_uri"):
         env["MLFLOW_TRACKING_URI"] = env["QLIB_MLFLOW_URI"] = str(w["mlflow_uri"])
-    stale = data_version(cfg) != conf["research_run"]["data_version"]
-    if stale:
+    moved = _inputs_moved(cfg, conf)
+    if moved:
         rec = {"stage": name, "run_id": run_id, "started_at": ops_state.now_s(), "finished_at": ops_state.now_s(),
-               "ok": False, "status": "input_changed", "reason": "provider_updated_during_run"}
+               "ok": False, "status": moved[0], "reason": moved[1]}
         ops_state.record_stage(state, rec)
     else:
         rec = dict((runner or isolation.run_isolated)(
             [sys.executable, str(PIPE), *(args or stage.args)], cfg, stage=name, run_id=run_id,
             workdir=wd / "logs", cwd=STUDIO, env=env, state=state))
     shutil.rmtree(wd / "scratch", ignore_errors=True)
+    rec.setdefault("inputs", {k: rr.get(k) for k in ("release_id", "data_version", "signal_asof")})
     if rec.get("status") == "ok":
         out_file = Path(w["state_dir"]) / stage.state
         fresh = _fingerprint(out_file)
         result = ops_state.read(out_file) if fresh and fresh != before[("state_dir", stage.state)] else None
-        problem = None
         if not isinstance(result, dict):
             problem = ("missing_output", "stage_wrote_no_result")
-        elif data_version(cfg) != conf["research_run"]["data_version"]:
-            problem = ("input_changed", "provider_updated_during_stage")
         else:
-            problem = _result_problem(name, result)
+            if name in ("portfolio", "portfolio_topk"):
+                rec["components"] = components(result)
+            problem = _inputs_moved(cfg, conf) or _result_problem(name, result)
         if problem is None:
             try:
                 rec["adopted"] = adopt(cfg, conf, name, before, sorted(_candidates(conf) - known))
@@ -390,10 +500,14 @@ def run_stage(cfg: dict[str, Any], conf: dict[str, Any], wd: Path, name: str, *,
                 problem = ("adopt_failed", f"{type(e).__name__}:{e}")
         if problem is not None:
             rec.update(ok=False, status=problem[0], reason=alerts.scrub(problem[1]))
-        ops_state.record_stage(state, rec)
-    if rec.get("status") == "ok":
+    ops_state.record_stage(state, rec)
+    partial = partial_parts(rec)
+    if rec.get("status") == "ok" and partial:
+        alerts.raise_alert(state, target=ops_state.now_s()[:10], stage=f"research.{name}", reason="partial",
+                           detail=",".join(partial), severity="warn")
+    elif rec.get("status") == "ok":
         alerts.resolve(state, f"research.{name}")
-    else:
+    elif rec.get("status") != "superseded":
         alerts.raise_alert(state, target=ops_state.now_s()[:10], stage=f"research.{name}", reason=rec["status"],
                            detail=f"{rec.get('reason') or ''} exit={rec.get('exit_code')}")
     return rec
@@ -433,15 +547,39 @@ def run(cfg: dict[str, Any], stages: list[str], *, runner: Callable[..., dict[st
         state = cfg["paths"]["state_dir"]
         job = ops_state.begin_job(state, task, lane="research")
         out: dict[str, Any] = {"run_id": job["run_id"], "started_at": job["started_at"], "stages": {}}
+        lease = None
         try:
+            from app.services.production import provider_version as pv
+
+            uri = cfg["paths"].get("provider_uri")
+            while uri and (tree := Path(uri).resolve()).parent.name.endswith(".versions"):
+                lp = pv.lease_path(tree)
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                lease = lp.open("a+")
+                fcntl.flock(lease.fileno(), fcntl.LOCK_SH)
+                if tree.exists() and Path(uri).resolve() == tree:
+                    break
+                lease.close()
+                lease = None
             wd, conf = workspace(cfg, job["run_id"])
             out["inputs"] = conf["research_run"]
+            pending = list(stages)
             for name in stages:
+                pending.remove(name)
                 ops_state.write(ops_state.ops_dir(state) / "job_research.json",
-                                {**job, "stage": name, "stage_at": ops_state.now_s()})
+                                {**job, "stage": name, "stage_at": ops_state.now_s(), "pending": pending,
+                                 "release_id": conf["research_run"]["release_id"],
+                                 "data_version": conf["research_run"]["data_version"]})
+                if name == "weekly_replay" and "portfolio" in out["stages"] and weekly_plan(cfg) == "inline":
+                    out["stages"][name] = {"stage": name, "ok": True, "skipped": True, "status": "ok",
+                                           "reason": "deduplicated_with_portfolio"}
+                    continue
                 with _queue(cfg) as q:
-                    q.pop(name, None)
+                    entry = q.pop(name, None)
                 out["stages"][name] = run_stage(cfg, conf, wd, name, runner=runner, args=(args or {}).get(name))
+                if entry:
+                    out["stages"][name]["queued"] = entry
+                    ops_state.record_stage(state, out["stages"][name])
                 if out["stages"][name].get("status") == "leaked_processes":
                     break
             if after is not None:
@@ -452,13 +590,18 @@ def run(cfg: dict[str, Any], stages: list[str], *, runner: Callable[..., dict[st
             alerts.raise_alert(state, target=job["started_at"][:10], stage="research", reason=type(e).__name__,
                                detail=reason)
             raise
+        finally:
+            if lease is not None:
+                lease.close()
         failed = [n for n, r in out["stages"].items() if r.get("status") != "ok"]
-        out.update(ok=not failed, failed=failed, finished_at=ops_state.now_s())
+        partial = [n for n, r in out["stages"].items() if r.get("status") == "ok" and partial_parts(r)]
+        out.update(ok=not failed, failed=failed, partial=partial,
+                   status="failed" if failed else "degraded" if partial else "ok", finished_at=ops_state.now_s())
         # Inputs were copies; keep the run record, drop the bulky duplicates.
         shutil.rmtree(wd / "signals", ignore_errors=True)
         ops_state.write(wd / "run.json", out)
-        ops_state.end_job(state, job, status="degraded" if failed else "ok", exit_code=1 if failed else 0,
-                          reason=",".join(failed) or None)
+        ops_state.end_job(state, job, status="degraded" if failed or partial else "ok",
+                          exit_code=1 if failed else 0, reason=",".join(failed or partial) or None)
         alerts.resolve(state, "research")
         return out
 
@@ -535,9 +678,12 @@ def launch_detached(cfg: dict[str, Any], argv: tuple[str, ...] = ("research", "d
         return {"ok": False, "skipped": True, "status": "busy", "reason": "research_lane_busy"}
     from app.services.production.config import DEFAULT_CONFIG
 
+    from app.services.production import provider_version as pv
+
     env = {k: v for k, v in os.environ.items() if k not in ("QLIB_JOB_RUN_ID", "QLIB_JOB_LANE", "TMPDIR",
-                                                            "JOBLIB_TEMP_FOLDER")}
-    env.update(PYTHONPATH=str(STUDIO / "backend"), QLIB_STUDIO_PIPELINE_CONFIG=str(DEFAULT_CONFIG))
+                                                            "JOBLIB_TEMP_FOLDER", pv.PIN_ENV, pv.VERSION_ENV,
+                                                            pv.ENTRY_ENV)}
+    env.update(PYTHONPATH=_pythonpath(), QLIB_STUDIO_PIPELINE_CONFIG=str(DEFAULT_CONFIG))
     log = root(cfg) / "lane.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as f:

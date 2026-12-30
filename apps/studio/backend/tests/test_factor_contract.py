@@ -16,6 +16,9 @@ def _cfg(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
     (tmp_path / "reports").mkdir()
+    for sub, f, t in (("calendars", "day.txt", "2026-12-28\n"), ("instruments", "csi300.txt", "SH600000\t2026-01-01\t2026-12-28\n")):
+        (tmp_path / "cn" / sub).mkdir(parents=True)
+        (tmp_path / "cn" / sub / f).write_text(t)
     return {
         "paths": {"state_dir": str(state), "report_dir": str(tmp_path / "reports"),
                   "signal_dir": str(tmp_path / "signals"), "provider_uri": str(tmp_path / "cn"),
@@ -131,3 +134,61 @@ def test_canonical_form_matches_qlib_parser():
     exprs += ["($close+1)*(2 - $open)", "If($close>1, $open, 0)", "EMA($close, 0.5)", "Quantile($close, 10, 0.8)"]
     for e in exprs:
         assert str(parse_expression(e)) == validate_factor(e).canonical
+
+
+def _factor_world(n_days=252, n_codes=60):
+    import numpy as np
+    import pandas as pd
+
+    from app.services.production.universe import ExecutionScope
+
+    days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-01-01", periods=n_days)]
+    codes = [f"SH6{i:05d}" for i in range(n_codes)]
+    scope = ExecutionScope("csi800", {c: [(days[0], days[-1])] for c in codes}, {"market": {}})
+    idx = pd.MultiIndex.from_product([pd.to_datetime(days), codes], names=["datetime", "instrument"])
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=len(idx))
+    return days, codes, scope, pd.DataFrame({"factor": x, "label": x + rng.normal(size=len(idx))}, index=idx)
+
+
+def test_missing_sessions_stay_in_the_coverage_denominator():
+    import pandas as pd
+
+    days, _, scope, feat = _factor_world()
+    part = feat[feat.index.get_level_values("datetime").isin(pd.to_datetime(days[:30]))]
+    out = factor_gate.score_factor(part, days, scope, {})
+    assert out["coverage"] == pytest.approx(30 / 252) and round(out["coverage"] * 100, 2) == 11.90
+    assert out["failed_gates"] == ["coverage"] and not out["passed"]
+    assert out["day_failures"] == {"factor_missing": 222} and len(out["daily"]) == 252
+    full = factor_gate.score_factor(feat, days, scope, {})
+    assert full["coverage"] == 1.0 and full["passed"]
+
+
+def test_label_gaps_and_suspension_are_counted_per_session():
+    days, codes, scope, feat = _factor_world(5)
+    feat = feat.copy()
+    feat.loc[days[0], "label"] = float("nan")
+    out = factor_gate.score_factor(feat, days, scope, {}, suspensions={days[1]: set(codes[:20])})
+    assert out["daily"][0]["factor"] == 60 and out["daily"][0]["reason"] == "label_missing"
+    assert out["daily"][1]["expected"] == 40 and out["daily"][1]["both"] == 40
+
+
+def test_unknown_data_version_blocks_factor_admission(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg["paths"]["provider_uri"] = str(tmp_path / "none")
+    Path(cfg["paths"]["factor_candidates"]).write_text(yaml.safe_dump({"factors": [{"name": "m", "expression": "Mean($close,5)"}]}))
+    out = factor_gate.run_factor_gates(cfg)
+    assert out["accepted"] == [] and out["rejected"][0]["reason"] == "data_version_unknown"
+
+
+def test_exposure_reports_rank_correlation():
+    import numpy as np
+    import pandas as pd
+
+    from app.services.production.factor_gate import exposure
+
+    idx = pd.MultiIndex.from_product([pd.bdate_range("2026-01-01", periods=3), range(30)],
+                                     names=["datetime", "instrument"])
+    x = np.tile(np.arange(30.0), 3)
+    out = exposure(pd.DataFrame({"factor": x, "liq": -x}, index=idx), ["liq"])
+    assert out["rank_corr"]["liq"] == -1.0 and out["unmeasured"]

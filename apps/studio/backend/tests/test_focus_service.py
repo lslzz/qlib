@@ -60,6 +60,13 @@ def _items(board):
     return {x["instrument"]: x for x in board["watchlist_items"]}
 
 
+def test_missing_signal_text_names_no_fixed_universe():
+    from app.services.signal_gate import resolve_action
+
+    out = resolve_action(qlib_bias="missing", ensemble_side="flat", ensemble_strong=False, missing_pred=True)
+    assert out["gate"] == "missing_pred" and "CSI" not in out["detail"]
+
+
 def test_without_an_account_only_rank_and_evidence_are_shown(world):
     with world.make() as db:
         board = fs.get_focus_board("u", db=db)
@@ -155,3 +162,72 @@ def test_shadow_disclosure_separates_gross_net_and_provenance(world, tmp_path):
             "research_replay", w.release, "close", 3)
     finally:
         rs._SHADOW_CACHE["data"] = None
+
+
+def test_one_frozen_release_reads_the_same_everywhere(world, monkeypatch):
+    from datetime import datetime
+
+    world.cfg["market"] = {"instruments": "csi300", "execution_instruments": "csi800"}
+    with world.make() as db:
+        rs.update_portfolio_config(db, {"topk": 2, "n_drop": 1, "cash_balance": 100000.0})
+        desk = rs.cached_dashboard(db)
+        board = fs.get_focus_board("u", db=db)
+    plan = desk["plan"]
+    item = _items(board)[CODES[0]]
+    for k, v in board["provenance"].items():
+        assert plan["provenance"][k] == v == item["strategy"][k], k
+    assert item["strategy"]["pool"] == plan["universe"]["label"] == "CSI800 主板执行池"
+    assert item["strategy"]["size"] == plan["universe"]["size"] == len(CODES)
+    assert item["strategy"]["asof"] == plan["signal_asof"] == ASOF
+    ctx = board["account_context"]
+    assert ctx["account_version"] == desk["account_version"] and ctx["plan_id"] == plan["binding"]["plan_id"]
+    issued = json.loads((rs._plan_dir() / f"{ctx['plan_id']}.json").read_text())
+    assert issued["scores_release_id"] == board["provenance"]["scores_release_id"] == world.release
+    assert all(p["evidence"] is None and p["evidence_missing"] == "no_report" for p in desk["presets"])
+
+    # 14:50 recheck fetches new quotes and cancels the order that hit the limit.
+    world.clock.now = datetime(2026, 12, 18, 14, 50)
+    world.quotes.time = "2026-12-18 14:49:58"
+    real = rs._fetch_sina_quotes_many
+    monkeypatch.setattr(rs, "_fetch_sina_quotes_many",
+                        lambda i: {k: {**q, "change": 0.1 if k == CODES[0] else 0.0} for k, q in real(i).items()})
+    with world.make() as db:
+        again = rs.cached_dashboard(db, live_check=True)["plan"]
+    assert again["release_id"] == plan["release_id"] and again["signal_asof"] == plan["signal_asof"]
+    assert CODES[0] not in {o["instrument"] for o in again["buys"]}
+    assert _intent(CODES[0], again)["status"] == "untradable"
+    assert json.loads((rs._plan_dir() / f"{ctx['plan_id']}.json").read_text()) == issued
+
+
+def test_valuation_prices_do_not_light_up_fills(world):
+    from datetime import datetime
+
+    world.clock.now = datetime(2026, 12, 18, 21, 0)
+    world.quotes.time = "2026-12-18 15:00:01"
+    with world.make() as db:
+        rs.update_portfolio_config(db, {"cash_balance": 100000.0})
+        db.add(PortfolioPosition(instrument=CODES[0], name="a", shares=1000, avg_cost=10.0, entry_date="2026-11-01"))
+        db.commit()
+        plan = rs.cached_dashboard(db)["plan"]
+        board = fs.get_focus_board("u", db=db)
+    assert plan["binding"]["plan_id"] is None and plan["binding"]["blocked"] == "closed"
+    assert not any(o["executable"] for o in (*plan["buys"], *plan["sells"], *plan["holds"]))
+    assert not _items(board)[CODES[0]]["account_intent"]["executable"]
+    hold = next(h for h in plan["holds"] if h["instrument"] == CODES[0])
+    assert hold["valuation_use"] == "close" and hold["price_code"] == "closed"
+
+
+def test_desk_ranking_follows_the_execution_pool(world):
+    from pathlib import Path
+
+    world.cfg["market"] = {"execution_instruments": "csi800"}
+    d = Path(world.cfg["paths"]["provider_uri"]) / "instruments"
+    d.mkdir(parents=True)
+    (d / "csi800.txt").write_text("".join(f"{c}\t2020-01-01\t2099-12-31\n" for c in CODES[2:]))
+    _, asof, rows = rs.load_signal_snapshot()
+    assert asof == ASOF and [r["instrument"] for r in rows] == CODES[2:]
+    with world.make() as db:
+        assert rs.get_portfolio_dashboard(db)["plan"]["universe"]["membership"] == "verified"
+    (d / "csi800.txt").write_text(f"{CODES[0]}\t2020-01-01\t2021-01-01\n")
+    assert len(rs.load_signal_snapshot()[2]) == len(CODES)
+    assert rs._SIGNAL_CACHE["scope"]["membership"] == "membership_expired"

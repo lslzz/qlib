@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from datetime import date
 from pathlib import Path
 
 import pytest
@@ -32,8 +31,8 @@ echo "$url" >> "$FAKE_CURL_LOG"
 case "$url" in
   *api.github.com*)
     [[ "$FAKE_API" == "fail" ]] && exit 22
-    printf '{"tag_name":"%s","assets":[{"name":"qlib_bin.tar.gz","browser_download_url":"https://github.com/x/releases/download/%s/qlib_bin.tar.gz"}]}' \
-      "$FAKE_TAG" "$FAKE_TAG" > "$out"; exit 0 ;;
+    printf '{"tag_name":"%s","assets":[{"name":"qlib_bin.tar.gz","digest":"%s","browser_download_url":"https://github.com/x/releases/download/%s/qlib_bin.tar.gz"}]}' \
+      "$FAKE_TAG" "${FAKE_DIGEST:-}" "$FAKE_TAG" > "$out"; exit 0 ;;
   *ghfast*|*ghproxy*) exit 6 ;;
   */releases/latest) printf 'https://github.com/x/releases/tag/%s' "$FAKE_TAG"; exit 0 ;;
 esac
@@ -79,6 +78,11 @@ def sandbox(tmp_path):
     conf["paths"].update(signal_dir=str(prod / "signals"), report_dir=str(prod / "reports"),
                          state_dir=str(prod / "state"), qlib_root=str(root), provider_uri=str(live))
     conf.pop("ops", None)
+    import pandas as pd
+    exchange = tmp_path / "exchange.txt"
+    exchange.write_text("\n".join(d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-11-02", "2027-03-01")))
+    conf["data"] = {"contract": str(tmp_path / "none.json"), "require_admission": False,
+                    "exchange_calendar": str(exchange)}
     conf_path = tmp_path / "pipeline.yaml"
     conf_path.write_text(yaml.safe_dump(conf))
     hooks: list[str] = []
@@ -102,7 +106,8 @@ def sandbox(tmp_path):
     (stub / "curl").chmod(0o755)
 
     def run(
-        *args: str, release: Path | None = None, mode: str = "ok", api: str = "ok"
+        *args: str, release: Path | None = None, mode: str = "ok", api: str = "ok", digest: str = "",
+        now: str = "2026-12-29T20:30:00"
     ) -> subprocess.CompletedProcess:
         env = {
             **os.environ,
@@ -113,7 +118,7 @@ def sandbox(tmp_path):
             "QLIB_DATA_ALERT_WEBHOOK_URL": f"http://127.0.0.1:{server.server_port}/feishu.cn",
             "QLIB_STUDIO_PIPELINE_CONFIG": str(conf_path),
             "MAX_WAIT_SEC": "5", "POLL_SEC": "0.2",
-            "FAKE_TAG": TAG,
+            "FAKE_TAG": TAG, "FAKE_DIGEST": digest, "QLIB_UPDATE_NOW": now,
             "FAKE_TAR": str(release or ""),
             "FAKE_MODE": mode,
             "FAKE_API": api,
@@ -132,7 +137,7 @@ def sandbox(tmp_path):
         return tar, end
 
     yield {"hooks": hooks, "prod": prod, "root": root, "live": live, "live_end": live_end, "state": state, "yamls": yamls,
-           "run": run, "make_release": make_release, "tmp": tmp_path}
+           "run": run, "make_release": make_release, "tmp": tmp_path, "exchange": exchange, "conf": conf_path}
     server.shutdown()
 
 
@@ -144,7 +149,6 @@ def _status(sb) -> dict:
     return json.loads((sb["state"] / "data_update_status.json").read_text())
 
 
-WEEKDAY = date.today().weekday() < 5
 
 
 def test_good_release_is_installed_without_sina_patch(sandbox):
@@ -158,10 +162,11 @@ def test_good_release_is_installed_without_sina_patch(sandbox):
     assert list(sandbox["live"].parent.glob("cn_data.bak_*"))
     assert all(f"end_time: {end}" in y.read_text() for y in sandbox["yamls"])
     assert "patch_cn_data_today_scaled" not in p.stdout and "sina scaled patch" not in p.stdout
-    if WEEKDAY:
-        assert _status(sandbox)["status"] == "stale"
-        hook = "".join(sandbox["hooks"])
-        assert "数据停更" in hook and "msg_type" in hook
+    st = _status(sandbox)
+    assert st["status"] == "stale" and st["data_version"].startswith("dv1-") and st["run_id"]
+    assert sandbox["live"].resolve().name == st["data_version"]
+    hook = "".join(sandbox["hooks"])
+    assert "数据停更" in hook and "msg_type" in hook
 
 
 def test_download_failure_keeps_live_and_resumes_on_retry(sandbox):
@@ -173,8 +178,7 @@ def test_download_failure_keeps_live_and_resumes_on_retry(sandbox):
     part = sandbox["root"] / ".qlib" / "update_workdir" / f"qlib_bin_{TAG}.tar.gz.part"
     assert part.exists() and part.stat().st_size > 0
     assert "sina scaled patch" not in p.stdout
-    if WEEKDAY:
-        assert _status(sandbox)["reason"] == f"download_failed:{TAG}"
+    assert _status(sandbox)["reason"] == f"download_failed:{TAG}"
 
     p2 = sandbox["run"]("--retry-release", "--data-only", release=tar)
     assert p2.returncode == 0, p2.stdout + p2.stderr
@@ -229,3 +233,55 @@ def test_publish_failure_keeps_exit_code_and_alerts(sandbox, tmp_path):
 
     assert not lock_held(sandbox["prod"] / "state/.pipeline_cron.lock")
     assert len(list((studio / "logs").glob("daily_cn_data_update_*.log"))) == 1
+
+
+def test_revision_recovery_and_calendar_states(sandbox):
+    import hashlib
+
+    tar, end = sandbox["make_release"]()
+    sha = hashlib.sha256(tar.read_bytes()).hexdigest()
+    p = sandbox["run"]("--data-only", release=tar, digest=f"sha256:{sha}", now=f"{end}T20:30:00")
+    assert p.returncode == 0 and _status(sandbox)["status"] == "ok"
+    first = _status(sandbox)["data_version"]
+
+    (sandbox["state"] / "last_release_tag").write_text("2026-12-14\n")
+    p = sandbox["run"]("--data-only", digest=f"sha256:{sha}", now="2026-12-12T10:00:00")
+    assert "recovering interrupted install" in p.stdout and _status(sandbox)["status"] == "ok"
+
+    tar2, _ = sandbox["make_release"]()
+    src = sandbox["tmp"] / tar2.name.removesuffix(".tar.gz") / "REVISION"
+    src.write_text("same day revision")
+    with tarfile.open(tar2, "w:gz") as t:
+        t.add(src.parent, arcname="qlib_bin")
+    sha2 = hashlib.sha256(tar2.read_bytes()).hexdigest()
+    p = sandbox["run"]("--data-only", release=tar2, digest="sha256:" + "0" * 64)
+    assert "archive digest mismatch" in p.stdout and sandbox["live"].resolve().name == first
+    p = sandbox["run"]("--data-only", release=tar2, digest=f"sha256:{sha2}")
+    assert "was revised upstream" in p.stdout and sandbox["live"].resolve().name != first
+
+    p = sandbox["run"]("--data-only", "--skip-github", now="2026-12-26T10:00:00")
+    assert p.returncode == 0 and _status(sandbox)["status"] == "no_session"
+
+    conf = yaml.safe_load(sandbox["conf"].read_text())
+    conf["data"].pop("exchange_calendar")
+    sandbox["conf"].write_text(yaml.safe_dump(conf))
+    p = sandbox["run"]("--data-only", "--skip-github")
+    assert _status(sandbox)["status"] == "unknown"
+    conf["paths"]["provider_uri"] = str(sandbox["tmp"] / "other")
+    sandbox["conf"].write_text(yaml.safe_dump(conf))
+    assert sandbox["run"]("--skip-github").returncode == 5
+    assert _status(sandbox)["reason"] == "provider_mismatch"
+
+
+def test_zero_exit_without_receipt_is_not_done(sandbox):
+    studio = sandbox["root"] / "apps/studio"
+    (studio / "scripts").unlink()
+    (studio / "scripts").mkdir()
+    for f in (STUDIO / "scripts").iterdir():
+        if f.name not in ("production_pipeline.py", "daily_cn_data_update.sh"):
+            (studio / "scripts" / f.name).symlink_to(f)
+    (studio / "scripts/production_pipeline.py").write_text("print('done')\n")
+    shutil.copy(SCRIPT, studio / "scripts/daily_cn_data_update.sh")
+    p = sandbox["run"]("--skip-github")
+    assert p.returncode == 4, p.stdout
+    assert "unconfirmed publication" in p.stdout and "==== done" not in p.stdout

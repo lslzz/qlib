@@ -266,8 +266,9 @@ def portfolio_client(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(rs, "load_latest_signal_rankings", lambda: ("2026-12-17", ranked_mock))
     monkeypatch.setattr(rs, "load_industry_map", lambda auto_refresh=True: (ind_mock, {"count": 5, "source": "mock", "updated_at": "2026-12-18"}))
     for q in quotes_mock.values():
-        q["quote_time"] = "2026-12-18 15:00:00"
-    monkeypatch.setattr(rs, "_now", lambda: __import__("datetime").datetime(2026, 12, 18, 15, 30))
+        q["quote_time"] = "2026-12-18 14:44:00"
+    monkeypatch.setattr(rs, "_now", lambda: __import__("datetime").datetime(2026, 12, 18, 14, 45))
+    monkeypatch.setattr(rs, "_load_reference_prices", lambda i, a: {})
     monkeypatch.setattr(rs, "_session_days", lambda: ["2026-12-17", "2026-12-18"])
     monkeypatch.setattr(rs, "_fetch_sina_quotes_many", lambda insts: {i: quotes_mock.get(i, {}) for i in insts})
     monkeypatch.setattr(rs, "load_vol_20d", lambda insts, asof: {i: 0.025 for i in insts})
@@ -338,7 +339,7 @@ def portfolio_client(tmp_path: Path, monkeypatch):
         app.dependency_overrides.pop(get_db, None)
 
 
-def test_portfolio_api_full_lifecycle(portfolio_client: TestClient):
+def test_portfolio_api_full_lifecycle(portfolio_client: TestClient, monkeypatch):
     # 1. Initial dashboard uses default top10 preset & 300k capital
     r = portfolio_client.get("/api/portfolio/dashboard")
     assert r.status_code == 200
@@ -372,6 +373,7 @@ def test_portfolio_api_full_lifecycle(portfolio_client: TestClient):
         json={
             "trade_date": "2026-12-18",
             "signal_asof": "2026-12-17",
+            "source": "manual",
             "orders": [
                 {"instrument": "SH600183", "name": "生益科技", "side": "BUY", "shares": 1000, "price": 30.0, "reason": "建仓"},
                 {"instrument": "SZ000858", "name": "五粮液", "side": "BUY", "shares": 300, "price": 120.0, "reason": "建仓"},
@@ -391,7 +393,7 @@ def test_portfolio_api_full_lifecycle(portfolio_client: TestClient):
     assert after["plan"]["live_checked"] is True
     assert after["plan"]["summary"]["position_count"] == 2
     assert len(after["trades"]) == 2
-    assert len(after["account_nav"]) == 1
+    assert after["account_nav"] == []
 
     # 6. Rankings endpoint marks held stocks
     r_rk = portfolio_client.get("/api/portfolio/rankings?limit=10")
@@ -405,12 +407,22 @@ def test_portfolio_api_full_lifecycle(portfolio_client: TestClient):
     assert r_del.status_code == 200
 
     # 8. Daily NAV snapshot endpoint is idempotent per date
+    from datetime import datetime
+
+    from app.services import rebalance_service as rs
+
+    assert portfolio_client.post("/api/portfolio/snapshot?snap_date=2026-12-18").status_code == 409
+    fetch = rs._fetch_sina_quotes_many
+    monkeypatch.setattr(rs, "_now", lambda: datetime(2026, 12, 18, 15, 30))
+    monkeypatch.setattr(rs, "_fetch_sina_quotes_many", lambda i: {
+        k: {**v, "quote_time": "2026-12-18 15:00:00"} for k, v in fetch(i).items()})
     r_s1 = portfolio_client.post("/api/portfolio/snapshot?snap_date=2026-12-18")
     assert r_s1.status_code == 200
     assert r_s1.json()["ok"] is True
     r_s2 = portfolio_client.post("/api/portfolio/snapshot?snap_date=2026-12-18")
     assert r_s2.status_code == 200
-    assert r_s2.json()["snap_date"] == "2026-12-18"
+    assert r_s2.json()["snap_date"] == "2026-12-18" and r_s2.json()["unchanged"]
+    assert len(portfolio_client.get("/api/portfolio/dashboard").json()["account_nav"]) == 1
 
     # 9. Webhook notify dry-run renders markdown with event risk alert; missing URL fails with 400
     r_dry = portfolio_client.post("/api/portfolio/notify", json={"live_check": True, "dry_run": True})

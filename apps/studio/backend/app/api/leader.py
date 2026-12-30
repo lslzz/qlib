@@ -56,4 +56,7 @@ def decision_leaders(
         hot_leaders=[HotLeader(**x) for x in result.get("hot_leaders") or []],
         summary=SummaryMetrics(**summary) if summary else SummaryMetrics(),
         warnings=result.get("warnings") or [],
+        release_id=result.get("release_id"),
+        provenance=result.get("provenance") or {},
+        cache=result.get("cache") or {},
     )

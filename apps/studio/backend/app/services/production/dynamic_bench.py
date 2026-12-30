@@ -19,6 +19,7 @@ from app.services.production.time_contract import (
     label_future_offsets,
     provider_calendar,
     strict_segments,
+    task_manifest,
 )
 
 
@@ -55,9 +56,10 @@ def strict_rolling_mixin(rolling_cls):
     class _StrictRollingTasks(rolling_cls):  # type: ignore[misc,valid-type]
         def get_task_list(self):
             task_l = super().get_task_list()
-            self.time_contract = enforce_tasks_strict(
-                _qlib_calendar(), task_l, max_future=int(self.horizon) + 1
-            )
+            cal = _qlib_calendar()
+            self.time_contract = enforce_tasks_strict(cal, task_l, max_future=int(self.horizon) + 1)
+            label = f"Ref($close, -{int(self.horizon) + 1}) / Ref($close, -1) - 1"
+            self.time_contract["manifest"] = task_manifest(cal, task_l, label=label)
             return task_l
 
     return _StrictRollingTasks
@@ -293,7 +295,18 @@ def ddgda_working_dir(cfg: dict[str, Any], step: int) -> Path:
     caps = cfg.get("capabilities", {}).get("dynamic_bench") or {}
     state_root = Path(caps.get("ddgda_cache_root") or cfg["paths"]["state_dir"])
     state_root.mkdir(parents=True, exist_ok=True)
-    prefix = f"ddgda_{bench_market(cfg)}_h{rolling_horizon(cfg)}_s{step}_"
+    import hashlib
+    import json
+
+    from app.services.production.publication import data_version
+
+    segs = caps.get("ddgda_segments") or caps.get("segments") or {}
+    body = {"data": data_version(cfg), "label": "".join(str(cfg["label"]["expression"]).split()),
+            "segments": {k: str(v) for k, v in segs.items()},
+            "meta": [caps.get(k) for k in ("ddgda_train_start", "ddgda_meta_1st_train_end", "ddgda_meta_window",
+                                           "sim_task_model", "ddgda_model")]}
+    ident = hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()[:10]
+    prefix = f"ddgda_{bench_market(cfg)}_h{rolling_horizon(cfg)}_s{step}_{ident}_"
     fresh = state_root / f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S')}"
     if caps.get("ddgda_working_dir"):
         working_dir = Path(caps["ddgda_working_dir"])
@@ -440,6 +453,7 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             task_l = rg(tpl)
             cal = _qlib_calendar()
             assert_tasks_strict(cal, task_l, max_future=int(self.horizon) + 1)
+            self.meta_manifest = task_manifest(cal, task_l, label=cfg["label"]["expression"])
             params = dict(
                 step=self.step,
                 segments=meta_train_cutoff(cal, self.segments, max_future=int(self.horizon) + 1),
@@ -490,6 +504,7 @@ def run_ddgda(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "meta": meta,
         "conf_path": str(conf_path),
         "working_dir": str(working_dir),
+        "meta_task_manifest": getattr(runner, "meta_manifest", None),
         "exp_name": ddgda_exp,
         "harvested": harvested,
         "step": step,

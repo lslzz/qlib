@@ -277,6 +277,9 @@ def test_workspace_keeps_release_provenance_and_private_caches(cfg):
     first = pub.current_release_id(cfg)
     pub.publish_release(cfg, _pred(("2026-12-25", "2026-12-26")), {}, producer="test")
     (Path(cfg["paths"]["state_dir"]) / "riskdata/20261225").mkdir(parents=True)
+    assert not Path(research.workspace(cfg, "w0")[1]["capabilities"]["portfolio"]["riskdata_root"]).exists()
+    (Path(cfg["paths"]["state_dir"]) / "riskdata/identity.json").write_text(
+        json.dumps({"data_version": pub.data_version(cfg)}))
     wd, conf = research.workspace(cfg, "w1")
     assert (pub.releases_root(conf) / first / pub.MANIFEST).is_file()
     risk = Path(conf["capabilities"]["portfolio"]["riskdata_root"])
@@ -381,3 +384,99 @@ print(R.exp_manager.uri)
                          timeout=120)
     assert out.returncode == 0, out.stderr[-2000:]
     assert f"file:{store}" in out.stdout.splitlines() and not (tmp_path / "mlruns").exists()
+
+
+def test_production_init_leaves_the_research_mlflow_store(tmp_path):
+    store = tmp_path / "lane_mlruns"
+    provider = tmp_path / "cn"
+    for d in ("calendars", "instruments", "features"):
+        (provider / d).mkdir(parents=True)
+    (provider / "calendars" / "day.txt").write_text("2026-12-25\n")
+    (provider / "instruments" / "all.txt").write_text("")
+    code = f"""
+import os
+from qlib.config import C
+from app.services.production.common import ensure_qlib
+exp = C.__dict__["_default_config"]["exp_manager"]["kwargs"]
+before = exp["uri"]
+lane = {{"paths": {{"provider_uri": {str(provider)!r}, "mlflow_uri": {"file:" + str(store)!r}}}, "research_run": {{"run_id": "r"}}}}
+core = {{"paths": {{"provider_uri": {str(provider)!r}}}}}
+ensure_qlib(lane)
+ensure_qlib(lane)
+os.environ["QLIB_RESEARCH_STAGE"] = "train"
+ensure_qlib(core)
+assert exp["uri"] == lane["paths"]["mlflow_uri"]
+del os.environ["QLIB_RESEARCH_STAGE"]
+ensure_qlib(core)
+assert exp["uri"] == before and "QLIB_MLFLOW_URI" not in os.environ
+"""
+    env = {k: v for k, v in os.environ.items() if k not in ("QLIB_MLFLOW_URI", "QLIB_RESEARCH_STAGE")}
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True,
+                         timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+
+
+
+
+
+@pytest.mark.parametrize("flags,mode", [({}, "off"), ({"standalone": True}, "standalone"), ({"enabled": True}, "inline"),
+                                      ({"enabled": True, "standalone": True}, "conflict")])
+def test_weekly_replay_schedule(cfg, monkeypatch, flags, mode):
+    from app.services.production import pipeline, portfolio_run, weekly_replay
+
+    cfg["capabilities"]["portfolio"]["weekly_replay"] = flags
+    assert research.weekly_plan(cfg) == mode
+    plan = pipeline._capabilities_plan(cfg)
+    for fn in ("prepare_riskdata", "run_topk_dropout", "run_soft_topk", "run_enhanced_indexing"):
+        monkeypatch.setattr(portfolio_run, fn, lambda c: {"ok": True})
+    calls = []
+    monkeypatch.setattr(weekly_replay, "run_weekly_replay", lambda c: calls.append(1) or {"ok": True})
+    out = portfolio_run.run_portfolio(cfg)
+    for st in plan:
+        if st == "weekly_replay":
+            portfolio_run.run_portfolio(cfg, mode="weekly")
+    assert len(calls) == (1 if mode in ("inline", "standalone") else 0)
+    if not calls or mode != "inline":
+        assert out["weekly_replay"]["status"] == {"off": "not_scheduled", "standalone": "standalone",
+                                                  "conflict": "config_conflict"}[mode]
+
+
+def test_duplicate_weekly_request_runs_once_and_partial_is_visible(cfg):
+    cfg["capabilities"]["portfolio"]["weekly_replay"] = {"enabled": True}
+    seen = []
+
+    def effect(conf, stage):
+        seen.append(stage)
+        (Path(conf["paths"]["state_dir"]) / "last_portfolio.json").write_text(json.dumps({
+            "topk_dropout": {"ok": True}, "enhanced_indexing": {"ok": False, "status": "blocked",
+                                                                  "blocked_reason": "no_benchmark_weights"}}))
+
+    out = research.run(cfg, ["portfolio", "weekly_replay"], runner=_runner(effect))
+    assert seen == ["portfolio"] and out["status"] == "degraded" and out["partial"] == ["portfolio"]
+    comp = out["stages"]["portfolio"]["components"]
+    assert comp["enhanced_indexing"] == {"status": "blocked", "reason": "no_benchmark_weights"}
+    assert out["stages"]["weekly_replay"]["skipped"]
+
+
+def test_release_change_during_research_is_superseded(cfg):
+    def effect(conf, stage):
+        _write_interp(conf, stage)
+        assert conf["research_run"]["owners"] and conf["research_run"]["data_end"] == "2026-12-25"
+        pub.publish_release(cfg, _pred(), {}, producer="other")
+
+    out = research.run(cfg, ["interpret"], runner=_runner(effect))
+    assert out["stages"]["interpret"]["status"] == "superseded"
+    assert not results(cfg, "report_dir").exists()
+
+
+def test_locate_ignores_copied_mtime(cfg):
+    import os
+
+    r = results(cfg, "state_dir")
+    r.mkdir(parents=True)
+    (r / "last_interpret.json").write_text(json.dumps({"research_run_id": "20261229T100000-x-1"}))
+    p = Path(cfg["paths"]["state_dir"]) / "last_interpret.json"
+    p.write_text(json.dumps({"finished_at": "2026-12-01 10:00:00"}))
+    os.utime(r / "last_interpret.json", (0, 0))
+    assert locate(cfg, "state_dir", "last_interpret.json") == r / "last_interpret.json"

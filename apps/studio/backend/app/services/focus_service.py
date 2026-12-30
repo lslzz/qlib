@@ -31,11 +31,17 @@ from app.services.prediction_tracker import (
     learning_stats,
 )
 from app.services.probability_calibrate import (
+    ENGINE_1D,
+    ENGINE_5D,
+    admit_samples,
     calibrate_from_percentile,
     load_history,
+    market_sessions,
     probability_event,
     provider_days,
     ret5_evidence,
+    session_after,
+    training_cutoff,
 )
 from app.services.relative_strength import compute_relative_strength, load_benchmark_closes
 from app.services.retrospective import evaluate_score_retrospective
@@ -106,9 +112,9 @@ def _load_focus_snapshot(asof: str, instruments: list[str]) -> dict[str, pd.Data
     import qlib
     from qlib.constant import REG_CN
     from qlib.data import D
-    from app.core.config import DEFAULT_QLIB_DATA_PATH
+    from app.core.config import qlib_data_path
 
-    qlib.init(provider_uri=DEFAULT_QLIB_DATA_PATH, region=REG_CN)
+    qlib.init(provider_uri=qlib_data_path(), region=REG_CN)
     fields = ["$close", "$open", "$high", "$low", "$volume", "$change"]
     start = (pd.Timestamp(asof) - pd.Timedelta(days=420)).strftime("%Y-%m-%d")
     df = D.features(instruments, fields, start_time=start, end_time=asof, freq="day")
@@ -247,10 +253,13 @@ def _analyze_one(
     ev_ctx = evidence or {}
     hist, cal = ev_ctx.get("history"), ev_ctx.get("calendar")
     gen = ev_ctx.get("generated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    bundle, adm = ev_ctx.get("model_bundle"), ev_ctx.get("admitted") or {}
     horizon = probability_event("up_1d", heur["p_up_raw"] if day_ret is not None else None, asof=asof,
-                                engine_version="heuristic_v1+qlib", history=hist, calendar=cal, generated_at=gen,
-                                data_quality="ok" if pct is not None else "no_model_score")
-    calib = calibrate_from_percentile(pct, asof=asof, history=hist, calendar=cal, generated_at=gen)
+                                engine_version=ENGINE_1D, history=hist, calendar=cal, generated_at=gen,
+                                data_quality="ok" if pct is not None else "no_model_score",
+                                model_version=bundle, admitted=adm.get("up_1d"))
+    calib = calibrate_from_percentile(pct, asof=asof, history=hist, calendar=cal, generated_at=gen,
+                                      model_version=bundle, admitted=adm.get("up_5d"))
     rank_ev = ret5_evidence(pct, asof=asof, model_version=ev_ctx.get("model_version"), generated_at=gen)
     events = {"up_1d": horizon, "up_5d": calib, "ret5_rank": rank_ev}
 
@@ -359,9 +368,14 @@ def _analyze_one(
             "source": source,
             "release_id": ev_ctx.get("release_id"),
             "model_version": ev_ctx.get("model_version"),
+            "model_bundle": bundle,
+            "scores_release_id": ev_ctx.get("scores_release_id"),
+            "data_version": ev_ctx.get("data_version"),
+            "input_scope": {"pool_size": len(all_score_vals), "bars_through": asof},
             "generated_at": gen,
-            "events": {k: {f: e.get(f) for f in ("raw_p_up", "calibrated_p_up", "p_up", "engine_version",
-                                                 "calibration_version", "outcome_field", "data_quality")}
+            "events": {k: {f: e.get(f) for f in ("event_id", "raw_p_up", "calibrated_p_up", "p_up", "engine_version",
+                                                 "calibration_version", "outcome_field", "data_quality",
+                                                 "target_session", "training_cutoff", "admitted_samples")}
                        for k, e in events.items() if k != "ret5_rank"},
         }
     return row, log_row
@@ -413,7 +427,17 @@ def _strategy_snapshot(pred: dict[str, Any]) -> dict[str, Any]:
         rid, asof, rows = release_id, None, []
     state = "ok" if rows and rid == release_id else "unavailable"
     ranks = {r["instrument"]: r for r in rows} if state == "ok" else {}
-    return {"state": state, "release_id": rid, "asof": asof, "size": len(ranks), "ranks": ranks}
+    pool = rs.pool_label()
+    return {"state": state, "release_id": rid, "asof": asof, "size": len(ranks), "ranks": ranks, "pool": pool,
+            "provenance": provenance(pred)}
+
+
+def provenance(pred: dict[str, Any]) -> dict[str, Any]:
+    status = pred.get("scores_status") or ("unknown" if pred.get("release_id") else "legacy_unverified")
+    return {"scores_release_id": pred.get("scores_release_id"), "scores_status": status,
+            "reference_only": status != "official", "published_at": pred.get("published_at"),
+            "effective_from": pred.get("effective_from"), "data_version": pred.get("data_version"),
+            "data_quality": pred.get("data_quality"), "model_version": pred.get("model_version")}
 
 
 def _attach_strategy(row: dict[str, Any], snap: dict[str, Any]) -> None:
@@ -424,9 +448,10 @@ def _attach_strategy(row: dict[str, Any], snap: dict[str, Any]) -> None:
         status = "ranked"
     else:
         status = "out_of_pool" if row.get("model_score") is not None else "no_signal"
-    row["strategy"] = {"status": status, "pool": "执行台主板候选池", "release_id": snap["release_id"],
+    row["strategy"] = {"status": status, "pool": snap.get("pool") or "执行台主板候选池", "release_id": snap["release_id"],
                        "asof": snap["asof"], "rank": r["rank"] if r else None,
-                       "percentile": r["percentile"] if r else None, "size": snap["size"]}
+                       "percentile": r["percentile"] if r else None, "size": snap["size"],
+                       **(snap.get("provenance") or {})}
 
 
 def _rows(board: dict[str, Any]) -> list[dict[str, Any]]:
@@ -451,8 +476,13 @@ def with_account_intent(board: dict[str, Any], db: Any = None) -> dict[str, Any]
                 candidate = desk.get("plan") or {}
                 context.update(release_id=desk.get("release_id"), checked_at=candidate.get("checked_at"),
                                signal_asof=candidate.get("signal_asof"), schedule=candidate.get("schedule"),
-                               cache=desk.get("cache"))
-                same = desk.get("release_id") == release_id and candidate.get("signal_asof") == board.get("asof")
+                               cache=desk.get("cache"), account_version=desk.get("account_version"),
+                               **{k: (candidate.get("binding") or {}).get(k)
+                                  for k in ("plan_id", "review_deadline", "blocked")},
+                               scores_release_id=(candidate.get("provenance") or {}).get("scores_release_id"))
+                mine = (board.get("provenance") or {}).get("scores_release_id")
+                same = desk.get("release_id") == release_id and candidate.get("signal_asof") == board.get("asof") \
+                    and (mine is None or mine == context["scores_release_id"])
                 if candidate.get("signal_asof") and same:
                     plan, context["state"] = candidate, "ok"
                 else:
@@ -588,9 +618,17 @@ def _focus_board(
                 money_flows[inst] = dict(missing_mf)
                 fut.cancel()
 
-    evidence = {"history": load_history(), "calendar": provider_days(),
-                "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "release_id": pred.get("release_id"), "model_version": pred.get("model_version")}
+    history, sessions = load_history(), market_sessions() or provider_days()
+    gen = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    bundle = pred.get("model_bundle") or pred.get("model_version")
+    cutoff = training_cutoff(asof, gen, sessions)
+    evidence = {"history": history, "calendar": sessions, "generated_at": gen,
+                "release_id": pred.get("release_id"), "model_version": pred.get("model_version"),
+                "model_bundle": bundle, "scores_release_id": pred.get("scores_release_id"),
+                "data_version": pred.get("data_version"),
+                "admitted": {e: admit_samples(e, history, asof=asof, cutoff=cutoff, engine_version=v,
+                                              model_version=bundle, calendar=sessions)
+                             for e, v in (("up_1d", ENGINE_1D), ("up_5d", ENGINE_5D))}}
     analyzed: dict[str, dict[str, Any]] = {}
     log_rows: list[dict[str, Any]] = []
     board_banners: list[str] = []
@@ -740,6 +778,7 @@ def _focus_board(
         "asof": asof,
         "run_id": run_id,
         "release_id": pred.get("release_id"),
+        "provenance": provenance(pred),
         "universe": "当日主板龙头（临时）+ 主板自选（每日分析）",
         "note": (
             "自选只保留可买主板，每天都会完整分析；"
@@ -761,32 +800,64 @@ def _focus_board(
     return {**result, "stale": False, "cache": cache_meta(cache_key, hit=False)}, log_rows
 
 
-def record_focus_predictions(tracking_uri: str, *, job: str, now: datetime | None = None) -> dict[str, Any]:
-    """Record the focus events of one session; the first record of a day is kept.
+def _now() -> datetime:
+    return datetime.now()
 
-    Refuses once the next session has opened, so a late run cannot log a
-    prediction for an event that has already begun.
+
+def record_focus_predictions(tracking_uri: str, *, job: str, now: datetime | None = None,
+                             clock: Any = None) -> dict[str, Any]:
+    """Record the focus events of one session; the first record of each identity is kept.
+
+    The window runs from this batch's availability to the next open and is
+    rechecked at commit. Anything committed outside it is kept only as diagnostics.
     """
-    from app.core.config import DEFAULT_QLIB_DATA_PATH
-    from app.services.production.publication import effective_from
+    from app.services.prediction_tracker import DIAGNOSTIC, FORMAL
 
     if not str(job or "").strip():
         raise ValueError("job identity required")
-    now = now or datetime.now()
+    tick = clock or ((lambda: now) if now is not None else _now)
+    fmt = lambda t: t.strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+    started = fmt(tick())
     removed = prune_non_tradeable()
     board, rows = _focus_board(tracking_uri, refresh=True)
+    generated = fmt(tick())
     asof = board.get("asof")
     out = {"ok": False, "job": job, "asof": asof, "release_id": board.get("release_id"),
-           "candidates": len(rows), "added": 0, "pruned_watchlist": removed}
+           "candidates": len(rows), "added": 0, "pruned_watchlist": removed,
+           "started_at": started, "generated_at": generated}
     if not asof:
         return {**out, "reason": "no_signal"}
     day = str(asof)[:10]
-    start = f"{day} 15:00:00"
-    opens = effective_from({"paths": {"provider_uri": str(DEFAULT_QLIB_DATA_PATH)}}, start, day)
-    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
-    if not (start <= stamp < opens):
-        return {**out, "skipped": True, "reason": f"outside_recording_window:{start}..{opens}"}
-    out["added"] = append_predictions([{**r, "recorded_by": job} for r in rows])
+    prov = board.get("provenance") or {}
+    sessions = market_sessions()
+    nxt = session_after(sessions, day)
+    start = max(f"{day} 15:00:00", str(prov.get("published_at") or ""))
+    opens = f"{nxt} 09:30:00" if nxt else None
+    verdict: dict[str, Any] = {}
+
+    def stamp(r: dict[str, Any]) -> dict[str, Any]:
+        if not verdict:
+            committed = fmt(tick())
+            why = ("calendar_unknown" if opens is None else
+                   f"outside_recording_window:{start}..{opens}" if not (start <= started <= generated <= committed < opens)
+                   else f"unofficial_scores:{prov.get('scores_status')}" if prov.get("reference_only", True)
+                   else "model_version_unknown" if not r.get("model_bundle") else None)
+            verdict.update(committed_at=committed, reason=why)
+        evs = {}
+        for k, e in (r.get("events") or {}).items():
+            h = 1 if k == "up_1d" else 5
+            evs[k] = {**e, "target_session": session_after(sessions, day, h)}
+        return {**r, "events": evs, "started_at": started, "generated_at": generated,
+                "committed_at": verdict["committed_at"], "window_start": start, "deadline": opens,
+                "record_kind": DIAGNOSTIC if verdict["reason"] else FORMAL, "diagnostic_reason": verdict["reason"]}
+
+    added = append_predictions([{**r, "recorded_by": job} for r in rows], stamp=stamp)
+    if not verdict:
+        stamp({"events": {}, "model_bundle": "none"})
+    out.update(committed_at=verdict["committed_at"], window=[start, opens])
+    if verdict["reason"]:
+        return {**out, "skipped": True, "reason": verdict["reason"], "diagnostic_added": added}
+    out["added"] = added
     out["ok"] = True
     return out
 

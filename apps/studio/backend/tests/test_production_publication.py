@@ -269,3 +269,63 @@ def test_failed_model_swap_leaves_no_orphan_release(cfg):
     with pytest.raises(RuntimeError):
         pub.publish_release(cfg, _pred(["2026-12-23"]), {}, producer="train_publish", pre_commit=_boom)
     assert sorted(p.name for p in pub.releases_root(cfg).iterdir()) == before
+
+
+@pytest.mark.parametrize("start", ["empty", "legacy", "current"])
+def test_migration_rehearsal_only_counts_days_after_the_boundary(cfg, monkeypatch, start):
+    days = ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24"]
+    if start == "legacy":
+        _legacy(cfg, tuple(days[:2]))
+    elif start == "current":
+        monkeypatch.setattr(pub, "clock", lambda: f"{days[1]} 21:00:00")
+        pub.publish_release(cfg, _pred(days[:2], 1), {}, producer="online_update")
+    first = 2 if start != "empty" else 0
+    for k in range(max(first, 1), 4):
+        monkeypatch.setattr(pub, "clock", lambda k=k: f"{days[k]} 21:00:00")
+        pub.publish_release(cfg, _pred(days[:k + 1], 1), {}, producer="online_update")
+    rel = pub.open_current(cfg)
+    rows = pub.official_days(cfg, rel, days)
+    genesis = "legacy_unverified" if start == "legacy" else "genesis_unverified"
+    assert rows[days[0]].get("problem") == genesis and rows[days[1]].get("problem") == genesis
+    assert not rows[days[2]].get("problem") and not rows[days[3]].get("problem")
+    if start == "legacy":
+        assert rows[days[0]]["effective_from"] is None
+
+
+def test_backfilled_days_and_lost_receipts(cfg, monkeypatch):
+    days = ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24"]
+    monkeypatch.setattr(pub, "clock", lambda: f"{days[0]} 21:00:00")
+    pub.publish_release(cfg, _pred(days[:1]), {}, producer="online_update")
+    monkeypatch.setattr(pub, "clock", lambda: f"{days[2]} 21:00:00")
+    with monkeypatch.context() as m:
+        m.setattr(pub, "_append_receipt", lambda *a: (_ for _ in ()).throw(OSError("full")))
+        out = pub.publish_release(cfg, _pred(days[:3]), {}, producer="online_update")
+    assert out["receipt"]["receipt_error"] == "full"
+    rel = pub.open_current(cfg)
+    rows = pub.official_days(cfg, rel, days[1:3])
+    assert rows[days[1]]["problem"] == "backfilled" and "problem" not in rows[days[2]]
+    monkeypatch.setattr(pub, "clock", lambda: f"{days[3]} 21:00:00")
+    pub.publish_release(cfg, _pred(days), {}, producer="online_update")
+    log = [json.loads(x) for x in (pub.releases_root(cfg) / pub.RECEIPTS).read_text().splitlines()]
+    assert [r["release_id"] for r in log if r.get("recovered")] == [out["release_id"]]
+
+
+def test_pruning_keeps_referenced_releases_and_historical_owners(cfg):
+    days = ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"]
+    ids = [pub.publish_release(cfg, _pred(days[:i + 1], seed=i), {}, producer="online_update")["release_id"]
+           for i in range(len(days))]
+    state = Path(cfg["paths"]["state_dir"])
+    (state / "ops").mkdir(parents=True, exist_ok=True)
+    (state / "last_promotion.json").write_text(json.dumps({"previous_release": ids[0], "release_id": ids[1]}))
+    (state / "ops" / "research_queue.json").write_text(json.dumps({"weekly_replay": {"expected_release_id": ids[2]}}))
+    refs = pub.release_references(cfg)
+    assert refs[ids[0]] == ["rollback_chain"] and refs[ids[2]] == ["research_queue"]
+    assert pub.prune_releases(cfg, keep=1) == [ids[3]]
+    pub.open_release(cfg, ids[0], verify=True)
+    owners = pub.official_days(cfg, pub.open_current(cfg), days)
+    assert owners[days[3]]["owner"] == ids[3] and not owners[days[3]].get("problem")
+
+    (state / "last_promotion.json").write_text("{broken")
+    with pytest.raises(ValueError):
+        pub.prune_releases(cfg, keep=1)
+    assert (pub.releases_root(cfg) / ids[0] / pub.PRED).is_file()

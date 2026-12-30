@@ -45,6 +45,7 @@ def _write_market(root: Path) -> str:
     rng = np.random.default_rng(11)
     n = len(CAL)
     (root / "calendars").mkdir(parents=True, exist_ok=True)
+    (root / "calendars" / "day_future.txt").write_text("\n".join(CAL) + "\n")
     (root / "instruments").mkdir()
     members = [*CODES, EXCLUDED]
     for pool, codes in (("all", [*members, BENCH]), ("pool", members)):
@@ -102,7 +103,9 @@ class Market:
         monkeypatch.setenv("STUDIO_QLIB_KERNELS", "1")
         self.n = START
         monkeypatch.setattr(cand, "_now", lambda: f"{self.today} 21:00:00")
+        monkeypatch.setattr(pub, "clock", lambda: f"{self.today} 21:00:00")
         self._calendar()
+        self._intraday()
         seg = strict_segments(CAL, {"train": self.cfg["segments"]["train"], "valid": self.cfg["segments"]["valid"],
                                     "test": (CAL[120], self.today)},
                               max_future=label_future_offsets(LABEL["expression"])[1])
@@ -117,6 +120,25 @@ class Market:
 
         watchlist_store._PATH.write_text(json.dumps({"version": 1, "items": [
             {"instrument": CODES[0], "name": "a"}, {"instrument": EXCLUDED, "name": "b"}]}))
+
+    def _intraday(self):
+        """Recorded 14:45 and 14:50 quotes for every Friday of the forward window."""
+        from datetime import datetime
+
+        from app.services.production import intraday_quotes as iq
+
+        close = {c: np.fromfile(self.root / "features" / c.lower() / "close.day.bin", "<f4")[1:] for c in CODES}
+        for k in range(START, len(CAL)):
+            day = CAL[k]
+            if pd.Timestamp(day).weekday() != 4:
+                continue
+            for stage, hhmm in (("plan", "14:44:00"), ("review", "14:49:00")):
+                at = f"{day} {hhmm}"
+                feed = {c: {"name": c, "close": float(v[k]), "prev": float(v[k - 1]),
+                            "change": float(v[k] / v[k - 1] - 1), "quote_time": at} for c, v in close.items()}
+                res = iq.capture(self.cfg, stage, fetch=lambda cs, f=feed: {c: f[c] for c in cs},
+                                 now=lambda t=at: datetime.fromisoformat(t), source="test_feed", pause=0)
+                assert res["status"] == "sealed", res
 
     def _patch_qlib(self, monkeypatch):
         import qlib
@@ -261,7 +283,7 @@ def _book_first(m: Market, desk: dict, key: str) -> dict:
     o = (plan["sells"] or plan["buys"])[0]
     order = {"instrument": o["instrument"], "side": "SELL" if plan["sells"] else "BUY",
              "shares": o["order_shares"], "price": o["price"]}
-    kw = {"signal_asof": plan["signal_asof"], "idempotency_key": key, "release_id": plan["release_id"]}
+    kw = {**rs.binding_of(plan), "idempotency_key": key}
     with m.world.make() as db:
         first = rs.execute_rebalance_orders(db, [order], **kw)
     state = ledger_dump(m.world.make)
@@ -270,7 +292,9 @@ def _book_first(m: Market, desk: dict, key: str) -> dict:
         assert again["duplicate"] and again["executed_count"] == 0
         with pytest.raises(rs.LedgerConflict):
             rs.execute_rebalance_orders(db, [{**order, "shares": order["shares"] + 100}], **kw)
-    assert ledger_dump(m.world.make) == state
+    after = ledger_dump(m.world.make)
+    assert after[:-1] == state[:-1]
+    assert after[-1][:len(state[-1])] == state[-1] and [e[4] for e in after[-1][len(state[-1]):]] == ["order_refused"]
     return first
 
 
@@ -308,7 +332,20 @@ def test_research_to_publication_and_booking(market):
     report = json.loads((c["path"] / "acceptance.json").read_text())
     assert report["forward"]["range"]["start"] == CAL[START]
     assert report["forward"]["coverage"]["label_coverage"] >= 0.9
-    assert report["weekly"]["frozen_exposure"]["net_gain"] > 0
+    wk = report["weekly"]
+    assert wk["frozen_exposure"]["net_gain"] > 0 and wk["evidence_mode"] == "strict"
+    assert all(d["paired"] for d in wk["decisions"]) and all(p["paired"] for p in report["pairs"])
+    assert wk["intraday_quotes"] and wk["industry_basis"] == "captured_with_plan_quotes"
+    det = c["path"] / "weekly_details" / wk["details"]["dir"] / "frozen_exposure_other.json"
+    body = json.loads(det.read_text())
+    assert body["ledger"][0]["orders"] and body["nav"]
+    assert wk["frozen_exposure"]["other"]["pnl_contribution"]["by_l2"]
+    kept = det.read_bytes()
+    det.write_bytes(kept + b" ")
+    assert cand.weekly_details_problem(c["path"] / "weekly_details", wk["details"]).startswith("weekly_details_altered")
+    det.write_bytes(kept)
+    assert report["long"]["range"]["end"] < report["forward"]["range"]["start"]
+    assert report["forward"]["sessions"]["ic_valid"] == FORWARD
 
     res = cand.approve(m.cfg, cid, approver="owner")
     rel1 = pub.open_current(m.cfg)
@@ -341,11 +378,13 @@ def test_research_to_publication_and_booking(market):
     order = {"instrument": o["instrument"], "side": "BUY", "shares": 100, "price": o["price"]}
     with m.world.make() as db:
         kw = {"signal_asof": v1["desk"]["plan"]["signal_asof"], "release_id": rel2.release_id}
+        day = m.world.clock.now.date().isoformat()
         with pytest.raises(rs.LedgerConflict):
-            rs.execute_rebalance_orders(db, [order], idempotency_key="e2e-stale-plan", **kw)
+            rs.execute_rebalance_orders(db, [order], idempotency_key="e2e-stale-plan", **rs.binding_of(v1["desk"]["plan"]))
         with pytest.raises(ValueError, match="未知"):
-            rs.execute_rebalance_orders(db, [order], source="manual", release_id="nope")
-        manual = rs.execute_rebalance_orders(db, [order], source="manual", idempotency_key="e2e-manual-1", **kw)
+            rs.execute_rebalance_orders(db, [order], source="manual", trade_date=day, release_id="nope")
+        manual = rs.execute_rebalance_orders(db, [order], source="manual", trade_date=day,
+                                             idempotency_key="e2e-manual-1", **kw)
     assert manual["executed"][0]["release_id"] == rel2.release_id
     with pytest.raises(pub.PublishError, match="not bound"):
         sx.export_snapshot(m.cfg)
@@ -394,3 +433,189 @@ def test_failures_upstream_leave_signal_snapshot_and_ledger_alone(market, monkey
     assert stale["account_context"]["state"] == "unavailable"
     assert all(i["account_intent"]["action"] is None for i in stale["watchlist_items"])
     assert ledger_dump(m.world.make) == ledger
+
+
+def _snapshot_files(m: Market) -> dict[str, str]:
+    path, _ = sx.read_current_snapshot(m.cfg)
+    return {f.name: f.read_text(encoding="utf-8") for f in sorted(path.iterdir())}
+
+
+def test_two_release_timeline_with_late_shadow_and_broken_mirror(market, monkeypatch):
+    import os
+
+    m = market
+    m.cfg["evolution"]["promotion"] = {**TERMS, "min_forward_days": 10}
+    with m.world.make() as db:
+        rs.update_portfolio_config(db, {"topk": 3, "n_drop": 2, "max_per_l2": 1, "use_market_regime": False})
+    timeline: list[dict] = []
+
+    def note(step: str, **kw):
+        rel = pub.open_current(m.cfg)
+        snap = sx.status(m.cfg)
+        timeline.append({"step": step, "session": m.today, "release": rel.release_id,
+                         "bundle": pub.release_bundle(rel.meta), "snapshot": snap.get("snapshot_id"),
+                         "trades": len(_trades(m.world.make)), **kw})
+
+    a = pub.open_current(m.cfg)
+    day_a = m.today
+    a_scores = a.load().loc[pd.Timestamp(day_a)].copy()
+    evolve.snapshot_champion(m.cfg)
+    evaluate.evaluate_production_signal(m.cfg)
+    snap_a = sx.export_snapshot(m.cfg)
+    cid = m.candidate()
+    assert cand.submit(m.cfg, cid)["status"] == "shadow"
+    note("A", official_owner=a.ledger()[day_a], official_digest=_hash(a_scores), candidate=cid)
+
+    # B revises A's research scores; the official section of day A stays A's.
+    m.advance(1, publish=False, shadow=False)
+    day_b = m.today
+
+    def revise(cfg, pred, meta, **kw):
+        revised = pred.copy()
+        on_a = revised.index.get_level_values("datetime") == pd.Timestamp(day_a)
+        revised.loc[on_a, "score"] = -revised.loc[on_a, "score"]
+        return pub.publish_release(cfg, revised, meta, **kw)
+
+    with monkeypatch.context() as p:
+        p.setattr(online, "publish_release", revise)
+        b = pub.open_release(m.cfg, online.update_online_pred(m.cfg)["release_id"])
+    assert b.meta["parent_release_id"] == a.release_id
+    assert b.ledger()[day_a] == a.release_id and b.ledger()[day_b] == b.release_id
+    assert _hash(b.load(pub.PRED).loc[pd.Timestamp(day_a)]) != _hash(a_scores)
+    official = evaluate._pinned_signal(m.cfg, pub.current_signal_paths(m.cfg))
+    pd.testing.assert_frame_equal(official.loc[pd.Timestamp(day_a)], a_scores)
+    note("B", research_digest=_hash(b.load(pub.PRED).loc[pd.Timestamp(day_a)]),
+         official_digest=_hash(official.loc[pd.Timestamp(day_a)]), official_owner=b.ledger()[day_a])
+
+    with monkeypatch.context() as p:
+        p.setattr(cand, "_now", lambda: f"{CAL[m.n]} 14:46:00")
+        cand.advance(m.cfg)
+    c = cand.open_candidate(m.cfg, cid)
+    late = cand.shadow_manifest(c)["days"][day_b]
+    note("late_shadow", shadow_session=day_b, persisted_at=late["persisted_at"], available_at=late["available_at"])
+
+    evaluate.evaluate_production_signal(m.cfg)
+    snap_b = sx.export_snapshot(m.cfg)
+    path, man = sx.read_current_snapshot(m.cfg)
+    assert man["provenance"]["container"] == man["provenance"]["scores_owner"] == b.release_id
+    good = _snapshot_files(m)
+    (path / "latest_eval.json").write_text("{broken")
+    with pytest.raises(pub.PublishError, match="latest_eval.json"):
+        sx.read_current_snapshot(m.cfg)
+    note("broken_mirror", broken="latest_eval.json")
+    assert sx.export_snapshot(m.cfg)["snapshot_id"] == snap_b["snapshot_id"] != snap_a["snapshot_id"]
+    assert {k: v for k, v in _snapshot_files(m).items() if k != "manifest.json"} == \
+        {k: v for k, v in good.items() if k != "manifest.json"}
+
+    m.desk_day()
+    with m.world.make() as db:
+        desk = rs.cached_dashboard(db)
+    plan = desk["plan"]
+    o = plan["buys"][0]
+    order = {"instrument": o["instrument"], "side": "BUY", "shares": o["order_shares"], "price": o["price"]}
+    kw = {**rs.binding_of(plan), "idempotency_key": "timeline-retry"}
+    fills = []
+    for _ in range(3):
+        with m.world.make() as db:
+            fills.append(rs.execute_rebalance_orders(db, [order], **kw)["executed_count"])
+    assert fills == [1, 0, 0]
+    with m.world.make() as db:
+        assert rs.reconcile_ledger(db)["ok"]
+    trade = _trades(m.world.make)[0]
+    assert trade["release_id"] == b.release_id
+    note("repaired_and_booked", fills=fills, trade_release=trade["release_id"])
+
+    out = m.advance(CAL.index(c["state"]["window"]["mature_on"]) + 1 - m.n)
+    rep = json.loads((c["path"] / "acceptance.json").read_text())
+    assert rep["unpaired"] == {day_b: ["shadow:late"]}
+    assert out["status"] in ("insufficient", "rejected") and "unpaired_days" in out["reason"]
+    wk = rep["weekly"]
+    assert wk["evidence_mode"] == "strict" or wk.get("evidence_gap")
+    assert wk["decisions"] and not any(d["paired"] and d["signal_asof"] == day_b for d in wk["decisions"])
+    with pytest.raises(pub.PublishError):
+        cand.approve(m.cfg, cid, approver="owner")
+    note("candidate_decided", status=out["status"], reason=out["reason"], unpaired=rep["unpaired"],
+         weekly_evidence=rep["weekly"].get("evidence_mode"))
+
+    before = pub.open_current(m.cfg)
+    owners = before.ledger()
+    back = evolve.restore_champion(m.cfg)
+    after = pub.open_current(m.cfg)
+    assert back["from_release"] == a.release_id and after.meta["republished_from"] == a.release_id
+    assert pub.release_bundle(after.meta) == pub.release_bundle(a.meta)
+    assert after.ledger() == owners and _hash(after.load()) == _hash(before.load())
+    assert _trades(m.world.make) == [trade]
+    note("restored_A", owners=len(owners), official_digest=_hash(after.load().loc[pd.Timestamp(day_a)]),
+         official_owner=after.ledger()[day_a])
+    if dest := os.environ.get("STUDIO_EVIDENCE_DIR"):
+        (Path(dest) / "timeline.json").write_text(json.dumps({"input_hash": m.input_hash, "timeline": timeline},
+                                                             ensure_ascii=False, indent=2, default=str))
+
+
+CROSS_REPO = Path(__file__).with_name("fixtures") / "cross_repo_snapshots.json"
+
+
+def _cross_repo_exports(root: Path, spec: dict, monkeypatch) -> list[dict]:
+    """Deterministic exports of the shared cross-repo scenario."""
+    from app.services.production import factor_promote
+    from app.services.production.factor_contract import validate_factor
+
+    provider = root / "cn"
+    (provider / "calendars").mkdir(parents=True)
+    (provider / "instruments").mkdir()
+    cal = spec["calendar"]
+    (provider / "calendars" / "day_future.txt").write_text("\n".join(cal) + "\n")
+    (provider / "instruments" / "pool.txt").write_text(
+        "".join(f"{c}\t{cal[0]}\t{cal[-1]}\n" for c in spec["codes"]))
+    paths = {k: str(root / "prod" / k) for k in ("signal_dir", "report_dir", "state_dir")}
+    for p in paths.values():
+        Path(p).mkdir(parents=True)
+    cfg = {"paths": {**paths, "qlib_root": str(root), "provider_uri": str(provider)},
+           "label": dict(LABEL), "market": {"instruments": "pool", "benchmark": BENCH}}
+    models = Path(paths["signal_dir"]) / "models"
+    models.mkdir()
+    (models / "linear.pkl").write_bytes(b"synthetic-member")
+    fac = spec["factor"]
+    factor_promote.promoted_path(cfg).write_text(
+        f"version: 1\nfactors:\n- name: {fac['name']}\n  expression: '{fac['expression']}'\n")
+    history: dict[str, list[float]] = {}
+    out = []
+    for step in spec["steps"]:
+        day = step["asof"]
+        (provider / "calendars" / "day.txt").write_text("\n".join(d for d in cal if d <= day) + "\n")
+        monkeypatch.setattr(pub, "clock", lambda d=day: f"{d} 17:00:00")
+        monkeypatch.setattr(pub, "_new_release_id", lambda producer, r=step["release_id"]: r)
+        history[day] = step["scores"]
+        idx = pd.MultiIndex.from_product([pd.to_datetime(list(history)), spec["codes"]],
+                                         names=["datetime", "instrument"])
+        pred = pd.DataFrame({"score": [v for row in history.values() for v in row]}, index=idx)
+        pub.publish_release(cfg, pred, {"label": LABEL, "instruments": "pool"}, producer="online_update")
+        version = pub.data_version(cfg)
+        factor_promote.accepted_path(cfg).write_text(json.dumps([{
+            **fac, "factor_id": validate_factor(fac["expression"]).factor_id, "ic_mean": 0.02, "icir": 0.16,
+            "data_version": version if step["factor_bound"] else "stale"}]))
+        ev = {"identity": evaluate.report_identity(cfg, {"release_id": step["release_id"]}), "label": LABEL,
+              "range": {"start": cal[0], "end": cal[0]}, "ic_main_board": {"ic_mean": 0.03, "icir": 0.3},
+              "topk_main_board": {"topk": 1, "hit_rate": 0.5}}
+        (Path(paths["report_dir"]) / "latest_eval.json").write_text(json.dumps(ev))
+        sx.export_snapshot(cfg)
+        path, man = sx.read_current_snapshot(cfg)
+        files = {f.name: f.read_text(encoding="utf-8") for f in sorted(path.iterdir())}
+        files["manifest.json"] = sx._bytes({**man, "created_at": f"{day} 17:30:00"}).decode()
+        out.append({"pointer": json.loads((path.parent / "CURRENT.json").read_text()), "files": files})
+    return out
+
+
+def test_cross_repo_fixture_matches_the_exporter(tmp_path, monkeypatch):
+    fixture = json.loads(CROSS_REPO.read_text(encoding="utf-8"))
+    got = _cross_repo_exports(tmp_path, fixture["input"], monkeypatch)
+    assert got == fixture["snapshots"]
+    first, second, third = (json.loads(s["files"]["manifest.json"]) for s in got)
+    assert first["omitted_optional"] == {} and second["omitted_optional"] == {
+        "accepted_factors.json": "other_data_version"}
+    assert third["provenance"]["scores_owner"] == second["release_id"] != third["release_id"]
+    for s in got:
+        man = json.loads(s["files"]["manifest.json"])
+        body = {"release_id": man["release_id"], "files": {f["name"]: f["sha256"] for f in man["files"]}}
+        digest = hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+        assert s["pointer"]["snapshot_id"] == f"{man['asof']}-{digest}"

@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from app.services.board_cache import cache_get, cache_set, refresh_in_background, release_key
+from app.services.board_cache import cache_get, cache_meta, cache_set, refresh_in_background, release_key
 from app.services.decision_service import get_decision_overview
 
 _NAME_CACHE: dict[str, str] = {}
@@ -114,6 +114,13 @@ def _parse_sina_payload(payload: str) -> dict[str, Any]:
     out = {"name": name, "close": price, "change": change, "prev": prev}
     if len(parts) > 31 and parts[30]:
         out["quote_time"] = f"{parts[30]} {parts[31]}".strip()
+    if len(parts) > 32:
+        try:
+            opened, volume = float(parts[1] or 0), float(parts[8] or 0)
+        except ValueError:
+            opened, volume = 0.0, 0.0
+        out["volume"] = volume
+        out["suspended"] = parts[32].strip() in {"02", "03", "-1", "-2", "-3"} or (opened <= 0 and volume <= 0)
     return out
 
 
@@ -151,9 +158,12 @@ def _fetch_sina_quotes_many(instruments: list[str]) -> dict[str, dict[str, Any]]
             )
             with urllib.request.urlopen(req, timeout=6) as resp:
                 text = resp.read().decode("gbk", "ignore")
-            lines = [ln for ln in text.splitlines() if ln.strip()]
-            for inst, line in zip(chunk, lines):
-                if '="' not in line:
+            # Match on the symbol in each line so a dropped line cannot shift quotes onto other stocks.
+            lines = {ln.split("hq_str_", 1)[1].split("=", 1)[0].strip(): ln
+                     for ln in text.splitlines() if "hq_str_" in ln and '="' in ln}
+            for inst in chunk:
+                line = lines.get(_sina_symbol(inst))
+                if line is None:
                     out[inst] = {}
                     continue
                 payload = line.split('="', 1)[1].rstrip('";\n')
@@ -313,9 +323,9 @@ def _load_market_snapshot(asof: str, instruments: list[str]) -> dict[str, pd.Dat
     import qlib
     from qlib.constant import REG_CN
     from qlib.data import D
-    from app.core.config import DEFAULT_QLIB_DATA_PATH
+    from app.core.config import qlib_data_path
 
-    qlib.init(provider_uri=DEFAULT_QLIB_DATA_PATH, region=REG_CN)
+    qlib.init(provider_uri=qlib_data_path(), region=REG_CN)
     fields = ["$close", "$open", "$high", "$low", "$volume", "$change"]
     start = (pd.Timestamp(asof) - pd.Timedelta(days=60)).strftime("%Y-%m-%d")
     df = D.features(instruments, fields, start_time=start, end_time=asof, freq="day")
@@ -332,9 +342,9 @@ def _market_sentiment(asof: str) -> dict[str, Any]:
     import qlib
     from qlib.constant import REG_CN
     from qlib.data import D
-    from app.core.config import DEFAULT_QLIB_DATA_PATH
+    from app.core.config import qlib_data_path
 
-    qlib.init(provider_uri=DEFAULT_QLIB_DATA_PATH, region=REG_CN)
+    qlib.init(provider_uri=qlib_data_path(), region=REG_CN)
     pool = D.list_instruments(D.instruments("csi300"), start_time=asof, end_time=asof, as_list=True)
     pool = [p for p in pool if _is_a_share(p)]
     chg = D.features(pool, ["$change"], start_time=asof, end_time=asof, freq="day")
@@ -549,6 +559,7 @@ def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) ->
             out["warnings"] = list(dict.fromkeys(warnings))
             out["cached"] = True
             out["stale"] = False
+            out["cache"] = cache_meta(cache_key, hit=True)
             return out
         stale = cache_get(cache_key, allow_stale=True)
         if stale is not None:
@@ -561,9 +572,11 @@ def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) ->
             out["warnings"] = list(dict.fromkeys(warnings))
             out["cached"] = True
             out["stale"] = True
+            out["cache"] = cache_meta(cache_key, hit=True, stale=True)
             return out
     overview = get_decision_overview(tracking_uri, topk=max(topk * 20, 80))
     asof = overview.get("topk_asof")
+    source: dict[str, Any] = {"release_id": None, "scores_status": "unavailable"}
     # Prefer production signal asof when present (overview may still carry legacy run noise)
     try:
         from app.services.production.config import load_pipeline_config
@@ -587,6 +600,9 @@ def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) ->
                 ]
                 overview["topk_asof"] = prod.get("asof") or asof
                 asof = overview["topk_asof"]
+                from app.services.focus_service import provenance
+
+                source = {"release_id": prod.get("release_id"), **provenance(prod)}
     except Exception:
         pass
     warnings = [
@@ -607,6 +623,8 @@ def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) ->
     empty = {
         "asof": None,
         "run_id": overview.get("run_id"),
+        "release_id": source.get("release_id"),
+        "provenance": source,
         "universe": "主板可买（已排除创业板/科创板）",
         "strategy_note": "仅推主板最多2只；创业板/科创板因账户权限不纳入可买龙头；次日回踩MA5，不匹配放弃",
         "advice": {
@@ -822,6 +840,8 @@ def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) ->
     result = {
         "asof": asof,
         "run_id": overview.get("run_id"),
+        "release_id": source.get("release_id"),
+        "provenance": source,
         "universe": "主板可买（已排除创业板/科创板）",
         "strategy_note": "仅推主板最多2只；权限外板块不给可买建议；次日回踩MA5，不匹配放弃（研究参考）",
         "advice": advice,
@@ -839,4 +859,4 @@ def get_leader_board(tracking_uri: str, topk: int = 2, refresh: bool = False) ->
     }
     if cache_key == leader_key(tracking_uri, topk):
         cache_set(cache_key, result)
-    return result
+    return {**result, "cache": cache_meta(cache_key, hit=False)}

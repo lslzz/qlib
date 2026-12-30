@@ -19,7 +19,7 @@ from app.services.production.common import (
 )
 from app.services.production.config import load_pipeline_config
 
-_BACKTEST_PROTOCOL = "point_in_time_v1"
+_BACKTEST_PROTOCOL = "point_in_time_v2"
 
 
 def _caps(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -72,6 +72,11 @@ def prepare_riskdata(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         .squeeze()
         .unstack(level="instrument")
     )
+    from app.services.production import ops_state
+    from app.services.production.publication import data_version
+
+    version = data_version(cfg)
+    same = (ops_state.read(root / "identity.json") or {}) == {"data_version": version, "market": market, "T": T}
     riskmodel = StructuredCovEstimator()
     written: list[str] = []
     reused = 0
@@ -82,7 +87,7 @@ def prepare_riskdata(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         date = price_all.index[i]
         ref_date = price_all.index[i - T + 1]
         day_root = root / date.strftime("%Y%m%d")
-        if i < n - prepare_days and risk_day_problem(day_root) is None:
+        if same and i < n - prepare_days and risk_day_problem(day_root) is None:
             reused += 1
             continue
         try:
@@ -98,10 +103,12 @@ def prepare_riskdata(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         _atomic_pickle(pd.DataFrame(cov_b), day_root / "factor_cov.pkl")
         _atomic_pickle(pd.Series(np.sqrt(var_u), index=codes), day_root / "specific_risk.pkl")
         written.append(date.strftime("%Y-%m-%d"))
+    ops_state.write(root / "identity.json", {"data_version": version, "market": market, "T": T})
 
     out = {
         "ok": True,
         "riskdata_root": str(root),
+        "data_version": version,
         "T": T,
         "prepare_days": prepare_days,
         "coverage_days": need_days,
@@ -191,6 +198,15 @@ def _exchange_kwargs_official() -> dict[str, Any]:
     }
 
 
+def _version(cfg: dict[str, Any]) -> str | None:
+    from app.services.production.publication import data_version
+
+    try:
+        return data_version(cfg)
+    except Exception:
+        return None
+
+
 def _run_strategy(cfg: dict[str, Any], *, name: str, strategy: str, days: int,
                   build: Callable[..., dict[str, Any]]) -> dict[str, Any]:
     """Shared point-in-time runner; a strategy that cannot run honestly is recorded as blocked."""
@@ -204,7 +220,8 @@ def _run_strategy(cfg: dict[str, Any], *, name: str, strategy: str, days: int,
     out_dir = report_subdir(cfg, f"portfolio_{name}")
     signal = bc.load_backtest_signal(cfg)
     result: dict[str, Any] = {"ok": False, "strategy": strategy, "backtest_protocol": bc.PROTOCOL,
-                              "report_dir": str(out_dir)}
+                              "report_dir": str(out_dir), "data_version": _version(cfg),
+                              "run_id": (cfg.get("research_run") or {}).get("run_id")}
     try:
         win = bc.exec_window(cfg, signal.pred, days=days)
         start, end = win["start"], win["end"]
@@ -214,6 +231,14 @@ def _run_strategy(cfg: dict[str, Any], *, name: str, strategy: str, days: int,
         all_codes = sorted({str(x) for x in signal.pred.index.get_level_values("instrument")})
         close = bc.load_quotes(all_codes, win["prev"], end)["$close"]
         pred, coverage = bc.point_in_time_pred(cfg, signal.pred, win, close)
+        if result["data_version"] is None:
+            raise bc.BacktestBlocked("data_version_unknown")
+        result["late_signal_dates"] = signal.drop_late(win["calendar"])
+        if result["late_signal_dates"]:
+            dt = pred.index.get_level_values("datetime")
+            pred = pred[~dt.isin(pd.DatetimeIndex(result["late_signal_dates"]))]
+            if pred.empty:
+                raise bc.BacktestBlocked("no_eligible_signal_rows", {"late": result["late_signal_dates"][:20]})
         result["signal_coverage"] = coverage
         spec = build(pred=pred["score"], window=win)
         result.update(spec.get("info") or {})
@@ -318,10 +343,19 @@ def run_enhanced_indexing(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     def build(pred, window):
         from app.services.production import backtest_contract as bc
 
-        coverage, universe = bc.check_risk_coverage(root, window)
+        import json
+
+        from app.services.production.publication import data_version
+        from app.services.production.universe import ExecutionScope
+
+        coverage, universe = bc.check_risk_coverage(root, window, ExecutionScope.from_cfg(cfg, pool=market,
+                                                                                           tradeable_only=False))
+        weights = bc.check_benchmark_weights(cfg, market, window)
+        ident = root / "identity.json"
+        bound = json.loads(ident.read_text(encoding="utf-8")) if ident.is_file() else {}
+        if bound.get("data_version") != data_version(cfg) or bound.get("market") != market:
+            raise bc.BacktestBlocked("risk_data_identity_mismatch", {"bound": bound, "market": market})
         uni_cfg = {"market": {"exclude_prefixes": cfg.get("market", {}).get("exclude_prefixes") or []}}
-        weights = "provided" if bc.has_benchmark_weights(cfg, market) else \
-            f"missing ${market}_weight; optimizer benchmarks against zero weights"
         return {"strategy": {"class": "CausalEnhancedIndexing",
                              "module_path": "app.services.production.backtest_contract",
                              "kwargs": {"signal": pred, "riskmodel_root": str(root), "market": market,
@@ -342,32 +376,53 @@ def run_portfolio(cfg: dict[str, Any] | None = None, *, mode: str = "all") -> di
 
         return {"weekly_replay": run_weekly_replay(cfg)}
     out: dict[str, Any] = {"started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-    if mode in {"riskdata", "all"}:
-        out["riskdata"] = prepare_riskdata(cfg)
-    if mode in {"topk_dropout", "topk", "official", "all"}:
-        out["topk_dropout"] = run_topk_dropout(cfg)
-    if mode in {"soft_topk", "all"}:
-        out["soft_topk"] = run_soft_topk(cfg)
-    if mode in {"enhanced", "enhanced_indexing", "all"}:
-        out["enhanced_indexing"] = run_enhanced_indexing(cfg)
-    if mode == "all" and (_caps(cfg).get("weekly_replay") or {}).get("enabled"):
-        from app.services.production.weekly_replay import run_weekly_replay
 
-        out["weekly_replay"] = run_weekly_replay(cfg)
+    def part(name: str, fn: Any) -> None:
+        if mode != "all":
+            out[name] = fn(cfg)
+            return
+        try:
+            out[name] = fn(cfg)
+        except Exception as e:
+            out[name] = {"ok": False, "status": "failed", "error": f"{type(e).__name__}: {e}"}
+
+    if mode in {"riskdata", "all"}:
+        part("riskdata", prepare_riskdata)
+    if mode in {"topk_dropout", "topk", "official", "all"}:
+        part("topk_dropout", run_topk_dropout)
+    if mode in {"soft_topk", "all"}:
+        part("soft_topk", run_soft_topk)
+    if mode in {"enhanced", "enhanced_indexing", "all"}:
+        part("enhanced_indexing", run_enhanced_indexing)
+    if mode == "all":
+        from app.services.production.research import weekly_plan
+
+        plan = weekly_plan(cfg)
+        if plan == "inline":
+            from app.services.production.weekly_replay import run_weekly_replay
+
+            part("weekly_replay", run_weekly_replay)
+        else:
+            out["weekly_replay"] = {"ok": True, "skipped": True, "status": {
+                "off": "not_scheduled", "standalone": "standalone", "conflict": "config_conflict"}[plan]}
     out["blocked"] = [k for k, v in out.items() if isinstance(v, dict) and v.get("status") == "blocked"]
+    from app.services.production.research import components, partial_parts
+
+    out["failed"] = partial_parts({"components": components(out)})
+    out["status"] = "degraded" if out["failed"] else "ok"
     out["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     dump_json(state_path(cfg, "last_portfolio.json"), out)
     return out
 
 
 def refresh_portfolio_if_stale(cfg: dict[str, Any] | None = None, *, max_age_days: int = 2) -> dict[str, Any]:
-    """Daily check. Full refreshes and errors go to the research lane; only topk runs inline."""
+    """Daily check that queues any needed portfolio refresh on the research lane."""
     cfg = cfg or load_pipeline_config()
     import json
 
     from app.services.production import research
     from app.services.production.publication import read_current_meta
-    from app.services.production.research_store import locate, results
+    from app.services.production.research_store import locate
 
     path = locate(cfg, "state_dir", "last_portfolio.json")
     signal_asof = read_current_meta(cfg).get("asof")
@@ -385,36 +440,12 @@ def refresh_portfolio_if_stale(cfg: dict[str, Any] | None = None, *, max_age_day
     outdated = last_topk.get("backtest_protocol") != _BACKTEST_PROTOCOL
     # Fast TopkDropout-only refresh when the signal advanced or the protocol changed.
     if outdated or (signal_asof and (not last_end or str(signal_asof) > last_end)):
-        try:
-            if path.parent == results(cfg, "state_dir"):
-                with research.lane_lock(cfg) as got:
-                    if not got:
-                        return research.enqueue(cfg, "portfolio_topk", "research_lane_busy")
-                    inline = {**cfg, "paths": {**cfg["paths"], "state_dir": str(results(cfg, "state_dir")),
-                                               "report_dir": str(results(cfg, "report_dir"))}}
-                    return _inline_topk(inline, last, path, last_end)
-            return _inline_topk(cfg, last, path, last_end)
-        except Exception as e:
-            return {**research.enqueue(cfg, "portfolio", "inline_topk_failed"), "deferred_error": str(e)}
+        why = "outdated_protocol" if outdated else f"signal_advanced:{signal_asof}"
+        return research.enqueue(cfg, "portfolio_topk", why)
     return {
         "ok": True,
         "skipped": True,
         "reason": f"fresh:{age}<={max_age_days}",
         "end": last_end or None,
         "finished_at": last.get("finished_at"),
-    }
-
-
-def _inline_topk(cfg: dict[str, Any], last: dict[str, Any], path: Path, last_end: str) -> dict[str, Any]:
-    topk_res = run_topk_dropout(cfg)
-    last = {**last, "topk_dropout": topk_res,
-            "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-    dump_json(path, last)
-    return {
-        "ok": bool(topk_res.get("ok", True)),
-        "status": topk_res.get("status"),
-        "mode": "topk_dropout_incremental",
-        "prev_end": last_end or None,
-        "end": topk_res.get("end"),
-        "finished_at": last["finished_at"],
     }

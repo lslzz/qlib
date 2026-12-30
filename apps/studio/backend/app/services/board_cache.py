@@ -116,7 +116,8 @@ def cache_meta(key: str, *, hit: bool, stale: bool = False) -> dict[str, Any]:
     ts = item[0] if item else None
     return {"state": "stale" if stale else "fresh" if hit else "computed",
             "computed_at": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else None,
-            "age_sec": round(time.time() - ts, 1) if ts else None, "error": _ERRORS.get(key)}
+            "age_sec": round(time.time() - ts, 1) if ts else None, "error": _ERRORS.get(key),
+            "stale_reason": (_ERRORS.get(key) or f"older_than_{int(DEFAULT_TTL)}s") if stale else None}
 
 
 def refresh_in_background(key: str, fn, name: str = "board-swr") -> bool:

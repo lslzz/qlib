@@ -162,13 +162,10 @@ def test_refresh_portfolio_if_stale_triggers_incremental_when_signal_advances(tm
         lambda c, mode="all": (called.__setitem__("all", called["all"] + 1) or {"ok": True}),
     )
 
-    # 1) Signal advanced past 12-15 -> incremental topk_dropout refresh runs
+    # The daily path only queues the refresh on the research lane.
     res1 = portfolio_run.refresh_portfolio_if_stale(cfg, max_age_days=2)
-    assert res1["mode"] == "topk_dropout_incremental"
-    assert res1["end"] == "2026-12-17"
-    assert called == {"topk": 1, "all": 0}
-
-    # 2) Now last_portfolio end == 2026-12-17 == signal_asof -> skipped as fresh
+    assert res1["status"] == "deferred" and res1["stage"] == "portfolio_topk"
+    assert called == {"topk": 0, "all": 0}
+    (signal_dir / "pred_latest.meta.json").write_text(json.dumps({"asof": "2026-12-15"}), encoding="utf-8")
     res2 = portfolio_run.refresh_portfolio_if_stale(cfg, max_age_days=2)
-    assert res2.get("skipped") is True
-    assert called == {"topk": 1, "all": 0}
+    assert res2.get("skipped") is True and res2.get("status") is None
