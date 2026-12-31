@@ -620,12 +620,30 @@ def test_scheduled_decision_is_kept_without_fills(ledger, monkeypatch):
     first = rec("plan")
     assert first["ok"] and first["orders"] == 1 and first["blocked"] is None
     assert rec("plan")["duplicate"]
-    up = {"SH600183": {**q["SH600183"], "change": 0.1}}
+    up = {"SH600183": {**q["SH600183"], "change": 0.1, "received_at": f"{DAY} 14:45:00"}}
     assert rec("review", up)["cancelled"] == 1
     review, plan = c.get(f"/api/portfolio/decisions?day={DAY}").json()["items"]
     assert plan["kind"] == "scheduled_plan" and plan["body"]["decision"]["buys"][0]["instrument"] == "SH600183"
     assert review["body"]["plan_event"] == plan["event_key"] and review["body"]["orders"][0]["reason"] == "limit_up"
     assert _state(make)[:2] == (100000.0, {})
+
+
+def test_blocked_plan_review_cannot_mark_orders_passed(ledger, monkeypatch):
+    c, make, _ = ledger
+    monkeypatch.setattr(rs, "load_signal_snapshot", lambda r=None: ("rel-9", *rs.load_latest_signal_rankings()))
+    monkeypatch.setattr(rs, "signal_owner", lambda r, a: {"scores_release_id": None, "scores_status": "legacy_unverified"})
+    c.put("/api/portfolio/config", json={"cash_balance": 100000})
+    q = {"SH600183": {"name": "a", "close": 10.0, "change": 0.0, "ts": f"{DAY} 14:44:00"}}
+    with make() as s:
+        plan = rs.record_scheduled_decision(s, "plan", DAY, q, {}, "sha")
+        assert plan["ok"] and plan["blocked"] == "owner:legacy_unverified"
+        review = rs.record_scheduled_decision(s, "review", DAY, q, {}, "sha2")
+    assert review["ok"]
+    rows = c.get(f"/api/portfolio/decisions?day={DAY}").json()["items"]
+    reviewed = next(x for x in rows if x["kind"] == "scheduled_review")
+    assert reviewed["plan_id"] in (None, "")
+    assert all(o["review"] != "passed" for o in reviewed["body"]["orders"])
+    assert _state(make)[2] == []
 
 
 def test_scheduled_decision_without_orders_is_still_recorded(ledger, monkeypatch):
@@ -636,3 +654,340 @@ def test_scheduled_decision_without_orders_is_still_recorded(ledger, monkeypatch
         out = rs.record_scheduled_decision(s, "plan", DAY, {}, {}, "sha")
         assert out["ok"] and out["orders"] == 0
         assert rs.list_decisions(s)[0]["body"]["decision"]["skipped_candidates"]
+
+
+# ---- scheduled review against the original plan ----
+
+class _Desk:
+    CODES = ("SH600183", "SH600000")
+
+    def __init__(self, ledger, monkeypatch, plan_at="14:43:00", cash=100000):
+        self.c, self.make, _ = ledger
+        self.mp = monkeypatch
+        ranked = [{"instrument": i, "score": 2.0 - n, "rank": n + 1, "percentile": 100.0 - n, "total_universe": 2}
+                  for n, i in enumerate(self.CODES)]
+        monkeypatch.setattr(rs, "load_signal_snapshot", lambda r=None: ("rel-9", "2026-12-17", ranked))
+        self.ind = {i: {"l1": f"l{n}", "l2": f"m{n}"} for n, i in enumerate(self.CODES)}
+        self.at(plan_at)
+        self.c.put("/api/portfolio/config", json={"cash_balance": cash})
+        self.planned = self.rec("plan", self.quotes(plan_at))
+        self.at("14:48:00")
+
+    def at(self, hms, day=DAY):
+        self.mp.setattr(rs, "_now", lambda: datetime.fromisoformat(f"{day} {hms}"))
+
+    def quotes(self, hms="14:48:00", **over):
+        q = {i: {"name": "a", "close": 10.0, "change": 0.0, "ts": f"{DAY} {hms}", "received_at": f"{DAY} {hms}"}
+             for i in (*self.CODES, "SH600999")}
+        for i, v in over.items():
+            q[i] = {**q[i], **v}
+        return q
+
+    def rec(self, stage="review", quotes=None, sha=None):
+        with self.make() as s:
+            return rs.record_scheduled_decision(s, stage, DAY, self.quotes() if quotes is None else quotes,
+                                                self.ind, f"sha-{stage}" if sha is None else sha)
+
+    def event(self, kind="scheduled_review"):
+        rows = self.c.get(f"/api/portfolio/decisions?day={DAY}").json()["items"]
+        return next(x for x in rows if x["kind"] == kind)
+
+    def edit(self, fn, **cols):
+        from app.db.models import PortfolioDecisionEvent as E
+
+        with self.make() as s:
+            e = s.query(E).filter(E.kind == "scheduled_plan", E.account_key == rs.DEFAULT_ACCOUNT).one()
+            b = json.loads(e.body)
+            e.body = fn(b) or json.dumps(b)
+            for k, v in cols.items():
+                setattr(e, k, v)
+            s.commit()
+
+    def review(self, quotes=None, **kw):
+        out = self.rec("review", quotes, **kw)
+        assert out["ok"], out
+        ev = self.event()
+        assert out["passed"] == sum(o["review"] == "passed" for o in ev["body"]["orders"])
+        return ev["body"]
+
+    def untouched(self, cash=100000.0):
+        assert _state(self.make) == (cash, {}, [])
+
+
+def _reasons(body):
+    return [o["reason"] for o in body["orders"]]
+
+
+def _refused(body, why):
+    assert body.get("review_blocked") == why, body
+    assert body["orders"] and all(o["review"] == "cancelled" and o["reason"] == why for o in body["orders"])
+
+
+def test_review_passes_only_original_orders_and_books_nothing(ledger, monkeypatch):
+    d = _Desk(ledger, monkeypatch)
+    plan = d.event("scheduled_plan")
+    orig = plan["body"].get("original") or {}
+    assert orig.get("plan_id") == plan["plan_id"] and orig["quote_sha256"] == "sha-plan"
+    p = orig["plan"]
+    assert (p["account_key"], p["release_id"], p["scores_release_id"], p["signal_asof"]) == (
+        rs.DEFAULT_ACCOUNT, "rel-9", "owner-1", "2026-12-17")
+    assert p["account_version"] == plan["body"]["account_version"] and len(p["orders"]) == 2
+    assert orig["effective_deadline"] == f"{DAY} 14:50:00" and orig["deadline_rule"] == "exclusive"
+    body = d.review()
+    assert body["review_status"] == "passed" and body["review_blocked"] is None
+    assert body["reviewed_at"] == f"{DAY} 14:48:00" and body["late"] is False
+    assert {(o["instrument"], o["side"], o["shares"]) for o in body["orders"]} == {
+        (o["instrument"], o["side"], o["shares"]) for o in p["orders"]}
+    assert len({o["order_id"] for o in body["orders"]}) == 2
+    s = d.event()["summary"]
+    assert s["stage"] == "review" and s["review"]["passed"] == 2 and s["booked"] is None
+    d.untouched()
+
+
+@pytest.mark.parametrize("hms,ok", [("14:49:59", True), ("14:50:00", False), ("14:50:01", False),
+                                    ("15:30:00", False)])
+def test_review_deadline_uses_the_actual_review_time(ledger, monkeypatch, hms, ok):
+    d = _Desk(ledger, monkeypatch)
+    d.at(hms)
+    body = d.review()
+    assert body.get("reviewed_at") == f"{DAY} {hms}" and body["late"] is (not ok)
+    if ok:
+        assert _reasons(body) == [None, None]
+    else:
+        _refused(body, "review_expired")
+        assert d.event()["summary"]["review"]["late"] is True
+    d.untouched()
+
+
+@pytest.mark.parametrize("hms,ok", [("14:46:59", True), ("14:47:00", False)])
+def test_review_deadline_is_the_earlier_of_ttl_and_cutoff(ledger, monkeypatch, hms, ok):
+    monkeypatch.setattr(rs, "PLAN_TTL_S", 240)
+    d = _Desk(ledger, monkeypatch)
+    d.at(hms)
+    body = d.review(d.quotes("14:46:00"))
+    assert body.get("deadline") == f"{DAY} 14:47:00"
+    assert (_reasons(body) == [None, None]) if ok else (_reasons(body) == ["review_expired"] * 2)
+
+
+def test_review_before_the_plan_is_refused(ledger, monkeypatch):
+    d = _Desk(ledger, monkeypatch)
+    d.at("14:42:00")
+    _refused(d.review(), "review_before_plan")
+
+
+def test_review_on_a_later_day_is_late(ledger, monkeypatch):
+    d = _Desk(ledger, monkeypatch)
+    d.at("14:48:00", day="2026-12-19")
+    body = d.review()
+    _refused(body, "review_expired")
+    assert body["late"] is True
+
+
+@pytest.mark.parametrize("over,why", [
+    ({"ts": None}, "quote_time_missing"),
+    ({"ts": "2026-12-17 14:48:00"}, "quote_other_session"),
+    ({"ts": f"{DAY} 14:50:01"}, "quote_outside_window"),
+    ({"ts": f"{DAY} 14:20:00"}, "quote_outside_window"),
+    ({"ts": f"{DAY} 14:49:00"}, "quote_in_future"),
+    ({"received_at": None}, "received_time_missing"),
+    ({"received_at": f"{DAY} 14:44:00"}, "received_outside_window"),
+    ({"received_at": f"{DAY} 14:49:30"}, "received_in_future"),
+    ({"close": float("nan")}, "suspended_or_no_quote"),
+    ({"close": float("inf")}, "suspended_or_no_quote"),
+    ({"change": None}, "change_missing"),
+    ({"change": float("nan")}, "change_missing"),
+])
+def test_review_checks_each_quote_clock(ledger, monkeypatch, over, why):
+    d = _Desk(ledger, monkeypatch)
+    body = d.review(d.quotes(SH600183=over))
+    got = {o["instrument"]: o["reason"] for o in body["orders"]}
+    assert got == {"SH600183": why, "SH600000": None}
+    assert body["review_status"] == "partial"
+
+
+def test_review_needs_a_quote_version(ledger, monkeypatch):
+    d = _Desk(ledger, monkeypatch)
+    _refused(d.review(sha=""), "quote_version_missing")
+
+
+@pytest.mark.parametrize("owner", [
+    {"scores_release_id": "owner-2", "scores_status": "official"},
+    {"scores_release_id": "owner-1", "scores_status": "legacy_unverified"},
+    {"scores_release_id": None, "scores_status": "owner_unknown"},
+])
+def test_review_requires_the_same_legal_owner(ledger, monkeypatch, owner):
+    d = _Desk(ledger, monkeypatch)
+    monkeypatch.setattr(rs, "signal_owner", lambda r, a: owner)
+    _refused(d.review(), "owner_changed")
+
+
+@pytest.mark.parametrize("why", ["release_changed", "account_changed"])
+def test_review_refuses_changed_release_and_account(ledger, monkeypatch, why):
+    d = _Desk(ledger, monkeypatch)
+    cash = 100000.0
+    if why == "release_changed":
+        monkeypatch.setattr(rs, "_release_id", lambda: "rel-10")
+    else:
+        cash = 90000.0
+        d.c.put("/api/portfolio/config", json={"cash_balance": cash})
+    _refused(d.review(), why)
+    d.untouched(cash)
+
+
+def _swap(b):
+    b["decision"]["buys"][0]["instrument"] = "SH600999"
+
+
+def _flip(b):
+    b["decision"]["sells"].append(b["decision"]["buys"].pop(0))
+
+
+def _grow(b):
+    b["decision"]["buys"][0]["order_shares"] *= 10
+
+
+def _twice(b):
+    b["decision"]["buys"].append(dict(b["decision"]["buys"][0]))
+
+
+def _drop(b):
+    b["decision"]["buys"].pop(0)
+
+
+@pytest.mark.parametrize("fn,why", [(_swap, "not_in_original_plan"), (_flip, "not_in_original_plan"),
+                                    (_grow, "shares_mismatch"), (_twice, "duplicate_order"),
+                                    (_drop, "missing_from_review")])
+def test_review_matches_each_order_to_the_original(ledger, monkeypatch, fn, why):
+    d = _Desk(ledger, monkeypatch)
+    first, second = [o["instrument"] for o in d.event("scheduled_plan")["body"]["decision"]["buys"]]
+    d.edit(fn)
+    body = d.review()
+    assert [o["instrument"] for o in body["orders"] if o["review"] == "passed"] == [second]
+    assert why in _reasons(body) and body["review_status"] == "partial"
+    if fn is _twice:
+        assert [o["reason"] for o in body["orders"] if o["instrument"] == first] == ["duplicate_order"] * 2
+    d.untouched()
+
+
+def _grow_original(b):
+    b["decision"]["buys"][0]["order_shares"] *= 10
+    b.get("original", {}).get("plan", {"orders": [{"shares": 1}]})["orders"][0]["shares"] *= 10
+
+
+@pytest.mark.parametrize("fn,cols,why", [
+    (lambda b: b.pop("original", None) and None, {}, "original_plan_missing"),
+    (lambda b: b.update(original="x"), {}, "original_plan_missing"),
+    (_grow_original, {}, "original_plan_corrupt"),
+    (lambda b: b.update(quote_sha256="other"), {}, "original_plan_mismatch"),
+    (lambda b: b["binding"].update(scores_release_id="owner-2"), {}, "original_plan_mismatch"),
+    (lambda b: None, {"release_id": "rel-x"}, "original_plan_mismatch"),
+    (lambda b: None, {"plan_id": "plan-" + "0" * 24}, "original_plan_mismatch"),
+    (lambda b: b.update(decision=[]), {}, "original_plan_corrupt"),
+])
+def test_unverifiable_original_blocks_the_whole_plan(ledger, monkeypatch, fn, cols, why):
+    d = _Desk(ledger, monkeypatch)
+    d.edit(fn, **cols)
+    out = d.rec()
+    assert out["ok"] and out["passed"] == 0 and out.get("review_blocked") == why, out
+    body = d.event()["body"]
+    assert body["review_status"] == "blocked" and all(o["reason"] == why for o in body["orders"])
+    d.untouched()
+
+
+def test_unreadable_plan_event_is_recorded_as_blocked(ledger, monkeypatch):
+    d = _Desk(ledger, monkeypatch)
+    d.edit(lambda b: "{broken")
+    out = d.rec()
+    assert out["ok"] and out["passed"] == 0 and out.get("review_blocked") == "original_plan_corrupt"
+    assert d.event()["summary"]["review"]["status"] == "blocked"
+
+
+def test_another_accounts_original_is_refused(ledger, monkeypatch):
+    d = _Desk(ledger, monkeypatch)
+    with d.make() as s:
+        rs.update_portfolio_config(s, {"cash_balance": 100000}, account_key="other")
+        assert rs.record_scheduled_decision(s, "plan", DAY, d.quotes(), d.ind, "sha-plan", account_key="other")["blocked"] is None
+        other = rs.list_decisions(s, account_key="other")[0]
+
+    def graft(b):
+        b["original"] = other["body"].get("original")
+        b["original_sha256"] = other["body"].get("original_sha256")
+
+    d.edit(graft)
+    _refused(d.review(), "original_plan_mismatch")
+
+
+def test_empty_and_blocked_plans_keep_their_reason(ledger, monkeypatch):
+    d = _Desk(ledger, monkeypatch, cash=0)
+    assert d.planned["blocked"] == "no_orders"
+    body = d.review()
+    assert body["orders"] == [] and body.get("review_status") == "blocked"
+    assert body["plan_blocked"] == "no_orders" and body["review_blocked"] == "plan_blocked:no_orders"
+    assert d.event("scheduled_plan")["summary"]["plan_blocked"] == "no_orders"
+    assert d.event()["summary"]["plan_blocked"] == "no_orders"
+    d.untouched(0.0)
+
+
+def test_review_survives_restart_and_repeats_once(ledger, monkeypatch):
+    import shutil
+
+    d = _Desk(ledger, monkeypatch)
+    shutil.rmtree(rs._plan_dir())
+    eng = create_engine(d.make.kw["bind"].url, connect_args={"check_same_thread": False})
+    d.make = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    body = d.review()
+    assert body.get("review_status") == "passed"
+    d.at("16:00:00")
+    assert d.rec()["duplicate"] and d.event()["body"] == body
+    d.untouched()
+
+
+def test_interrupted_review_leaves_nothing_and_can_retry(ledger, monkeypatch):
+    d = _Desk(ledger, monkeypatch)
+    real = rs._decision
+
+    def crash(*a, **k):
+        real(*a, **k)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rs, "_decision", crash)
+    with pytest.raises(KeyboardInterrupt):
+        d.rec()
+    monkeypatch.setattr(rs, "_decision", real)
+    assert [x["kind"] for x in d.c.get("/api/portfolio/decisions").json()["items"]] == ["scheduled_plan"]
+    assert d.review().get("review_status") == "passed"
+
+
+def test_concurrent_reviews_record_one_event(ledger, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    d = _Desk(ledger, monkeypatch)
+    with ThreadPoolExecutor(4) as pool:
+        outs = list(pool.map(lambda _: d.rec(), range(4)))
+    assert sum(not o.get("duplicate") for o in outs) == 1
+    rows = d.c.get("/api/portfolio/decisions").json()["items"]
+    assert [x["kind"] for x in rows] == ["scheduled_review", "scheduled_plan"]
+    assert d.event()["body"].get("review_status") == "passed"
+    d.untouched()
+
+
+def test_decision_log_separates_review_from_booking(ledger, monkeypatch):
+    d = _Desk(ledger, monkeypatch)
+    d.review()
+    r = d.c.post("/api/portfolio/execute", json={"orders": [_order()], "source": "manual", "trade_date": DAY})
+    assert r.status_code == 200, r.text
+    booked, review = d.event("order_booked"), d.event()
+    assert booked.get("summary", {}).get("stage") == "booking"
+    assert booked["summary"]["booked"]["executed"] == 1 and booked["summary"]["review"] is None
+    assert review["summary"]["booked"] is None
+
+
+def test_review_refuses_the_combined_late_and_new_owner_case(ledger, monkeypatch):
+    d = _Desk(ledger, monkeypatch, plan_at="14:45:00")
+    assert d.event("scheduled_plan")["body"]["binding"]["review_deadline"] == f"{DAY} 14:55:00"
+    d.at("14:58:00")
+    monkeypatch.setattr(rs, "signal_owner", lambda r, a: {"scores_release_id": "owner-2", "scores_status": "official"})
+    out = d.rec("review", d.quotes("14:49:00"))
+    assert out["passed"] == 0 and out["cancelled"] == 2
+    _refused(d.event()["body"], "review_expired")
+    d.untouched()

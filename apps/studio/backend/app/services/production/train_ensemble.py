@@ -71,6 +71,94 @@ class EnsembleError(ValueError):
     """The frozen ensemble cannot be reproduced on this input."""
 
 
+def _coverage_block(expected, scored, seen) -> dict[str, Any]:
+    exp = {str(c) for c in expected}
+    inter = exp & {str(c) for c in scored}
+    union = exp & {str(c) for c in seen}
+    missing = sorted(exp - inter)
+    return {"expected": len(exp), "union": len(union), "intersection": len(inter),
+            "coverage": (len(inter) / len(exp)) if exp else 0.0,
+            "missing": missing[:20], "missing_n": len(missing),
+            "reason": None if exp else "empty_pool"}
+
+
+def checked_floors(cfg: dict[str, Any]) -> dict[str, float | None]:
+    from app.services.production.config import ConfigError, coverage_floors
+    from app.services.production.fitted_state import FittedStateError
+
+    try:
+        return coverage_floors(cfg)
+    except ConfigError as e:
+        raise FittedStateError(str(e)) from e
+
+
+def enforce_coverage(cfg: dict[str, Any], blend: dict[str, Any], pred: pd.DataFrame | None = None,
+                     model_causes: dict[str, str] | None = None, *, monitor: bool = True) -> None:
+    """Refuse a blend whose member or pool coverage is below the configured floor."""
+    from app.services.production.fitted_state import FittedStateError
+
+    floors = checked_floors(cfg)
+    session = blend.get("session")
+    pool, board = blend.get("pool"), blend.get("board")
+    if blend.get("expected") == 0 or (pool is not None and pool.get("expected") == 0):
+        raise FittedStateError(f"empty execution pool on {session}")
+    if board is not None and board.get("expected") == 0 and (pool or {}).get("expected"):
+        raise FittedStateError(f"empty tradeable board on {session}")
+    if (pool is not None and pool.get("expected") and pool.get("union") == 0) or blend.get("union") == 0:
+        raise FittedStateError(f"all members missed session {session}")
+
+    if blend.get("coverage_loss"):
+        floor = floors["min_member_coverage"]
+        msg = f"{blend['intersection']}/{blend['union']} instruments have every member on {session}"
+        if floor is None:
+            _write_coverage_diagnostic(cfg, blend, "undefined")
+            raise FittedStateError(f"{msg}; ensemble.min_member_coverage is undefined, diagnostic only")
+        if not blend["coverage"] >= floor:
+            raise FittedStateError(f"{msg}; below ensemble.min_member_coverage {floor}")
+        blend["coverage_gate"] = float(floor)
+    else:
+        blend["coverage_gate"] = "complete"
+
+    floor = floors["min_pool_coverage"]
+    incomplete = False
+    for label, block in (("pool", pool), ("board", board)):
+        if not block or not block.get("expected"):
+            continue
+        if block["coverage"] + 1e-12 >= 1.0:
+            continue
+        incomplete = True
+        msg = f"{label} {block['intersection']}/{block['expected']} instruments scored on {session}"
+        if floor is None:
+            _write_coverage_diagnostic(cfg, blend, "undefined")
+            raise FittedStateError(f"{msg}; ensemble.min_pool_coverage is undefined, diagnostic only")
+        if not block["coverage"] >= floor:
+            raise FittedStateError(f"{msg}; below ensemble.min_pool_coverage {floor}")
+    if pool is not None or board is not None or blend.get("expected") is not None:
+        blend["pool_gate"] = float(floor) if floor is not None else ("incomplete" if incomplete else "complete")
+    if monitor and (cfg.get("ensemble") or {}).get("coverage_monitor") is not None:
+        from app.services.production import coverage_monitor
+
+        if pred is None:
+            raise FittedStateError(f"coverage monitor needs the scored frame on {session}")
+        hints = model_causes if model_causes is not None else {
+            c: "model_nonfinite" for c in blend.get("nonfinite_members") or []}
+        d = coverage_monitor.diagnose(cfg, pred, model=hints)
+        blend["coverage_check"] = d
+        if d["verdict"] == "blocked":
+            _write_coverage_diagnostic(cfg, blend, "blocked")
+            raise FittedStateError(f"coverage anomaly on {session}: {', '.join(d['blocked'])}")
+
+
+def _write_coverage_diagnostic(cfg: dict[str, Any], blend: dict[str, Any], gate: str) -> None:
+    from pathlib import Path
+
+    from app.services.production import ops_state
+
+    state = (cfg.get("paths") or {}).get("state_dir")
+    if state:
+        ops_state.write(Path(state) / "last_blend_diagnostic.json", {**blend, "coverage_gate": gate})
+
+
 def blend_id(weights: dict[str, float], norm: str, ema_span: int, start: str | None, pool: str | None = None) -> str:
     import hashlib
 
@@ -206,8 +294,21 @@ def combine_ensemble(
             "ema": {"span": span, "replay_start": _day(index[0]), "mode": "fixed_start_replay" if span > 1 else "off"},
         })
         if scope is not None:
-            exp = scope.members(_day(index[-1]))
-            diagnostics.update(expected=len(exp), pool_coverage=float(full_n[-1] / len(exp)) if exp else 0.0)
+            day = _day(index[-1])
+            scored = {str(c) for c, ok in zip(out_mat.columns, full[-1]) if ok}
+            seen_names = {str(c) for c, ok in zip(out_mat.columns, last) if ok}
+            pool = _coverage_block(scope.members(day, tradeable_only=False), scored, seen_names)
+            board = _coverage_block(scope.members(day, tradeable_only=True), scored, seen_names)
+            diagnostics.update(expected=pool["expected"], pool_coverage=pool["coverage"],
+                               pool=pool, board=board)
+            bad = set()
+            for n in names:
+                sc = pred_map[n]["score"]
+                row = sc[sc.index.get_level_values("datetime") == index[-1]]
+                bad |= {str(c) for c, v in zip(row.index.get_level_values("instrument"), row.to_numpy(float))
+                        if not np.isfinite(v)}
+            if bad:
+                diagnostics["nonfinite_members"] = sorted(bad)
 
     s = out_mat.stack().dropna().rename("score")
     s.index.names = ["datetime", "instrument"]
@@ -472,7 +573,7 @@ def _model_staging_dir(signal_dir: Path, kind: str) -> Path:
 
 
 DIRECT_PUBLISH_REFUSED = ("training only stages candidates; use `candidates submit <id>` and, after "
-                          "forward validation, `candidates approve <id> <approver>`")
+                          "forward validation, `candidates approve <id> <approver> <acceptance_version>`")
 
 
 def train_and_publish(

@@ -356,7 +356,11 @@ def decision_job(cfg: dict[str, Any], stage: str, day: str) -> int:
     if manifest(store_root(cfg), day, stage) is None:
         print(json.dumps({"ok": True, "skipped": True, "reason": "no_sealed_quotes"}))
         return 0
+    man = manifest(store_root(cfg), day, stage) or {}
+    began = clock()
     res = record_decision(cfg, stage, day)
+    if stage == "review" and res.get("reviewed_at"):
+        res = {**res, "timing": _timing(man, began, clock(), res.get("deadline"), res.get("passed"))}
     name = f"desk_decision.{stage}"
     if res.get("ok"):
         alerts.resolve(state, name, target=day)
@@ -367,6 +371,17 @@ def decision_job(cfg: dict[str, Any], stage: str, day: str) -> int:
                     {**res, "session": day, "stage": stage, "finished_at": _s(clock())})
     print(json.dumps(res, ensure_ascii=False))
     return 0 if res.get("ok") else 1
+
+
+def _timing(man: dict[str, Any], began: datetime, end: datetime, deadline: str | None,
+            passed: int | None) -> dict[str, Any]:
+    """How much of the booking window is left once the review is durable."""
+    left = None
+    if deadline:
+        left = max(int((datetime.strptime(deadline, "%Y-%m-%d %H:%M:%S") - end).total_seconds()), 0)
+    return {"capture_started_at": man.get("started_at"), "sealed_at": man.get("sealed_at"),
+            "decision_started_at": _s(began), "review_durable_at": _s(end), "deadline": deadline,
+            "remaining_seconds": left if passed else 0}
 
 
 def record_decision(cfg: dict[str, Any], stage: str, day: str) -> dict[str, Any]:
@@ -380,7 +395,8 @@ def record_decision(cfg: dict[str, Any], stage: str, day: str) -> dict[str, Any]
         industry = load_industry(root, day)
         create_tables()
         with SessionLocal() as db:
-            return record_scheduled_decision(db, stage, day, quotes, industry, man["sha256"])
+            return record_scheduled_decision(db, stage, day, quotes, industry, man["sha256"],
+                                             quote_store=str(root))
     except Exception as e:
         return {"ok": False, "reason": type(e).__name__, "detail": scrub(e)}
 

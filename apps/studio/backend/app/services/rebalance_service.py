@@ -1330,6 +1330,14 @@ class LedgerConflict(RuntimeError):
     pass
 
 
+class BookingRefused(LedgerConflict):
+    """A refused scheduled booking with the facts kept for the audit trail."""
+
+    def __init__(self, code: str, text: str, **facts: Any):
+        super().__init__(f"{text}（{code}）")
+        self.code, self.facts = code, facts
+
+
 _LEDGER_LOCK = threading.RLock()
 PLAN_TTL_S = 600
 _BOOKABLE_OWNERS = {"official", "genesis_unverified"}
@@ -1722,9 +1730,12 @@ def _normalize_order(raw: dict[str, Any], default_source: str) -> dict[str, Any]
             raise ValueError(f"{inst} 模拟买入须为 100 股整数倍")
     elif fee is not None and (not math.isfinite(float(fee)) or float(fee) < 0):
         raise ValueError("费用无效")
-    return {"instrument": inst, "side": side, "shares": shares, "price": price, "source": source,
-            "commission": None if fee is None else float(fee), "filled_at": filled_at or None,
-            "name": str(raw.get("name") or ""), "reason": str(raw.get("reason") or "")}
+    out = {"instrument": inst, "side": side, "shares": shares, "price": price, "source": source,
+           "commission": None if fee is None else float(fee), "filled_at": filled_at or None,
+           "name": str(raw.get("name") or ""), "reason": str(raw.get("reason") or "")}
+    if raw.get("order_id"):
+        out["order_id"] = str(raw["order_id"])
+    return out
 
 
 def signal_owner(release_id: str | None, asof: str | None) -> dict[str, Any]:
@@ -1747,8 +1758,27 @@ def _plan_dir() -> Path:
     return bc._DISK_DIR.with_name(bc._DISK_DIR.name + "_plans")
 
 
+def _plan_id(body: dict[str, Any]) -> str:
+    return "plan-" + hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:24]
+
+
+PLAN_PURPOSE = {"desk": "desk_fill", "scheduled": "reviewed_fill"}
+
+
+def _origin(plan: Any) -> str:
+    """Server-assigned origin of a plan body; plans issued before it was recorded have none."""
+    if not isinstance(plan, dict):
+        return "legacy_unknown"
+    o = plan.get("origin")
+    if o not in PLAN_PURPOSE or plan.get("purpose") != PLAN_PURPOSE[o]:
+        return "legacy_unknown"
+    if (o == "scheduled") != bool(plan.get("scheduled_event")):
+        return "legacy_unknown"
+    return o
+
+
 def issue_plan(plan: dict[str, Any], *, account_key: str, release_id: str | None, owner: dict[str, Any],
-               version: str | None) -> dict[str, Any]:
+               version: str | None, scheduled_event: str | None = None) -> dict[str, Any]:
     """Remember exactly what the server offered so a later fill can be matched to it."""
     now = _now()
     orders = [{"instrument": o["instrument"], "side": side, "shares": int(o["order_shares"])}
@@ -1771,7 +1801,11 @@ def issue_plan(plan: dict[str, Any], *, account_key: str, release_id: str | None
             "signal_asof": asof, "account_version": version, "issued_at": _stamp(now),
             "review_deadline": _stamp(min(now + timedelta(seconds=PLAN_TTL_S), close)),
             "live_checked": bool(plan.get("live_checked")), "orders": orders, "decision": decision_snapshot(plan)}
-    pid = "plan-" + hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:24]
+    body["origin"] = "scheduled" if scheduled_event else "desk"
+    body["purpose"] = PLAN_PURPOSE[body["origin"]]
+    if scheduled_event:
+        body["scheduled_event"] = scheduled_event
+    pid = _plan_id(body)
     d = _plan_dir()
     d.mkdir(parents=True, exist_ok=True)
     tmp = d / f".{pid}.{os.getpid()}.{threading.get_ident()}"
@@ -1812,9 +1846,54 @@ def _decision(db: Session, account_key: str, key: str, kind: str, body: dict[str
     return ev
 
 
+def _body_of(e: PortfolioDecisionEvent) -> dict[str, Any] | None:
+    try:
+        b = json.loads(e.body)
+    except (TypeError, ValueError):
+        return None
+    return b if isinstance(b, dict) else None
+
+
+def _decision_summary(kind: str, b: dict[str, Any]) -> dict[str, Any]:
+    """Keep the plan's own block, the review verdict and booked fills apart."""
+    out: dict[str, Any] = {"stage": "unknown", "plan_blocked": None, "review": None, "booked": None,
+                           "origin": None, "refused": None}
+    if b.get("unreadable"):
+        return {**out, "stage": "unreadable"}
+    if kind == "scheduled_plan":
+        binding = b.get("binding") if isinstance(b.get("binding"), dict) else {}
+        orig = b.get("original") if isinstance(b.get("original"), dict) else {}
+        out.update(stage="plan", plan_blocked=binding.get("blocked"),
+                   origin="scheduled" if binding.get("blocked") else _origin(orig.get("plan")),
+                   deadline=orig.get("effective_deadline"))
+    elif kind == "scheduled_review":
+        rows = [o for o in b.get("orders") or [] if isinstance(o, dict)]
+        passed = sum(o.get("review") == "passed" for o in rows)
+        out.update(stage="review", origin="scheduled", plan_blocked=b.get("plan_blocked"), review={
+            "status": b.get("review_status") or "legacy_unverified", "blocked": b.get("review_blocked"),
+            "passed": passed, "cancelled": len(rows) - passed, "reviewed_at": b.get("reviewed_at"),
+            "deadline": b.get("deadline"), "late": b.get("late"),
+            "bookable_seconds": b.get("bookable_seconds")})
+    elif kind == "order_booked":
+        ref = b.get("review_ref") if isinstance(b.get("review_ref"), dict) else {}
+        origin = "manual" if b.get("source") == "manual" else _origin(b.get("plan"))
+        out.update(stage="booking", origin=origin, booked={
+            "executed": len(b.get("executed") or []), "source": b.get("source"),
+            "review_event": ref.get("review_event"), "reviewed_at": ref.get("reviewed_at"),
+            "order_ids": [x.get("order_id") for x in ref.get("fills") or []]})
+    elif kind == "order_refused":
+        out.update(stage="refusal", origin=b.get("origin"), refused={
+            "code": b.get("code"), "review_event": b.get("review_event"),
+            "unexecuted": b.get("unexecuted") or []})
+    return out
+
+
 def _decision_dict(e: PortfolioDecisionEvent) -> dict[str, Any]:
+    b = _body_of(e)
+    if b is None:
+        b = {"unreadable": True}
     return {"id": e.id, "event_key": e.event_key, "day": e.day, "kind": e.kind, "recorded_at": e.recorded_at,
-            "release_id": e.release_id, "plan_id": e.plan_id, "body": json.loads(e.body)}
+            "release_id": e.release_id, "plan_id": e.plan_id, "body": b, "summary": _decision_summary(e.kind, b)}
 
 
 def list_decisions(db: Session, *, account_key: str = DEFAULT_ACCOUNT, limit: int = 50,
@@ -1831,15 +1910,223 @@ def _find_decision(db: Session, account_key: str, key: str) -> PortfolioDecision
             .first())
 
 
+SCHEDULED_PLAN = "scheduled_plan_v1"
+_ORIGINAL_FIELDS = ("account_key", "release_id", "scores_release_id", "signal_asof", "account_version",
+                    "issued_at", "review_deadline")
+
+
+def _digest(obj: Any) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _clock(value: Any) -> datetime | None:
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _review_window(day: str) -> tuple[datetime, datetime, timedelta]:
+    from app.services.production.intraday_quotes import window
+    from app.services.production.weekly_replay import QUOTE_MAX_AGE_MIN
+
+    lo, hi = window(day, "review")
+    return lo, hi, timedelta(minutes=QUOTE_MAX_AGE_MIN)
+
+
+def _seal_original(plan_id: str, day: str, quote_sha: str, quote_store: str | None = None) -> dict[str, Any]:
+    """Copy the plan just issued into the durable decision event."""
+    plan = json.loads((_plan_dir() / f"{plan_id}.json").read_text(encoding="utf-8"))
+    if _plan_id(plan) != plan_id:
+        raise LedgerConflict("计划内容无效")
+    _, cutoff, _ = _review_window(day)
+    return {"protocol": SCHEDULED_PLAN, "plan_id": plan_id, "day": day, "quote_sha256": quote_sha,
+            "strategy_cutoff": _stamp(cutoff), "effective_deadline": min(plan["review_deadline"], _stamp(cutoff)),
+            "deadline_rule": "exclusive", "plan": plan, **({"quote_store": quote_store} if quote_store else {})}
+
+
+def _planned_rows(decision: Any) -> list[tuple[str, dict[str, Any]]]:
+    if not isinstance(decision, dict):
+        raise TypeError("decision")
+    rows = []
+    for side, k in (("SELL", "sells"), ("BUY", "buys")):
+        part = decision.get(k)
+        if not isinstance(part, list) or not all(
+                isinstance(o, dict) and isinstance(o.get("instrument"), str) for o in part):
+            raise TypeError(k)
+        rows += [(side, o) for o in part]
+    return rows
+
+
+def _open_original(base: PortfolioDecisionEvent, b: dict[str, Any], account_key: str, day: str
+                   ) -> tuple[dict[str, Any] | None, str | None]:
+    orig = b.get("original")
+    if not isinstance(orig, dict):
+        return None, "original_plan_missing"
+    plan = orig.get("plan")
+    if (orig.get("protocol") != SCHEDULED_PLAN or b.get("original_sha256") != _digest(orig)
+            or not isinstance(plan, dict) or _plan_id(plan) != orig.get("plan_id")
+            or not all(isinstance(plan.get(k), str) and plan[k] for k in _ORIGINAL_FIELDS)):
+        return None, "original_plan_corrupt"
+    issued, ttl = _clock(plan["issued_at"]), _clock(plan["review_deadline"])
+    orders = plan.get("orders")
+    if issued is None or ttl is None or not isinstance(orders, list) or not orders or not all(
+            isinstance(o, dict) and isinstance(o.get("instrument"), str) and o.get("side") in ("BUY", "SELL")
+            and type(o.get("shares")) is int and o["shares"] > 0 for o in orders):
+        return None, "original_plan_corrupt"
+    if len({(o["instrument"], o["side"]) for o in orders}) != len(orders):
+        return None, "original_plan_corrupt"
+    binding = b.get("binding") if isinstance(b.get("binding"), dict) else {}
+    owner = b.get("provenance") if isinstance(b.get("provenance"), dict) else {}
+    cutoff = _review_window(day)[1]
+    links = [(orig["plan_id"], base.plan_id), (binding.get("plan_id"), base.plan_id),
+             (plan["account_key"], account_key), (plan["release_id"], base.release_id),
+             (plan["account_version"], b.get("account_version")),
+             (plan["scores_release_id"], owner.get("scores_release_id")),
+             (plan["signal_asof"], b["decision"].get("signal_asof")),
+             (orig.get("day"), day), (base.day, day), (plan["issued_at"][:10], day),
+             (orig.get("quote_sha256"), b.get("quote_sha256")), (orig.get("strategy_cutoff"), _stamp(cutoff)),
+             (orig.get("effective_deadline"), _stamp(min(ttl, cutoff))), (orig.get("deadline_rule"), "exclusive"),
+             *[(binding.get(k), plan[k]) for k in BINDING[1:]]]
+    if "origin" in plan:
+        links += [(_origin(plan), "scheduled"), (plan.get("scheduled_event"), base.event_key)]
+    if any(x != y for x, y in links):
+        return None, "original_plan_mismatch"
+    if not orig.get("quote_sha256"):
+        return None, "quote_version_missing"
+    return orig, None
+
+
+def _quote_problem(q: Any, side: str, day: str, now: datetime) -> str | None:
+    from app.services.production.weekly_replay import _block_reason
+
+    if not isinstance(q, dict) or q.get("suspended") or not (_finite(q.get("close")) or 0) > 0:
+        return "suspended_or_no_quote"
+    lo, hi, age = _review_window(day)
+    at, got = _clock(q.get("ts")), _clock(q.get("received_at"))
+    if at is None:
+        return "quote_time_missing"
+    if at.date().isoformat() != day:
+        return "quote_other_session"
+    if not hi - age <= at <= hi:
+        return "quote_outside_window"
+    if (at - now).total_seconds() > 5:
+        return "quote_in_future"
+    if got is None:
+        return "received_time_missing"
+    if not lo <= got <= hi:
+        return "received_outside_window"
+    if got > now:
+        return "received_in_future"
+    if _finite(q.get("change")) is None:
+        return "change_missing"
+    return _block_reason(q, side)
+
+
+def _review_scheduled(base: PortfolioDecisionEvent, account_key: str, day: str, version: str | None,
+                      quotes: dict[str, dict[str, Any]], quote_sha: str, now: datetime) -> dict[str, Any]:
+    """Confirm or cancel the orders of the sealed original; never adds one."""
+    b = _body_of(base)
+    rows: list[tuple[str, dict[str, Any]]] = []
+    blocked = moved = None
+    orig = None
+    if b is None:
+        b, moved = {}, "original_plan_corrupt"
+    else:
+        binding = b.get("binding") if isinstance(b.get("binding"), dict) else {}
+        blocked = binding.get("blocked") or (None if base.plan_id else "plan_unbound")
+        moved = "plan_blocked:" + str(blocked) if blocked else None
+        try:
+            rows = _planned_rows(b.get("decision"))
+        except TypeError:
+            moved = moved or "original_plan_corrupt"
+        if moved is None:
+            orig, moved = _open_original(base, b, account_key, day)
+
+    deadline, late = None, False
+    if orig is not None:
+        plan = orig["plan"]
+        deadline = orig["effective_deadline"]
+        late = now >= _clock(deadline)
+        if late:
+            moved = "review_expired"
+        elif now < _clock(plan["issued_at"]):
+            moved = "review_before_plan"
+        elif not quote_sha:
+            moved = "quote_version_missing"
+        elif _release_id() != plan["release_id"]:
+            moved = "release_changed"
+        elif version != plan["account_version"]:
+            moved = "account_changed"
+        else:
+            owner = signal_owner(plan["release_id"], plan["signal_asof"])
+            if (owner.get("scores_status") not in _BOOKABLE_OWNERS or not owner.get("scores_release_id")
+                    or owner["scores_release_id"] != plan["scores_release_id"]):
+                moved = "owner_changed"
+
+    allowed = {(o["instrument"], o["side"]): (n, o["shares"])
+               for n, o in enumerate(orig["plan"]["orders"] if orig else [])}
+    seen: dict[tuple[str, str], int] = {}
+    for side, o in rows:
+        seen[(o["instrument"], side)] = seen.get((o["instrument"], side), 0) + 1
+
+    def verdict(k: tuple[str, str], o: dict[str, Any], q: Any) -> str | None:
+        if moved:
+            return moved
+        if seen[k] > 1:
+            return "duplicate_order"
+        if not o.get("executable"):
+            return "not_executable_at_plan"
+        if k not in allowed:
+            return "not_in_original_plan"
+        if type(o.get("order_shares")) is not int or o["order_shares"] != allowed[k][1]:
+            return "shares_mismatch"
+        return _quote_problem(q, k[1], day, now)
+
+    def row(k: tuple[str, str], shares: Any, price: Any, q: Any, why: str | None) -> dict[str, Any]:
+        q = q if isinstance(q, dict) else {}
+        return {"instrument": k[0], "side": k[1], "shares": shares,
+                "order_id": f"{base.plan_id}:{allowed[k][0]}" if k in allowed else None,
+                "plan_price": price, "review_price": _finite(q.get("close")), "review_time": q.get("ts"),
+                "received_at": q.get("received_at"), "review": "cancelled" if why else "passed",
+                "reason": why, "plan_reason": blocked}
+
+    out = []
+    for side, o in rows:
+        k = (o["instrument"], side)
+        q = quotes.get(k[0])
+        out.append(row(k, o.get("order_shares"), o.get("price"), q, verdict(k, o, q)))
+    out += [row(k, shares, None, quotes.get(k[0]), moved or "missing_from_review")
+            for k, (_, shares) in allowed.items() if k not in seen]
+    passed = sum(x["review"] == "passed" for x in out)
+    status = "blocked" if moved else "passed" if out and passed == len(out) else "partial" if passed else "cancelled"
+    return {"plan_event": base.event_key, "orders": out, "plan_blocked": blocked, "review_blocked": moved,
+            "review_status": status, "reviewed_at": _stamp(now), "deadline": deadline,
+            "deadline_rule": "exclusive", "late": late,
+            "plan_quote_sha256": orig["quote_sha256"] if orig else None,
+            "original_sha256": b.get("original_sha256") if orig else None}
+
+
+SCHEDULED_REVIEW = "scheduled_review_v1"
+
+
+def _review_digest(b: dict[str, Any]) -> str:
+    return _digest({k: v for k, v in b.items() if k != "review_sha256"})
+
+
 def record_scheduled_decision(db: Session, stage: str, day: str, quotes: dict[str, dict[str, Any]],
                               industry: dict[str, Any], quote_sha: str, *,
-                              account_key: str = DEFAULT_ACCOUNT) -> dict[str, Any]:
+                              account_key: str = DEFAULT_ACCOUNT, quote_store: str | None = None) -> dict[str, Any]:
     """Keep the desk's decision for a rebalance day whether or not anything is traded.
 
     ``plan`` drafts from the sealed 14:45 quotes; ``review`` only confirms or cancels those orders.
     """
-    from app.services.production.weekly_replay import _block_reason
-
     key = f"scheduled:{day}:{stage}"
     db.rollback()
     cfg = get_config(db, account_key)
@@ -1855,21 +2142,20 @@ def record_scheduled_decision(db: Session, stage: str, day: str, quotes: dict[st
         base = _find_decision(db, account_key, f"scheduled:{day}:plan")
         if base is None:
             return {"ok": False, "reason": "scheduled_plan_missing"}
-        b = json.loads(base.body)
         release_id, plan_id = base.release_id, base.plan_id
-        moved = ("release_changed" if _release_id() != release_id else
-                 "account_changed" if version != b.get("account_version") else None)
-        rows = []
-        for side, k in (("SELL", "sells"), ("BUY", "buys")):
-            for o in b["decision"][k]:
-                q = quotes.get(o["instrument"])
-                why = moved or (None if o.get("executable") else "not_executable_at_plan") or _block_reason(q, side)
-                rows.append({"instrument": o["instrument"], "side": side, "shares": o.get("order_shares"),
-                             "plan_price": o.get("price"), "review_price": (q or {}).get("close"),
-                             "review_time": (q or {}).get("ts"), "review": "cancelled" if why else "passed",
-                             "reason": why})
-        body.update(plan_event=base.event_key, orders=rows)
-        result = {"orders": len(rows), "cancelled": sum(x["review"] == "cancelled" for x in rows)}
+        rev = _review_scheduled(base, account_key, day, version, quotes, quote_sha, _now())
+        body.update(rev)
+        rows = rev["orders"]
+        passed = sum(x["review"] == "passed" for x in rows)
+        left = int((_clock(rev["deadline"]) - _clock(rev["reviewed_at"])).total_seconds()) if passed else 0
+        body.update(protocol=SCHEDULED_REVIEW, bookable_seconds=max(left, 0))
+        body = json.loads(json.dumps(body, default=str))
+        body["review_sha256"] = _review_digest(body)
+        result = {"orders": len(rows), "cancelled": len(rows) - passed, "passed": passed,
+                  "blocked": rev["plan_blocked"], "review_blocked": rev["review_blocked"],
+                  "review_status": rev["review_status"], "reviewed_at": rev["reviewed_at"], "late": rev["late"],
+                  "deadline": rev["deadline"], "bookable_seconds": body["bookable_seconds"],
+                  "archive_only": not passed}
     else:
         release_id, asof, ranked = load_signal_snapshot()
         owner = signal_owner(release_id, asof)
@@ -1895,10 +2181,14 @@ def record_scheduled_decision(db: Session, stage: str, day: str, quotes: dict[st
             signal_asof=asof, rebalance_weekday=int(cfg.rebalance_weekday), pricing=pricing,
             reference_times={i: v["time"] for i, v in refs.items()}, today=date.fromisoformat(day))
         plan["universe"] = {"size": len(ranked), "pool": _pool_name()}
-        binding = issue_plan(plan, account_key=account_key, release_id=release_id, owner=owner, version=version)
+        binding = issue_plan(plan, account_key=account_key, release_id=release_id, owner=owner, version=version,
+                             scheduled_event=key)
         plan_id = binding.get("plan_id")
         body.update(provenance=owner, regime=regime, config=config_to_dict(cfg), binding=binding,
                     decision=decision_snapshot(plan))
+        if plan_id:
+            body["original"] = _seal_original(plan_id, day, quote_sha, quote_store)
+            body["original_sha256"] = _digest(body["original"])
         result = {"orders": len(plan["sells"]) + len(plan["buys"]), "blocked": binding.get("blocked")}
     with _ledger_txn(db, account_key):
         if _find_decision(db, account_key, key) is not None:
@@ -1917,22 +2207,247 @@ def binding_of(plan: dict[str, Any]) -> dict[str, Any]:
     return {k: (plan.get("binding") or {}).get(k) for k in BINDING}
 
 
+def _consumed_key(pid: str) -> str:
+    return f"consumed:{pid}"
+
+
+def _scheduled_event(db: Session, account_key: str, pid: str) -> PortfolioDecisionEvent | None:
+    return (db.query(PortfolioDecisionEvent)
+            .filter(PortfolioDecisionEvent.account_key == account_key, PortfolioDecisionEvent.plan_id == pid,
+                    PortfolioDecisionEvent.kind == "scheduled_plan").first())
+
+
+def _sealed_quotes(store: str, day: str, stage: str, sha: str) -> dict[str, Any]:
+    from app.services.production.intraday_quotes import load_stage
+
+    try:
+        quotes, man = load_stage(Path(store), day, stage)
+    except Exception as e:
+        raise BookingRefused("quote_source_changed", "封存报价无法核验", origin="scheduled") from e
+    if man.get("sha256") != sha:
+        raise BookingRefused("quote_source_changed", "封存报价来源已变化", origin="scheduled")
+    return quotes
+
+
+def _check_window(orig: dict[str, Any], tdate: str, now: datetime, **facts: Any) -> None:
+    facts = {"origin": "scheduled", "deadline": orig["effective_deadline"], **facts}
+    if now >= _clock(orig["effective_deadline"]):
+        raise BookingRefused("booking_expired", f"已过定时计划入账截止 {orig['effective_deadline']}", **facts)
+    if tdate != orig["day"] or now.date().isoformat() != orig["day"]:
+        raise BookingRefused("booking_other_session", "成交日与定时计划交易日不符", **facts)
+
+
+def _check_context(db: Session, cfg: PortfolioConfig, plan: dict[str, Any], now: datetime, **facts: Any) -> None:
+    facts = {"origin": "scheduled", **facts}
+    if _release_id() != plan["release_id"]:
+        raise BookingRefused("release_changed", "信号版本已更新", **facts)
+    owner = signal_owner(plan["release_id"], plan["signal_asof"])
+    if owner.get("scores_status") not in _BOOKABLE_OWNERS or owner.get("scores_release_id") != plan["scores_release_id"]:
+        raise BookingRefused("owner_changed", "分数来源已变化", **facts)
+    if account_version(db, cfg) != plan["account_version"]:
+        raise BookingRefused("account_changed", "账户已变化", **facts)
+    if market_phase(now) != "trading":
+        raise BookingRefused("not_trading", "当前不在交易时段", **facts)
+
+
+def _open_review(ev: PortfolioDecisionEvent, base: PortfolioDecisionEvent, b: dict[str, Any],
+                 orig: dict[str, Any]) -> dict[str, Any]:
+    facts = {"origin": "scheduled", "review_event": ev.event_key}
+
+    def bad(code: str = "review_mismatch") -> BookingRefused:
+        return BookingRefused(code, "复核记录损坏或与原计划不一致", **facts)
+
+    r = _body_of(ev)
+    if r is None:
+        raise bad("review_corrupt")
+    if r.get("protocol") != SCHEDULED_REVIEW:
+        raise BookingRefused("review_unsealed", "旧复核记录无法核验，仅供查看", **facts)
+    if r.get("review_sha256") != _review_digest(r):
+        raise bad("review_corrupt")
+    plan = orig["plan"]
+    if (ev.kind != "scheduled_review" or ev.day != orig["day"] or ev.plan_id != orig["plan_id"]
+            or ev.release_id != plan["release_id"] or r.get("plan_event") != base.event_key):
+        raise bad()
+    if r.get("review_blocked") or r.get("review_status") == "blocked":
+        raise BookingRefused(f"review_blocked:{r.get('review_blocked') or 'unknown'}", "整份计划复核未通过", **facts)
+    at, deadline = _clock(r.get("reviewed_at")), _clock(orig["effective_deadline"])
+    if (r.get("original_sha256") != b["original_sha256"] or r.get("plan_quote_sha256") != orig["quote_sha256"]
+            or not r.get("quote_sha256") or r.get("account_version") != plan["account_version"]
+            or r.get("deadline") != orig["effective_deadline"] or r.get("deadline_rule") != "exclusive"
+            or r.get("late") is not False or at is None or not _clock(plan["issued_at"]) <= at < deadline):
+        raise bad()
+    rows = r.get("orders")
+    if not isinstance(rows, list) or not all(isinstance(o, dict) for o in rows):
+        raise bad("review_corrupt")
+    ids = {f"{orig['plan_id']}:{n}": o for n, o in enumerate(plan["orders"])}
+    passed = [o for o in rows if o.get("review") == "passed"]
+    status = "passed" if rows and len(passed) == len(rows) else "partial" if passed else "cancelled"
+    if r.get("review_status") != status or {o["order_id"] for o in rows if o.get("order_id") is not None} != set(ids):
+        raise bad()
+    for o in passed:
+        want = ids.get(o.get("order_id"))
+        if (want is None or o.get("reason") is not None
+                or any(o.get(k) != want[k] for k in ("instrument", "side", "shares"))
+                or sum(x.get("order_id") == o["order_id"] for x in rows) != 1
+                or _quote_problem({"close": o.get("review_price"), "ts": o.get("review_time"),
+                                   "received_at": o.get("received_at"), "change": 0.0},
+                                  o["side"], orig["day"], at)):
+            raise bad()
+    return r
+
+
+def _refuse_rows(rows: list[dict[str, Any]], why: list[str | None], ids: list[str | None], code: str,
+                 text: str, review_event: str) -> None:
+    first = next((n for n, w in enumerate(why) if w), None)
+    if first is None:
+        return
+    o = rows[first]
+    raise BookingRefused(
+        code, f"{o['instrument']} {o['side']} {o['shares']} 股{text}：{why[first]}，整批未入账",
+        origin="scheduled", review_event=review_event,
+        unexecuted=[{"order_id": i, "instrument": x["instrument"], "side": x["side"], "shares": x["shares"],
+                     "reason": w or "batch_refused"} for x, w, i in zip(rows, why, ids)])
+
+
+def _check_scheduled(db: Session, cfg: PortfolioConfig, rows: list[dict[str, Any]], given: dict[str, Any],
+                     tdate: str, now: datetime, base: PortfolioDecisionEvent | None) -> dict[str, Any]:
+    """Admit a scheduled batch only through the final review sealed for the same plan."""
+    pid, key = str(given["plan_id"]), cfg.account_key
+    facts = {"origin": "scheduled"}
+    if base is None:
+        raise BookingRefused("scheduled_plan_missing", "缺少定时计划的持久记录", **facts)
+    if (db.query(PortfolioOrderRequest.id).filter(PortfolioOrderRequest.account_key == key,
+                                                  PortfolioOrderRequest.plan_id == pid).first()
+            or _find_decision(db, key, _consumed_key(pid)) is not None):
+        raise BookingRefused("plan_already_booked", "该定时计划已入账", **facts)
+    b = _body_of(base)
+    orig, why = (None, "original_plan_corrupt") if b is None else (None, None)
+    if b is not None:
+        try:
+            _planned_rows(b.get("decision"))
+            orig, why = _open_original(base, b, key, base.day)
+        except TypeError:
+            why = "original_plan_corrupt"
+    if orig is None:
+        raise BookingRefused(why, "定时计划原件无法核验", **facts)
+    plan = orig["plan"]
+    if _origin(plan) != "scheduled":
+        raise BookingRefused("plan_origin_unknown", "旧计划无法证明来源，仅供查看，请重新签发", **facts)
+    wrong = [k for k in BINDING[1:] if given[k] != plan[k]]
+    if wrong:
+        raise BookingRefused("binding_mismatch", f"请求与计划不一致：{', '.join(wrong)}", **facts)
+    ev = _find_decision(db, key, f"scheduled:{orig['day']}:review")
+    if ev is None:
+        raise BookingRefused("review_missing", "定时计划缺少有效复核", **facts)
+    facts["review_event"] = ev.event_key
+    _check_window(orig, tdate, now, review_event=ev.event_key)
+    r = _open_review(ev, base, b, orig)
+    if now < _clock(r["reviewed_at"]):
+        raise BookingRefused("booking_before_review", "入账时间早于复核时间", **facts)
+    _check_context(db, cfg, plan, now, review_event=ev.event_key)
+
+    sealed = None
+    if orig.get("quote_store"):
+        try:
+            _sealed_quotes(orig["quote_store"], orig["day"], "plan", orig["quote_sha256"])
+            sealed = _sealed_quotes(orig["quote_store"], orig["day"], "review", r["quote_sha256"])
+        except BookingRefused as e:
+            e.facts.update(facts)
+            raise
+
+    allowed = {(o["instrument"], o["side"]): (f"{pid}:{n}", o["shares"]) for n, o in enumerate(plan["orders"])}
+    verdicts: dict[str, list[dict[str, Any]]] = {}
+    for o in r["orders"]:
+        if o.get("order_id"):
+            verdicts.setdefault(o["order_id"], []).append(o)
+    count: dict[tuple[str, str], int] = {}
+    for o in rows:
+        k = (o["instrument"], o["side"])
+        count[k] = count.get(k, 0) + 1
+    ids, reasons = [], []
+    for o in rows:
+        k = (o["instrument"], o["side"])
+        oid, shares = allowed.get(k, (None, None))
+        vs = verdicts.get(oid, [])
+        ids.append(oid)
+        if count[k] > 1:
+            w = "duplicate_order"
+        elif oid is None:
+            w = "not_in_original_plan"
+        elif o.get("order_id") not in (None, oid):
+            w = "order_id_mismatch"
+        elif o["shares"] != shares:
+            w = "shares_mismatch"
+        elif not vs:
+            w = "missing_from_review"
+        elif len(vs) > 1 or vs[0].get("review") != "passed":
+            w = str(vs[0].get("reason") or "review_cancelled")
+        elif (now - _clock(vs[0]["review_time"])).total_seconds() > QUOTE_MAX_AGE_S:
+            w = "review_quote_stale"
+        elif sealed is not None and (
+                _quote_problem(sealed.get(k[0]), k[1], orig["day"], _clock(r["reviewed_at"]))
+                or _finite(sealed[k[0]].get("close")) != vs[0]["review_price"]
+                or sealed[k[0]].get("ts") != vs[0]["review_time"]):
+            w = "review_quote_mismatch"
+        else:
+            w = None
+        reasons.append(w)
+    _refuse_rows(rows, reasons, ids, "order_not_approved", "未获复核通过", ev.event_key)
+    chosen = set(ids)
+    left = [{"order_id": o.get("order_id"), "instrument": o.get("instrument"), "side": o.get("side"),
+             "shares": o.get("shares"),
+             "reason": "not_submitted" if o.get("review") == "passed" else o.get("reason")}
+            for o in r["orders"] if o.get("order_id") not in chosen]
+    return {"orig": orig, "order_ids": ids,
+            "review_times": [_clock(verdicts[oid][0]["review_time"]) for oid in ids], "ref": {
+        "plan_event": base.event_key, "review_event": ev.event_key, "review_id": ev.id,
+        "review_sha256": r["review_sha256"], "original_sha256": r["original_sha256"],
+        "quote_sha256": r["quote_sha256"], "reviewed_at": r["reviewed_at"], "deadline": r["deadline"],
+        "not_booked": left}}
+
+
+def _recheck_booking_time(gate: dict[str, Any], rows: list[dict[str, Any]], tdate: str, now: datetime) -> None:
+    review = gate["ref"]["review_event"]
+    _check_window(gate["orig"], tdate, now, review_event=review)
+    reasons = ["review_quote_stale" if (now - ts).total_seconds() > QUOTE_MAX_AGE_S else None
+               for ts in gate["review_times"]]
+    _refuse_rows(rows, reasons, gate["order_ids"], "order_not_approved", "复核报价已过期", review)
+
+
 def _check_plan(db: Session, cfg: PortfolioConfig, rows: list[dict[str, Any]], given: dict[str, Any],
-                tdate: str, now: datetime) -> dict[str, Any]:
+                tdate: str, now: datetime) -> tuple[dict[str, Any], dict[str, Any] | None]:
     missing = [k for k in BINDING if not given.get(k)]
     if missing:
         raise ValueError(f"模拟成交缺少计划绑定字段：{', '.join(missing)}")
     pid = str(given["plan_id"])
     f = _plan_dir() / f"{pid}.json"
-    if not pid.startswith("plan-") or Path(pid).name != pid or not f.is_file():
+    if not pid.startswith("plan-") or Path(pid).name != pid:
         raise LedgerConflict("计划不存在或已失效，请重新复核")
-    plan = json.loads(f.read_text(encoding="utf-8"))
-    if "plan-" + hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:24] != pid \
+    base = _scheduled_event(db, cfg.account_key, pid)
+    if not f.is_file():
+        if base is None:
+            raise LedgerConflict("计划不存在或已失效，请重新复核")
+        gate = _check_scheduled(db, cfg, rows, given, tdate, now, base)
+        return gate["orig"]["plan"], gate
+    try:
+        plan = json.loads(f.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise LedgerConflict("计划内容无效") from e
+    if not isinstance(plan, dict) or _plan_id(plan) != pid \
             or plan["account_key"] != cfg.account_key:
         raise LedgerConflict("计划内容无效")
     wrong = [k for k in BINDING[1:] if given[k] != plan[k]]
     if wrong:
         raise LedgerConflict(f"请求与计划不一致：{', '.join(wrong)}")
+    origin = _origin(plan)
+    if origin == "legacy_unknown":
+        raise BookingRefused("plan_origin_unknown", "旧计划无法证明来源，仅供查看，请重新签发", origin=origin)
+    if origin == "scheduled":
+        if base is not None and base.event_key != plan["scheduled_event"]:
+            raise BookingRefused("plan_origin_conflict", "计划来源与持久记录不一致", origin=origin)
+        return plan, _check_scheduled(db, cfg, rows, given, tdate, now, base)
+    if base is not None:
+        raise BookingRefused("plan_origin_conflict", "计划来源与持久记录不一致", origin=origin)
     if _stamp(now) >= plan["review_deadline"] or tdate != plan["issued_at"][:10]:
         raise LedgerConflict("计划已过复核截止时间，请重新复核")
     if _release_id() != plan["release_id"]:
@@ -1948,7 +2463,7 @@ def _check_plan(db: Session, cfg: PortfolioConfig, rows: list[dict[str, Any]], g
         if k in seen or allowed.get(k) != o["shares"]:
             raise ValueError(f"{o['instrument']} {o['side']} {o['shares']} 股与已复核计划不符")
         seen.add(k)
-    return plan
+    return plan, None
 
 
 def execute_rebalance_orders(db: Session, orders: list[dict[str, Any]], **kw: Any) -> dict[str, Any]:
@@ -1971,6 +2486,8 @@ def _record_refusal(db: Session, orders: list[dict[str, Any]], kw: dict[str, Any
             body = {"request": req, "orders": orders, "error": type(err).__name__, "reason": str(err),
                     "account_version": account_version(db, cfg), "cash": round(float(cfg.cash_balance), 2),
                     "holdings": _holdings(db, account_key)}
+            if isinstance(err, BookingRefused):
+                body.update(code=err.code, **err.facts)
             pid = str(kw.get("plan_id") or "")
             f = _plan_dir() / f"{pid}.json"
             if pid.startswith("plan-") and Path(pid).name == pid and f.is_file():
@@ -2036,6 +2553,8 @@ def _execute_rebalance_orders(
                                                          "commission", "filled_at")} for o in rows], release_id]
     if sim:
         ident.append(given)
+    if any(o.get("order_id") for o in rows):
+        ident.append([o.get("order_id") for o in rows])
     fingerprint = hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()
     key = idempotency_key or (None if sim else f"manual:{fingerprint[:40]}")
 
@@ -2057,17 +2576,25 @@ def _execute_rebalance_orders(
                     fingerprint = hashlib.sha256(json.dumps([booked, *ident[1:]], sort_keys=True).encode()).hexdigest()
                 if (req and req.request_hash != fingerprint) or any(t.request_hash != fingerprint for t in prior):
                     raise LedgerConflict("该去重键已用于另一批订单")
-                return {"ok": True, "duplicate": True, "dedupe_key": key, "executed_count": 0,
-                        "executed": [_trade_dict(t) for t in prior], "skipped": [],
-                        "cash_balance": round(float(cfg.cash_balance), 2), "total_equity": None,
-                        "position_count": len(_open_positions(db, account_key))}
-        plan = None
+                again = {"ok": True, "duplicate": True, "dedupe_key": key, "executed_count": 0,
+                         "executed": [_trade_dict(t) for t in prior], "skipped": [],
+                         "cash_balance": round(float(cfg.cash_balance), 2), "total_equity": None,
+                         "position_count": len(_open_positions(db, account_key))}
+                done = _find_decision(db, account_key, _consumed_key(req.plan_id)) if req and req.plan_id else None
+                ref = (_body_of(done) or {}).get("review_ref") if done is not None else None
+                return {**again, "review_ref": ref} if ref else again
+        plan = gate = None
         if sim:
             if not key:
                 raise ValueError("模拟成交缺少请求键")
-            plan = _check_plan(db, cfg, rows, given, tdate, now)
+            now = _now()
+            if not trade_date and now.date().isoformat() != tdate:
+                raise LedgerConflict("交易日已切换，请重新提交")
+            plan, gate = _check_plan(db, cfg, rows, given, tdate, now)
             release = release_id
         else:
+            if plan_id or any(o.get("order_id") for o in rows):
+                raise ValueError("手工补录不能携带计划绑定，请单独提交")
             release = _booked_release(release_id)
         _open_journal(db, cfg)
         db.add(PortfolioOrderRequest(account_key=account_key, request_key=key, request_hash=fingerprint,
@@ -2075,12 +2602,25 @@ def _execute_rebalance_orders(
                                      binding=json.dumps(given if sim else {"release_id": release_id}),
                                      recorded_at=_stamp(now)))
         out = _book(db, cfg, rows, tdate=tdate, asof=asof, key=key, fingerprint=fingerprint, now=now,
-                    release=release)
-        _decision(db, account_key, f"booked:{fingerprint[:40]}:{key}"[:160], "order_booked",
-                  {"request_key": key, "source": rows[0]["source"], "plan": plan, "orders": rows,
-                   "executed": [t["id"] for t in out["executed"]], "skipped": out["skipped"],
-                   "clipped": out["clipped"], "cash": out["cash_balance"], "holdings": _holdings(db, account_key)},
-                  day=tdate, release_id=release, plan_id=plan_id if sim else None)
+                    release=release, gate=gate)
+        body = {"request_key": key, "source": rows[0]["source"], "plan": plan, "orders": rows,
+                "executed": [t["id"] for t in out["executed"]], "skipped": out["skipped"],
+                "clipped": out["clipped"], "cash": out["cash_balance"], "holdings": _holdings(db, account_key)}
+        event = f"booked:{fingerprint[:40]}:{key}"[:160]
+        if gate is not None:
+            ids = {(o["instrument"], o["side"]): i for o, i in zip(rows, gate["order_ids"])}
+            ref = {**gate["ref"],
+                   "fills": [{"order_id": ids[(t["instrument"], t["side"])], "trade_id": t["id"],
+                              "instrument": t["instrument"], "side": t["side"], "shares": t["shares"]}
+                             for t in out["executed"]],
+                   "not_booked": gate["ref"]["not_booked"] + [
+                       {**x, "order_id": ids[(x["instrument"], x["side"])]} for x in out["skipped"]]}
+            body["review_ref"] = out["review_ref"] = ref
+            # One consumption per plan, enforced by the unique event key.
+            event = _consumed_key(plan_id)
+            _recheck_booking_time(gate, rows, tdate, _now())
+        _decision(db, account_key, event, "order_booked", body, day=tdate, release_id=release,
+                  plan_id=plan_id if sim else None)
         return out
 
 
@@ -2101,12 +2641,30 @@ def _booked_release(release_id: str | None) -> str | None:
 
 
 def _book(db: Session, cfg: PortfolioConfig, rows: list[dict[str, Any]], *, tdate: str, asof: str,
-          key: str | None, fingerprint: str, now: datetime, release: str | None) -> dict[str, Any]:
+          key: str | None, fingerprint: str, now: datetime, release: str | None,
+          gate: dict[str, Any] | None = None) -> dict[str, Any]:
     account_key = cfg.account_key
     ind_map, _ = load_industry_map(auto_refresh=False)
     held = {p.instrument: p for p in _open_positions(db, account_key)}
     insts = list(dict.fromkeys([o["instrument"] for o in rows] + list(held)))
     quotes, pricing = executable_quotes(insts, fresh=True)
+    extra: dict[str, Any] = {}
+    if gate is not None:
+        from app.services.production.weekly_replay import _block_reason
+
+        # Fetching quotes takes time; judge the window and any new risk again.
+        now = _now()
+        review = gate["ref"]["review_event"]
+        _recheck_booking_time(gate, rows, tdate, now)
+        if _release_id() != release:
+            raise BookingRefused("release_changed", "信号版本已更新", origin="scheduled", review_event=review)
+        risks = []
+        for o in rows:
+            info, q = pricing[o["instrument"]], quotes.get(o["instrument"])
+            risks.append((info["code"] or "not_executable") if not info["executable"] else
+                         _block_reason(q, o["side"]) or ("change_missing" if side_block(q, o["side"]) else None))
+        _refuse_rows(rows, risks, gate["order_ids"], "post_review_risk", "复核后出现新风险", review)
+        extra = {"review_event": review, "order_ids": gate["order_ids"]}
 
     for o in rows:
         if o["source"] != "simulated":
@@ -2189,7 +2747,7 @@ def _book(db: Session, cfg: PortfolioConfig, rows: list[dict[str, Any]], *, tdat
         raise RuntimeError("ledger cash does not reconcile")
     cfg.cash_balance = cash
     _journal(db, cfg, "trade", day=tdate, cash_delta=cash - start, shares=moved, request_key=key,
-             source=rows[0]["source"])
+             source=rows[0]["source"], **extra)
     positions = list(held.values())
     marks = {i: float(pricing[i]["price"]) for i in held if (pricing.get(i) or {}).get("valuation")}
     unpriced = [i for i in held if i not in marks]
@@ -2416,7 +2974,7 @@ def dashboard_key(db: Session, account_key: str = DEFAULT_ACCOUNT) -> str:
     reports = [bc.file_stamp(f) for f in candidates_for(conf, "state_dir", "last_weekly_replay.json")]
     shadow = locate(conf, "report_dir", "portfolio_topk_dropout")
     reports += [bc.file_stamp(shadow / n) for n in ("report_normal.pkl", "report_normal_1day.pkl")]
-    return f"dashboard:v1:{account_key}:" + bc.fingerprint(
+    return f"dashboard:v2:{account_key}:" + bc.fingerprint(
         str(db.get_bind().engine.url), bc.release_key(), config_to_dict(cfg) if cfg else None, pos,
         list(trade or ()), list(snap or ()), _now().date().isoformat(), latest_open_session(), market_phase(),
         account_version(db, cfg) if cfg else None,

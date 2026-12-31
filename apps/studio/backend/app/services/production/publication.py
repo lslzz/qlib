@@ -46,6 +46,10 @@ class PublishError(RuntimeError):
     """The live signal was left on its previous release."""
 
 
+class AdmissionRefused(PublishError):
+    """A formal release lacks valid data admission for its batch."""
+
+
 class StaleBase(PublishError):
     """Another release became current after this job read its base."""
 
@@ -151,6 +155,8 @@ def official_days(cfg: dict[str, Any], rel: Release, days: list[str], *, name: s
         row.update({k: m.get(k) for k in ("model_version", "data_version", "label_id", "generated_at",
                                           "published_at", "effective_from")})
         row["data_quality"] = (m.get("data_admission") or {}).get("status")
+        if (man.get("admission") or {}).get("forward_eligible") is False:
+            row["forward_eligible"] = False
         row.update(weights=m.get("ensemble_weights"), bundle=release_bundle(m), producer=man.get("producer"),
                    digest=section_digest(rows) if len(rows) else None, n=int(len(rows)))
         recorded = (man.get("day_digests") or {}).get(d) if name == OFFICIAL else None
@@ -290,10 +296,17 @@ def _normalize(pred: pd.DataFrame | pd.Series) -> pd.DataFrame:
     return pred[["score"]].sort_index()
 
 
-def check_scores(cfg: dict[str, Any], pred: pd.DataFrame, meta: dict[str, Any]) -> None:
+def check_scores(cfg: dict[str, Any], pred: pd.DataFrame, meta: dict[str, Any], *,
+                 monitor: bool = True) -> dict[str, Any] | None:
     """Scores entering a release must be finite and cover the expected session."""
     import numpy as np
 
+    from app.services.production.config import ConfigError, coverage_floors
+
+    try:
+        coverage_floors(cfg)
+    except ConfigError as e:
+        raise PublishError(str(e)) from e
     bad = ~np.isfinite(pred["score"].to_numpy(dtype="float64"))
     if bad.any():
         raise PublishError(f"pred has {int(bad.sum())} non-finite scores")
@@ -303,15 +316,37 @@ def check_scores(cfg: dict[str, Any], pred: pd.DataFrame, meta: dict[str, Any]) 
     last = _day(pred.index.get_level_values("datetime").max())
     if expected and last != str(expected):
         raise PublishError(f"pred ends {last}, expected {expected}")
-    scope = meta.get("execution_scope") or {}
-    if scope.get("pool") and scope.get("membership") == "verified":
-        from app.services.production.universe import ExecutionScope
+    from app.services.production.universe import ExecutionScope
 
-        es = ExecutionScope.from_cfg(cfg, pool=scope["pool"])
-        day = pred.xs(pd.Timestamp(last), level="datetime").index
-        outside = set(map(str, day)) - es.members(last, tradeable_only=False)
-        if outside:
-            raise PublishError(f"{len(outside)} scores on {last} are outside {scope['pool']}")
+    scope = meta.get("execution_scope") or {}
+    es = ExecutionScope.from_cfg(cfg, pool=scope.get("pool"), tradeable_only=False)
+    required = bool((cfg.get("data") or {}).get("require_admission") or (cfg.get("market") or {}).get("require_scope"))
+    if not es.verified:
+        if required or (scope.get("pool") and scope.get("membership") == "verified"):
+            raise PublishError(f"membership unknown on {last}: {es.reason or scope.get('reason')}")
+        return None
+    day = pred.xs(pd.Timestamp(last), level="datetime")
+    names = set(map(str, day.index))
+    outside = names - es.members(last, tradeable_only=False)
+    if outside:
+        raise PublishError(f"{len(outside)} scores on {last} are outside {es.pool}")
+    scores = day["score"]
+    finite = {str(i) for i, v in scores.items() if np.isfinite(v)}
+    from app.services.production.train_ensemble import _coverage_block, enforce_coverage
+    from app.services.production.fitted_state import FittedStateError
+
+    pool = _coverage_block(es.members(last, tradeable_only=False), finite, finite)
+    board = _coverage_block(es.members(last, tradeable_only=True), finite, finite)
+    blend = {"session": last, "union": len(finite), "intersection": pool["intersection"],
+             "coverage_loss": 0, "coverage": 1.0, "expected": pool["expected"],
+             "pool_coverage": pool["coverage"], "pool": pool, "board": board}
+    src = meta.get("blend") if isinstance(meta.get("blend"), dict) else {}
+    hints = src.get("nonfinite_members") if isinstance(src.get("nonfinite_members"), list) else []
+    try:
+        enforce_coverage(cfg, blend, pred, {str(c): "model_nonfinite" for c in hints}, monitor=monitor)
+    except FittedStateError as e:
+        raise PublishError(str(e)) from e
+    return blend.get("coverage_check")
 
 
 def _dates(pred: pd.DataFrame) -> list[str]:
@@ -461,6 +496,13 @@ def _append_receipt(cfg: dict[str, Any], receipt: dict[str, Any]) -> None:
         os.fsync(f.fileno())
 
 
+def _accepted_version(meta: dict[str, Any]) -> dict[str, Any]:
+    ver = (meta.get("gate_report") or {}).get("version") if isinstance(meta.get("gate_report"), dict) else None
+    adm = meta.get("data_admission")
+    proof = adm.get("proof_id") if isinstance(adm, dict) else None
+    return {**({"acceptance_version": ver} if ver else {}), **({"admission_proof": proof} if proof else {})}
+
+
 def recover_receipts(cfg: dict[str, Any]) -> list[str]:
     """Append receipts missing for committed releases on the current lineage."""
     with publish_lock(cfg):
@@ -481,8 +523,35 @@ def recover_receipts(cfg: dict[str, Any]) -> list[str]:
             _append_receipt(cfg, {"release_id": rid, "parent": r.manifest.get("parent"),
                                   "producer": r.manifest.get("producer"), "published_at": r.meta.get("published_at"),
                                   "job_run_id": r.meta.get("job_run_id"), "data_version": r.meta.get("data_version"),
-                                  "asof": r.meta.get("asof"), "path": str(r.path), "recovered": True})
+                                  "asof": r.meta.get("asof"), "path": str(r.path), "recovered": True,
+                                  **_accepted_version(r.meta)})
         return missing
+
+
+def resume_release(cfg: dict[str, Any], *, producer: str, run_id: str, used: str | None,
+                   session: str) -> dict[str, Any] | None:
+    """The live release this same run already committed for this data, models and session."""
+    rel = open_current(cfg)
+    if rel is None or not run_id or not used:
+        return None
+    man = rel.manifest
+    if man.get("producer") != producer or man.get("job_run_id") != run_id or man.get("data_version") != used \
+            or rel.meta.get("release_asof") != session \
+            or man.get("model_version") != model_version(_signal_dir(cfg) / "models"):
+        return None
+    rel.verify()
+    check_scores(cfg, _normalize(rel.load(PRED)), rel.meta)
+    recover_receipts(cfg)
+    with publish_lock(cfg):
+        if current_release_id(cfg) != rel.release_id:
+            raise StaleBase(f"current release changed while resuming {rel.release_id}")
+        if not mirrors_in_sync(cfg)[0]:
+            refresh_mirrors(cfg, rel)
+        rows = [json.loads(x) for x in (releases_root(cfg) / RECEIPTS).read_text(encoding="utf-8").splitlines()]
+    receipt = next((r for r in reversed(rows) if r.get("release_id") == rel.release_id), None)
+    if receipt is None:
+        raise PublishError(f"release {rel.release_id} has no receipt to resume from")
+    return {**rel.meta, "receipt": receipt, "resumed": True}
 
 
 def _bootstrap_legacy(cfg: dict[str, Any]) -> str | None:
@@ -512,7 +581,9 @@ def _bootstrap_legacy(cfg: dict[str, Any]) -> str | None:
         ledger={d: rid for d in dates}, meta=meta,
         manifest_extra={"producer": "legacy_import", "parent": None,
                         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "official": meta["official"],
-                        "legacy_replay": True, "note": "history before releases is model replay, not a forward record"},
+                        "legacy_replay": True, "note": "history before releases is model replay, not a forward record",
+                        "admission": {"purpose": "legacy_import", "forward_eligible": False,
+                                      "source": pred_p.name, "source_sha256": _sha256(pred_p)}},
     )
     _set_current(cfg, rid, None, "legacy_import")
     refresh_mirrors(cfg, open_release(cfg, rid))
@@ -654,6 +725,69 @@ def _models_ref(cfg: dict[str, Any], meta: dict[str, Any], model_dir: Path | Non
             "model_data_cutoff": m.get("model_data_cutoff") or meta.get("model_data_cutoff")}
 
 
+def _admit(cfg: dict[str, Any], meta: dict[str, Any], producer: str, used: str | None,
+           session: str) -> dict[str, Any]:
+    from app.services.production import admission
+
+    try:
+        return admission.verify_for(cfg, meta, producer=producer, used=used, session=session)
+    except admission.AdmissionError as e:
+        raise AdmissionRefused(str(e)) from e
+
+
+def _check_approval(cfg: dict[str, Any], meta: dict[str, Any], producer: str, cur: str | None) -> None:
+    """An approval release must belong to an approval in progress."""
+    from app.services.production import candidates
+
+    gate = meta.get("gate_report") if isinstance(meta.get("gate_report"), dict) else {}
+    try:
+        c = candidates.open_candidate(cfg, str(gate.get("candidate_id") or ""))
+    except (PublishError, OSError, ValueError, KeyError) as e:
+        raise AdmissionRefused("data_admission_refused:approval_unknown") from e
+    intent = c["state"].get("approval_intent") or {}
+    if (producer != f"approve_{c['manifest'].get('source')}" or not gate.get("version")
+            or intent.get("acceptance_version") != gate["version"] or intent.get("previous_release") != cur
+            or intent.get("approver") != meta.get("approved_by")):
+        raise AdmissionRefused("data_admission_refused:approval_not_in_progress")
+    from app.services.production.version_identity import promotion_problem
+
+    why = promotion_problem(meta.get("input_data_version"), open_release(cfg, cur).meta if cur else {})
+    if why:
+        raise AdmissionRefused(f"data_admission_refused:{why}")
+
+
+def _proof_used(cfg: dict[str, Any], cur: str | None, adm: dict[str, Any]) -> bool:
+    seen = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        man = open_release(cfg, cur).manifest
+        if (man.get("admission") or {}).get("proof_id") == adm["proof_id"]:
+            return True
+        if str(man.get("created_at") or "") < adm["checked_at"]:
+            return False
+        cur = man.get("parent")
+    return False
+
+
+@dataclass(frozen=True)
+class _Restore:
+    release: Release
+    operator: str
+
+
+def _check_restore(cfg: dict[str, Any], r: _Restore, cur: str | None, models: dict[str, Any]) -> None:
+    old = r.release
+    at, seen = cur, set()
+    while at and at != old.release_id and at not in seen:
+        seen.add(at)
+        at = open_release(cfg, at).manifest.get("parent")
+    if at != old.release_id:
+        raise AdmissionRefused("restore_refused: release is not in the live lineage")
+    want = (old.manifest.get("models") or {}).get("model_version")
+    if want != models["model_version"]:
+        raise AdmissionRefused(f"restore_refused: models {models['model_version']} differ from {want}")
+
+
 def publish_release(
     cfg: dict[str, Any],
     pred: pd.DataFrame | pd.Series,
@@ -663,6 +797,7 @@ def publish_release(
     base: Any = ANY_BASE,
     pre_commit: Callable[[], Callable[[], None] | None] | None = None,
     model_dir: Path | None = None,
+    _restore: _Restore | None = None,
 ) -> dict[str, Any]:
     """Write a release and make it current; the only way to change the live signal.
 
@@ -675,7 +810,12 @@ def publish_release(
     from app.services.production.universe import filter_pred_tradeable
 
     pred = _normalize(pred)
-    check_scores(cfg, pred, meta)
+    # A restore re-serves an already published release; today's anomalies do not apply to it.
+    coverage = check_scores(cfg, pred, meta, monitor=not isinstance(_restore, _Restore))
+    if coverage is not None:
+        meta = {**meta, "coverage_check": coverage}
+    elif "coverage_check" in meta and _restore is None:
+        meta = {k: v for k, v in meta.items() if k != "coverage_check"}
     from app.services.production.provider_version import check_pin
 
     try:
@@ -685,6 +825,22 @@ def publish_release(
     used = data_version(cfg)
     if meta.get("input_data_version") and meta["input_data_version"] != used:
         raise PublishError(f"signal was computed on {meta['input_data_version']}, provider is {used}")
+    from app.services.production import admission
+
+    formal = admission.required(cfg)
+    if _restore is not None and not isinstance(_restore, _Restore):
+        raise AdmissionRefused("restore_refused: invalid restore")
+    adm = meta.get("data_admission") or {}
+    if not isinstance(adm, dict):
+        raise AdmissionRefused("data_admission_refused:missing")
+    if adm.get("status") == "blocked" or adm.get("blocked"):
+        raise AdmissionRefused(f"data admission blocked: {','.join(map(str, adm.get('blocked') or []))}")
+    admitted = adm.get("data_version")
+    if admitted and admitted != used:
+        raise PublishError(f"admission version {admitted} != provider {used}")
+    session = _day(pred.index.get_level_values("datetime").max())
+    if formal and _restore is None:
+        _admit(cfg, meta, producer, used, session)
     root = releases_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
     if current_release_id(cfg):
@@ -696,12 +852,31 @@ def publish_release(
         cur = current_release_id(cfg)
         if base is not ANY_BASE and base != cur:
             raise StaleBase(f"current release is {cur}, job started from {base}; refusing to overwrite")
+        gate: dict[str, Any] = {}
+        if formal and _restore is not None:
+            _check_restore(cfg, _restore, cur, _models_ref(cfg, meta, model_dir))
+            gate = {"purpose": "restore", "forward_eligible": False, "restored_from": _restore.release.release_id}
+        elif formal:
+            try:
+                check_pin(cfg)
+            except RuntimeError as e:
+                raise AdmissionRefused(str(e)) from e
+            proof = _admit(cfg, meta, producer, data_version(cfg), session)
+            if _proof_used(cfg, cur, proof):
+                raise AdmissionRefused("data_admission_refused:proof_reused")
+            if proof["purpose"] == "approval":
+                _check_approval(cfg, meta, producer, cur)
+            meta = {**meta, "data_admission": proof}
+            gate = {k: proof[k] for k in ("purpose", "proof_id", "proof_sha256", "static_digest", "status",
+                                          "forward_eligible")}
         cur = cur or _bootstrap_legacy(cfg)
         prev = open_release(cfg, cur) if cur else None
         rid = _new_release_id(producer)
         official, ledger, report = extend_official(
             prev.load(OFFICIAL) if prev else None, prev.ledger() if prev else None, pred, rid
         )
+        if formal and _restore is not None and report["new_dates"]:
+            raise AdmissionRefused("restore_refused: a restored release cannot add official sessions")
         from app.services.production.universe import ExecutionScope
 
         scope = ExecutionScope.from_cfg(cfg)
@@ -748,7 +923,7 @@ def publish_release(
                             "replay_range": [replay_dates[0], replay_dates[-1]], "official": rel_meta["official"],
                             "day_digests": {report["last_new"]: section_digest(_rows_on(official, [report["last_new"]]))}
                             if report.get("last_new") else {},
-                            "models": models, **contract},
+                            "models": models, **contract, **({"admission": gate} if gate else {})},
         )
         try:
             undo = pre_commit() if pre_commit else None
@@ -772,7 +947,8 @@ def publish_release(
         receipt = {"release_id": rid, "parent": cur, "producer": producer, "published_at": now,
                    "job_run_id": contract["job_run_id"], "data_version": used, "asof": rel_meta["asof"],
                    "release_asof": replay_dates[-1],
-                   "path": str(path), "official": rel_meta["official"], "mirror_error": mirror_error}
+                   "path": str(path), "official": rel_meta["official"], "mirror_error": mirror_error,
+                   **_accepted_version(rel_meta)}
         try:
             _append_receipt(cfg, receipt)
         except OSError as e:
@@ -803,7 +979,7 @@ def pinned_ids(cfg: dict[str, Any]) -> set[str]:
 
 
 def republish(cfg: dict[str, Any], release_id: str, *, producer: str, base: Any = ANY_BASE,
-              extra: dict[str, Any] | None = None, **kw) -> dict[str, Any]:
+              extra: dict[str, Any] | None = None, operator: str | None = None, **kw) -> dict[str, Any]:
     """Make an older release's model output current again as a *new* release.
 
     Already published dates keep their official scores; the old release only
@@ -815,6 +991,26 @@ def republish(cfg: dict[str, Any], release_id: str, *, producer: str, base: Any 
                          "release_asof", "n_rows", "n_tradeable_rows", "signal_path", "generated_at",
                          "input_data_version", "expected_session", "job_run_id", "data_admission",
                          "execution_scope"}}
+    from app.services.production import admission
+
+    keep.pop("restored", None)
+    if admission.required(cfg):
+        if producer != "restore_champion":
+            raise AdmissionRefused(f"restore_refused: unknown purpose {producer}")
+        if not (operator or "").strip():
+            raise AdmissionRefused("restore_refused: needs a named operator")
+        if set(extra or {}) - {"rollback"}:
+            raise AdmissionRefused("restore_refused: only rollback facts may be added")
+        src = old.meta.get("restored") or {}
+        keep["generated_at"] = old.meta.get("generated_at") or old.meta.get("published_at")
+        keep["restored"] = {
+            "from": release_id, "operator": operator.strip(),
+            "published_at": src.get("published_at") or old.meta.get("published_at"),
+            "effective_from": src.get("effective_from") or old.meta.get("effective_from"),
+            "data_version": src.get("data_version") or old.meta.get("data_version"),
+            "data_quality": src.get("data_quality") or (old.meta.get("data_admission") or {}).get("status")
+            or "unknown"}
+        kw["_restore"] = _Restore(old, operator.strip())
     keep.update(extra or {})
     keep["republished_from"] = release_id
     return publish_release(cfg, old.load(PRED), keep, producer=producer, base=base, **kw)

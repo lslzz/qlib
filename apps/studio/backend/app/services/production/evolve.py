@@ -32,6 +32,7 @@ from app.services.production.evaluation_contract import (
     InsufficientSample,
     capped_weights,
     compare_on_common_sample,
+    coverage_rule,
     mature_window,
     pred_dates,
     selection_skip,
@@ -251,6 +252,35 @@ def _drop_swapped_out(dst: Path) -> None:
     shutil.rmtree(dst.with_name(f".{dst.name}.old-{os.getpid()}"), ignore_errors=True)
 
 
+def swap_leftovers(dst: Path) -> list[Path]:
+    return sorted([*dst.parent.glob(f".{dst.name}.old-*"), *dst.parent.glob(f".{dst.name}.tmp-*")])
+
+
+def settle_swap(dst: Path, want: str | None, *, what: str = "swap_recovery") -> bool:
+    """Under the publish lock, make ``dst`` hold the models ``want`` again after a killed swap.
+
+    Returns True when swapped-out models had to be put back.
+    """
+    import os
+
+    from app.services.production.publication import PublishError, model_version
+
+    left = swap_leftovers(dst)
+    restored = False
+    if not want or model_version(dst) != want:
+        olds = [p for p in left if p.name.startswith(f".{dst.name}.old-") and want and model_version(p) == want]
+        if len(olds) != 1:
+            raise PublishError(f"{what}: live models do not match {want} and no single saved copy does")
+        if dst.exists():
+            gone = dst.with_name(f".{dst.name}.tmp-undone-{os.getpid()}")
+            os.replace(dst, gone)
+        os.replace(olds[0], dst)
+        restored = True
+    for p in swap_leftovers(dst):
+        shutil.rmtree(p, ignore_errors=True)
+    return restored
+
+
 def snapshot_champion(cfg: dict[str, Any]) -> dict[str, Any]:
     """Record the current release as the gated champion and freeze its models."""
     from app.services.production.publication import (
@@ -371,7 +401,7 @@ def _refresh_champion(cfg: dict[str, Any], end: str) -> pd.DataFrame:
 
 
 def restore_champion(cfg: dict[str, Any], *, base: str | None = None,
-                     extra: dict[str, Any] | None = None) -> dict[str, Any]:
+                     extra: dict[str, Any] | None = None, operator: str | None = None) -> dict[str, Any]:
     """Republish the champion's models and scores as a new release.
 
     Dates already published keep their official scores; the champion only
@@ -390,8 +420,13 @@ def restore_champion(cfg: dict[str, Any], *, base: str | None = None,
     rid = _champion_release_id(cfg)
     if rid:
         rel = republish(cfg, rid, producer="restore_champion", base=base, pre_commit=swap, model_dir=models_src,
-                        extra=extra)
+                        extra=extra, operator=operator)
     else:
+        from app.services.production import admission
+        from app.services.production.publication import AdmissionRefused
+
+        if admission.required(cfg):
+            raise AdmissionRefused("restore_refused: champion snapshot has no verifiable release")
         pred = _champion_pred(cfg)
         if pred is None:
             return {"ok": False, "error": "no champion snapshot"}
@@ -435,9 +470,19 @@ def evaluate_recent_window(
     return evaluate_pred_frame(cfg, pred, start=start, end=end)
 
 
-def _strict(cfg, a, b, days: int, min_cov: float, **kw) -> dict[str, Any]:
+def screen_rule(evo: dict[str, Any], days: int, min_cov: float) -> dict[str, Any]:
+    """Screening uses the same daily and aggregate limits a frozen candidate will face."""
+    promo = evo.get("promotion") if isinstance(evo.get("promotion"), dict) else {}
+    lab = _number(promo.get("min_label_coverage"))
+    return coverage_rule("screen", min_cov, min_valid_days=days, max_missing_days=0,
+                         min_label_coverage=lab if lab is not None and 0 <= lab <= 1 else None,
+                         label_scope="daily" if promo.get("label_coverage_scope") == "daily" else "aggregate")
+
+
+def _strict(cfg, a, b, days: int, min_cov: float, evo: dict[str, Any] | None = None, **kw) -> dict[str, Any]:
     """A window counts only when every planned session is mature and scored on both sides."""
-    out = compare_on_common_sample(cfg, a, b, lookback_days=days, min_coverage=min_cov, min_days=days, **kw)
+    out = compare_on_common_sample(cfg, a, b, lookback_days=days, min_coverage=min_cov, min_days=days,
+                                   rule=screen_rule(evo or {}, days, min_cov), **kw)
     return out
 
 
@@ -459,12 +504,12 @@ def gate_pair(
     rules = gate_rules(evo)
     ident = {"data_version": data_version(cfg), "label_id": label_id(cfg.get("label")), "gate": rules,
              "through": last_mature_date(cfg)}
-    short = _strict(cfg, champion, challenger, lb, min_cov, diagnostics=True)
+    short = _strict(cfg, champion, challenger, lb, min_cov, evo, diagnostics=True)
     ident["scope_id"] = (short.get("scope") or {}).get("scope_id")
     if short["status"] != "ok":
         return {"promote": False, "reason": f"pending:{short['reason']}", "short": short, "long": None,
                 "criteria": [], "identity": ident}
-    long = _strict(cfg, champion, challenger, long_lb, min_cov)
+    long = _strict(cfg, champion, challenger, long_lb, min_cov, evo)
     long_ok = long["status"] == "ok" and long["range"]["end"] == short["range"]["end"]
     criteria = gate_criteria(
         short["champion"],
@@ -825,7 +870,9 @@ def adapt_ensemble_weights(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     }
     validation = compare_on_common_sample(cfg, base, weighted, lookback_days=val_days,
                                           min_coverage=threshold(evo, "min_common_coverage", 0.9),
-                                          min_days=val_days)
+                                          min_days=val_days,
+                                          rule=screen_rule(evo, val_days,
+                                                           threshold(evo, "min_common_coverage", 0.9)))
     criteria: list[dict[str, Any]] = []
     vr = validation.get("range") or {}
     if validation["status"] != "ok":

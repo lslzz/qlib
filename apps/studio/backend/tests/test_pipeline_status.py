@@ -125,9 +125,13 @@ def test_chain_flags_revisions_future_dates_and_late_runs(cfg):
     assert v["daily"]["state"] == "previous_batch"
     assert {"receipt_of_other_run", "late_run_superseded"} <= set(v["chain"]["issues"])
     rel = pub.open_current(cfg)
-    chain = ps._chain(cfg, {"calendar_end": "2026-12-29", "data_version": "v2"},
-                      {"asof": "2026-12-29", "data_version": "v1", "release_id": rel.release_id}, None, None, None, NOW)
+    chain = ps._chain(cfg, {"calendar_end": "2026-12-29", "data_version": vc.B},
+                      {"asof": "2026-12-29", "data_version": vc.A, "release_id": rel.release_id}, None, None, None, NOW)
     assert "same_day_revision" in chain["issues"]
+    missing = ps._chain(cfg, {"calendar_end": "2026-12-29", "data_version": vc.A},
+                        {"asof": "2026-12-29", "data_version": vc.A, "release_id": rel.release_id},
+                        {"job_run_id": "b", "receipt": {"release_id": rel.release_id}}, None, None, NOW)
+    assert "receipt_of_other_run" not in missing["issues"] and "batch_unverified" in missing["issues"]
     ops_state.write(upd, {"status": "ok", "calendar_end": "2026-12-30"})
     assert "future_data" in _view(cfg)["chain"]["issues"]
     assert v["champion"]["state"] == "genesis_unverified" and v["champion"]["scores_release_id"] == rid
@@ -178,3 +182,54 @@ def test_candidate_progress_comes_from_frozen_terms(tmp_path, monkeypatch):
     c = ps.pipeline_status(w.cfg, now=NOW, live_scopes=lambda: [])["candidate"]
     assert c["state"] == "awaiting_approval" and c["active"]["next_step"] == "manual_approval"
     assert c["active"]["complete_weeks"] == 3
+
+
+from test_freshness import env  # noqa: E402,F401
+import version_cases as vc  # noqa: E402
+
+
+@pytest.mark.parametrize("case", vc.CASES, ids=vc.IDS)
+def test_chain_classifies_versions_and_batches(env, monkeypatch, case):  # noqa: F811
+    vc.stage(env, monkeypatch, case)
+    chain = vc.view(env)["chain"]
+    vc.expect(chain.get("identity"), case)
+    assert set(chain["issues"]) & set(vc.ISSUE.values()) == set(chain["identity"]["issues"])
+
+
+def test_chain_does_not_borrow_a_version_from_another_day(cfg):
+    rel = {"asof": "2026-12-29", "data_version": vc.A, "release_id": "r"}
+    chain = ps._chain(cfg, {"calendar_end": "2026-12-29"}, rel, None, None,
+                      {"calendar_end": "2026-12-28", "data_version": vc.B}, NOW)
+    assert chain["data_version"] is None and chain["identity"]["version"] == "missing"
+    same = ps._chain(cfg, {"calendar_end": "2026-12-29"}, rel, None, None,
+                     {"calendar_end": "2026-12-29", "data_version": vc.A, "checked_at": "2026-12-29T20:00:00"}, NOW)
+    assert same["identity"]["version"] == "consistent" and same["data_version_source"] == "freshness"
+
+
+@pytest.mark.parametrize("bad", [["x"], "text", 7])
+def test_corrupt_receipt_is_not_a_receipt(cfg, bad):
+    rel = {"asof": "2026-12-29", "data_version": vc.A, "release_id": "r"}
+    chain = ps._chain(cfg, {"calendar_end": "2026-12-29", "data_version": vc.A}, rel,
+                      {"job_run_id": "j", "receipt": bad}, None, None, NOW)
+    assert "receipt_missing" in chain["issues"] and not chain["identity"]["verified"]
+
+
+def test_outlook_separates_failed_job_readable_release_and_unverified(env, monkeypatch):  # noqa: F811
+    rid = vc.stage(env, monkeypatch, vc.CASES[0])
+    o = vc.view(env).get("outlook") or {}
+    assert o.get("job") == "ok" and o["release"]["readable"] and o["version"] == "verified"
+    ops_state.write(_st(env["cfg"]) / "ops/results/daily.json", {
+        "job_run_id": "j9", "at": f"{vc.DAY} 21:00:00", "core_ok": False, "release_id": None, "receipt": None})
+    o = vc.view(env)["outlook"]
+    assert o["job"] == "failed" and o["release"] == {**o["release"], "readable": True, "release_id": rid,
+                                                     "from_this_job": False}
+    assert o["version"] == "unverified"
+    vc.stage(env, monkeypatch, vc.CASES[2])
+    assert vc.view(env)["outlook"]["version"] == "unverified"
+    vc.stage(env, monkeypatch, vc.CASES[1])
+    assert vc.view(env)["outlook"]["version"] == "revised"
+
+
+def test_outlook_without_anything(cfg):
+    o = _view(cfg).get("outlook") or {}
+    assert o.get("job") == "unknown" and not o["release"]["readable"] and o["version"] == "unverified"

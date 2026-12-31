@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { fetchPipelineOperations } from "../api/client";
-import type { PipelineLane, PipelineOperations, PipelineStage, PromotionTermsView } from "../types/api";
+import type { IdentityDimension, PipelineLane, PipelineOperations, PipelineStage, PromotionTermsView } from "../types/api";
 import { ownerLabel, shortId } from "./EvidenceInfo";
 
 const POLL_MS = 30_000;
@@ -62,10 +62,65 @@ const ISSUE: Record<string, string> = {
   future_asof: "信号日期在未来",
   same_day_revision: "同日行情内容已修订",
   data_version_differs: "信号与当前行情版本不同",
+  data_version_incomparable: "版本不可比，无法判断是否修订",
+  data_version_missing: "缺少版本字段",
+  batch_unverified: "批次未验证（缺少批次号）",
   receipt_missing: "本批缺少发布回执",
   receipt_of_other_run: "回执属于其他批次",
   late_run_superseded: "有迟到批次被替代",
+  data_version_sample_stale: "借用的版本采样已过期",
+  signal_day_mismatch: "信号日与行情日不一致",
+  signal_day_missing: "缺少信号日",
+  data_day_missing: "缺少行情日",
+  signal_day_future: "信号日在未来",
+  target_unknown: "目标交易日未知",
+  target_not_reached: "目标交易日尚未完成",
+  target_exceeded: "信号日晚于目标交易日",
+  target_pending_schedule: "夜间日更未到，沿用上一交易日",
+  release_missing: "缺少发布号",
+  release_unreadable: "发布不可读或不完整",
+  receipt_release_mismatch: "回执发布号与当前发布不一致",
+  receipt_asof_conflict: "回执日期与信号日冲突",
+  receipt_data_conflict: "回执行情版本与发布冲突",
+  receipt_time_conflict: "回执时间与发布时间冲突",
+  receipt_incomplete: "回执缺少日期、版本或时间",
+  job_report_missing: "缺少日更作业报告",
+  job_failed: "日更作业失败",
+  job_outcome_unknown: "作业结果未知",
+  job_release_mismatch: "作业报告的发布与当前发布不一致",
+  job_running: "日更作业运行中",
+  job_unknown: "作业状态未知",
+  artifact_time_missing: "缺少产物生成时间",
+  artifact_time_invalid: "产物生成时间无效",
+  artifact_time_future: "产物生成时间在未来",
+  artifact_before_session: "产物生成早于信号日",
+  generated_time_conflict: "生成时间与发布时间冲突",
+  effective_time_missing: "缺少生效时间",
+  effective_time_invalid: "生效时间无效",
+  effective_time_conflict: "生效时间与发布时间冲突",
+  identity_unavailable: "无法读取身份核验结果",
 };
+
+const DIMENSION: Record<string, string> = {
+  version: "行情版本",
+  session: "交易日",
+  target: "目标日",
+  receipt: "回执",
+  batch: "批次",
+  job: "作业",
+  artifact_time: "生成时间",
+  effective_time: "生效时间",
+};
+
+const NOTE: Record<string, string> = {
+  market_closed: "今日休市，沿用最近交易日",
+  before_close: "今日尚未收盘，目标为上一交易日",
+  no_change: "本次发布内容无变化",
+  same_day_rerun: "同日重跑",
+  effective_next_session: "下一交易日开盘生效",
+};
+
+const LEVEL: Record<string, string> = { ok: "通过", info: "提示", warn: "警告", fail: "冲突" };
 
 function label(s: string | null | undefined): string {
   return s ? STATUS[s] || s : "未知";
@@ -204,6 +259,58 @@ function Terms({ t, frozen }: { t?: PromotionTermsView | null; frozen?: boolean 
   );
 }
 
+const JOB_OUTCOME: Record<string, string> = { ok: "本次作业成功", failed: "本次作业失败", running: "本次作业运行中" };
+const VERSION_OUTCOME: Record<string, string> = {
+  verified: "版本与批次已核验",
+  revised: "同日行情已修订，当前信号基于旧内容",
+  unverified: "新版本未核验",
+};
+
+function Outlook({ o }: { o?: PipelineOperations["outlook"] }) {
+  if (!o) return null;
+  const r = o.release;
+  return (
+    <div className="space-y-0.5" aria-label="作业、发布与版本核验">
+      <Line warn={o.job !== "ok" && o.job !== "running"}>{JOB_OUTCOME[o.job] || "本次作业结果未知"}</Line>
+      <Line warn={!r.readable || !r.from_this_job} title={r.release_id}>
+        {!r.readable
+          ? "没有可读的发布"
+          : `${r.from_this_job ? "本次发布可读" : "上次成功发布仍可读"} · ${r.asof || "—"} · ${shortId(r.release_id)}`}
+      </Line>
+      <Line warn={o.version !== "verified"}>{VERSION_OUTCOME[o.version] || VERSION_OUTCOME.unverified}</Line>
+      <div className={`text-[11px] font-medium ${o.ready === true ? "text-loss" : "text-tertiary"}`} data-testid="readiness">
+        {o.ready === true
+          ? "整体就绪，满足本次使用要求"
+          : o.usage?.current
+            ? "本批尚未就绪，上一交易日发布仍有效"
+            : r.readable
+              ? "整体未就绪，当前发布仅供查看"
+              : "整体未就绪"}
+      </div>
+      {o.usage?.blocked_by.filter((i) => ["job_running", "job_unknown", "release_unreadable", "identity_unavailable"].includes(i) || (i === "job_failed" && o.daily_state !== "failed")).map((i) => (
+        <Line key={i} warn>{ISSUE[i] || i}</Line>
+      ))}
+    </div>
+  );
+}
+
+function Dimensions({ dims, notes }: { dims: Record<string, IdentityDimension>; notes?: string[] }) {
+  return (
+    <div className="space-y-0.5" aria-label="分项核验">
+      {Object.entries(dims).map(([k, d]) => (
+        <div key={k} title={`来源 ${d.source}`} data-dimension={k}
+          className={`text-[11px] break-all ${d.level === "fail" ? "text-error" : d.level === "warn" ? "text-tertiary" : "text-on-surface-variant"}`}>
+          {DIMENSION[k] || k} · {d.status === "absent" ? "无回执，未核验" : LEVEL[d.level] || d.level}
+          {d.reasons.length > 0 && `：${d.reasons.map((i) => ISSUE[i] || i).join("；")}`}
+          {d.at && ` · ${d.at}`}
+          {d.source === "freshness" && ` · 取自健康检查，采样于 ${d.sampled_at?.replace("T", " ") || "未知时间"}`}
+        </div>
+      ))}
+      {notes?.map((n) => <Line key={n}>{NOTE[n] || n}</Line>)}
+    </div>
+  );
+}
+
 function EvidenceSections({ ops }: { ops: PipelineOperations }) {
   const { chain, champion, candidate, weekly, snapshot } = ops;
   const a = candidate?.active;
@@ -212,16 +319,26 @@ function EvidenceSections({ ops }: { ops: PipelineOperations }) {
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2">
       <Field name="数据与日更链路">
+        <Outlook o={ops.outlook} />
         {chain?.error ? <Line warn>{chain.error}</Line> : (
           <>
             <Line>预期 {chain?.expected || "未知"} · 行情 {chain?.data_asof || "—"} · 信号 {chain?.signal_asof || "—"}</Line>
             <Line title={chain?.data_version}>行情版本 {shortId(chain?.data_version)} · 信号所用 {shortId(chain?.signal_data_version)}</Line>
             <Line title={chain?.release_id}>当前 release {shortId(chain?.release_id)}</Line>
+            {chain?.identity && (
+              <Line>
+                检查 {chain.identity.checked_at} · 目标日 {chain.identity.target_day || "未知"} · 产物生成{" "}
+                {chain.identity.artifact_at || "—"}
+              </Line>
+            )}
             <Line warn={!chain?.receipt} title={chain?.receipt?.job_run_id}>
               本批回执 {chain?.receipt ? `${shortId(chain.receipt.release_id)} · ${chain.receipt.published_at || ""}` : "无"}
             </Line>
             {!!chain?.lag_sessions && <Line warn>目标日未到，差 {chain.lag_sessions} 个交易日</Line>}
-            {chain?.issues?.map((i) => <Line key={i} warn>{ISSUE[i] || i}</Line>)}
+            {chain?.identity?.dimensions && <Dimensions dims={chain.identity.dimensions} notes={chain.identity.notes} />}
+            {chain?.issues
+              ?.filter((i) => !Object.values(chain.identity?.dimensions || {}).some((d) => d.reasons.includes(i)))
+              .map((i) => <Line key={i} warn>{ISSUE[i] || i}</Line>)}
             {chain?.late && <Line warn>迟到批次 {chain.late.job_run_id} · {label(chain.late.publication)}</Line>}
           </>
         )}
@@ -425,6 +542,7 @@ export default function PipelineStatusCard({ collapsible = false }: { collapsibl
                   {ops.freshness?.checked_at?.replace("T", " ") || "未运行"}
                 </span>
               </div>
+              {ops.freshness?.stale && <Line warn>该检查早于最近一次发布或已过期，不代表当前状态</Line>}
               {ops.freshness?.problems.map((p) => (
                 <div key={p.name} className="text-[11px] text-tertiary break-all">
                   {p.name}: {p.detail}

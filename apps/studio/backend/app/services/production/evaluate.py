@@ -38,6 +38,7 @@ def _load_pred(cfg: dict[str, Any]) -> pd.DataFrame:
 EVAL_PROTOCOL = "scoped_eval_v2"
 MIN_IC_NAMES = 5
 TIE_RULE = "score desc, code asc"
+SETTLEMENT_VERSION = "raw_label_finite_v1"
 
 
 class LabelUnavailable(RuntimeError):
@@ -78,6 +79,17 @@ def load_labels(cfg: dict[str, Any], start: str, end: str) -> pd.Series:
     if label.index.duplicated().any():
         raise LabelUnavailable("duplicate label keys")
     return label.where(np.isfinite(label))
+
+
+def label_digest(label: pd.Series) -> str:
+    """Content digest of a label series; unsettled cells hash as one canonical NaN."""
+    s = label.sort_index()
+    v = s.to_numpy(dtype="<f8")
+    h = hashlib.sha256()
+    h.update(pd.DatetimeIndex(s.index.get_level_values("datetime")).as_unit("ns").asi8.tobytes())
+    h.update(",".join(map(str, s.index.get_level_values("instrument"))).encode())
+    h.update(np.where(np.isfinite(v), v, np.nan).astype("<f8").tobytes())
+    return h.hexdigest()[:20]
 
 
 def compute_ic_metrics(pred: pd.DataFrame, label: pd.Series) -> dict[str, Any]:
@@ -320,7 +332,8 @@ def _window_sessions(cfg: dict[str, Any], pred: pd.DataFrame, start: str, end: s
                    if s <= str(pd.Timestamp(d).date()) <= e})
 
 
-def _side_report(cfg, scope_desc, rows, side, top_days, topk, label_rows, pred_rows, E_n, fin_n, y_n):
+def _side_report(cfg, scope_desc, rows, side, top_days, topk, label_rows, pred_rows, E_n, fin_n, y_n,
+                 pools=None):
     rng = {"start": rows[0]["session"], "end": rows[-1]["session"]} if rows else {"start": None, "end": None}
     return {
         "evaluated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -333,28 +346,52 @@ def _side_report(cfg, scope_desc, rows, side, top_days, topk, label_rows, pred_r
             "universe_coverage": ratio(fin_n, E_n), "label_coverage": ratio(y_n, fin_n),
             "universe": scope_desc.get("pool"), "label_rows": label_rows,
         },
-        "scope": {**scopes(cfg), "execution": scope_desc},
+        "scope": {**(pools if pools is not None else scopes(cfg)), "execution": scope_desc},
         "protocol": _protocol(cfg),
     }
 
 
+def on_sessions(frame: pd.DataFrame, sessions: list[str]) -> pd.DataFrame:
+    return frame[frame.index.get_level_values("datetime").isin(pd.DatetimeIndex(sessions))]
+
+
+def _member_digests(E: pd.MultiIndex) -> dict[str, str]:
+    if not len(E):
+        return {}
+    f = E.to_frame(index=False).sort_values(["datetime", "instrument"])
+    return {str(pd.Timestamp(dt).date()): hashlib.sha256(",".join(map(str, g["instrument"])).encode()).hexdigest()[:12]
+            for dt, g in f.groupby("datetime", sort=False)}
+
+
 def evaluate_pair(cfg: dict[str, Any], base: pd.DataFrame, cand: pd.DataFrame, sessions: list[str], *,
                   topk: int = 10, scope: ExecutionScope | None = None, label: pd.Series | None = None,
-                  diagnostics: bool = False) -> dict[str, Any]:
-    """Fixed-session comparison: IC on Y = C ∩ labeled, TopK locked on A and B independently."""
+                  diagnostics: bool = False, prepared: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Fixed-session comparison: IC on Y = C ∩ labeled, TopK locked on A and B independently.
+
+    ``prepared`` carries eligibility, scope and paired sample already resolved by the caller;
+    nothing in it is resolved again here.
+    """
     base, cand = _plain(base), _plain(cand)
-    E, desc = eligibility(cfg, sessions, [base, cand], scope)
-    keep = pd.DatetimeIndex(sessions)
-    base, cand = (x[x.index.get_level_values("datetime").isin(keep)] for x in (base, cand))
-    p = paired_sample(base, cand, E)
+    pools = None
+    if prepared is None:
+        E, desc = eligibility(cfg, sessions, [base, cand], scope)
+        base, cand = on_sessions(base, sessions), on_sessions(cand, sessions)
+        p = paired_sample(base, cand, E)
+    else:
+        E, desc, p, pools = prepared["E"], prepared["scope"], prepared["sample"], prepared.get("pools")
+        base, cand = on_sessions(base, sessions), on_sessions(cand, sessions)
+        if prepared.get("label") is not None:
+            cfg = {**cfg, "label": prepared["label"]}
     if label is None:
         label = load_labels(cfg, sessions[0], sessions[-1]) if sessions else load_labels(cfg, "", "")
+    label = label.where(np.isfinite(label)) if len(label) else label
     y = label.reindex(p["C"]).dropna()
     ics = scored_days(p["a"].reindex(y.index), p["b"].reindex(y.index), y)
     ta, tb = (_topk_days(lock_topk(x, label, topk), topk) for x in (p["a"], p["b"]))
     cnt = {k: _per_day(v) for k, v in (("E", E), ("A", p["a"].index), ("B", p["b"].index), ("C", p["C"]),
                                          ("Y", y.index), ("oa", p["a_out"].index), ("ob", p["b_out"].index))}
     ranks_a, ranks_b = _rank_digests(p["a"]), _rank_digests(p["b"])
+    members = _member_digests(E)
     rows = []
     for d in sessions:
         e, a, b, c, yy = (cnt[k].get(d, 0) for k in "EABCY")
@@ -382,7 +419,7 @@ def evaluate_pair(cfg: dict[str, Any], base: pd.DataFrame, cand: pd.DataFrame, s
             elif r is not None and not r["complete"]:
                 why.append(f"{side}_topk_unsettled")
         rows.append({
-            "session": d, "scope_id": desc["scope_id"], "expected": e, "finite_base": a, "finite_candidate": b,
+            "session": d, "scope_id": desc["scope_id"], "expected": e, "members": members.get(d), "finite_base": a, "finite_candidate": b,
             "finite_both": c, "mature_labeled": yy,
             "outside_base": cnt["oa"].get(d, 0), "outside_candidate": cnt["ob"].get(d, 0),
             "ic_valid": ok, "rank_ic_valid": bool(ok and np.isfinite(ic[2]) and np.isfinite(ic[3])),
@@ -402,8 +439,9 @@ def evaluate_pair(cfg: dict[str, Any], base: pd.DataFrame, cand: pd.DataFrame, s
                    "candidate_short": sum(r["n"] < topk for r in tb.values()),
                    "mean_overlap": float(np.mean([r["topk_overlap"] for r in rows if r["topk_overlap"] is not None]))
                    if any(r["topk_overlap"] is not None for r in rows) else None}
-    side_a = _side_report(cfg, desc, rows, "base", ta, topk, len(label), len(base), len(E), len(p["a"]), len(y))
-    side_b = _side_report(cfg, desc, rows, "candidate", tb, topk, len(label), len(cand), len(E), len(p["b"]), len(y))
+    side_a = _side_report(cfg, desc, rows, "base", ta, topk, len(label), len(base), len(E), len(p["a"]), len(y), pools)
+    side_b = _side_report(cfg, desc, rows, "candidate", tb, topk, len(label), len(cand), len(E), len(p["b"]), len(y),
+                          pools)
     out = {"base": side_a, "candidate": side_b, "days": rows, "topk_paired": paired_topk, "scope": desc,
            "protocol": EVAL_PROTOCOL}
     if diagnostics:

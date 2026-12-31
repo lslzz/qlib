@@ -200,12 +200,12 @@ def test_decision_job_uses_the_sealed_quotes(cfg, monkeypatch):
     seen, alerts_seen = [], []
     monkeypatch.setattr(database, "create_tables", lambda: None)
     monkeypatch.setattr(alerts, "raise_alert", lambda *a, **k: alerts_seen.append(k))
-    monkeypatch.setattr(rs, "record_scheduled_decision", lambda db, *a: seen.append(a) or {"ok": True})
+    monkeypatch.setattr(rs, "record_scheduled_decision", lambda db, *a, **k: seen.append(a) or {"ok": True})
     assert iq.decision_job(cfg, "plan", DAY) == 0
     stage, day, quotes, industry, sha = seen[0]
     assert (stage, day, sha) == ("plan", DAY, iq.manifest(iq.store_root(cfg), DAY, "plan")["sha256"])
     assert CODES[0] in quotes and industry[CODES[0]]["l2"] == "B"
-    monkeypatch.setattr(rs, "record_scheduled_decision", lambda db, *a: 1 / 0)
+    monkeypatch.setattr(rs, "record_scheduled_decision", lambda db, *a, **k: 1 / 0)
     assert iq.decision_job(cfg, "plan", DAY) == 1 and alerts_seen[0]["reason"] == "ZeroDivisionError"
     assert iq.status(cfg)["last_decision"]["reason"] == "ZeroDivisionError"
 
@@ -220,3 +220,68 @@ def test_production_config_has_complete_release_terms():
     blend = {"coverage_loss": 11, "coverage": 0.986, "intersection": 789, "union": 800, "session": DAY}
     online._check_coverage(raw, blend)
     assert blend["coverage_gate"] == raw["ensemble"]["min_member_coverage"]
+
+
+@pytest.fixture()
+def desk(cfg, tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db import database
+    from app.services import rebalance_service as rs
+
+    eng = create_engine(f"sqlite:///{tmp_path / 'desk.db'}", connect_args={"check_same_thread": False})
+    database.Base.metadata.create_all(eng)
+    make = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    clock = {"now": at("14:43:10")()}
+    ranked = [{"instrument": c, "score": 9.0 - i, "rank": i + 1, "percentile": 99.0, "total_universe": 20}
+              for i, c in enumerate(CODES)]
+    monkeypatch.setattr(database, "SessionLocal", make)
+    monkeypatch.setattr(database, "create_tables", lambda: None)
+    monkeypatch.setattr(rs, "_now", lambda: clock["now"])
+    monkeypatch.setattr(rs, "_session_days", lambda: ["2026-12-24", DAY])
+    monkeypatch.setattr(rs, "_plan_dir", lambda: tmp_path / "plans")
+    monkeypatch.setattr(rs, "_release_id", lambda: "rel-1")
+    monkeypatch.setattr(rs, "load_signal_snapshot", lambda r=None: ("rel-1", "2026-12-24", ranked))
+    monkeypatch.setattr(rs, "signal_owner", lambda r, a: {"scores_release_id": "o-1", "scores_status": "official"})
+    monkeypatch.setattr(rs, "load_vol_20d", lambda i, a: {})
+    monkeypatch.setattr(rs, "_load_reference_prices", lambda i, a: {})
+    monkeypatch.setattr(rs, "screen_fundamentals_batch", lambda *a, **k: {})
+    monkeypatch.setattr(rs, "screen_events_batch", lambda *a, **k: {})
+    monkeypatch.setattr(rs, "compute_regime_exposure",
+                        lambda *a, **k: rs.classify_regime_exposure(None, None, None, None))
+    with make() as s:
+        rs.update_portfolio_config(s, {"cash_balance": 300000})
+    plan = cap(cfg)
+    assert iq.decision_job(cfg, "plan", DAY) == 0
+    review = cap(cfg, "review", "14:48:00")
+
+    def run(hms):
+        clock["now"] = at(hms)()
+        assert iq.decision_job(cfg, "review", DAY) == 0
+        with make() as s:
+            return iq.status(cfg)["last_decision"], rs.list_decisions(s, day=DAY)[0]["body"]
+
+    return run, plan["sha256"], review["sha256"]
+
+
+def test_decision_job_reviews_sealed_quotes_in_time(desk):
+    run, plan_sha, review_sha = desk
+    job, body = run("14:48:20")
+    assert job.get("review_status") == body["review_status"] == "passed" and job["passed"] > 0
+    assert (body["plan_quote_sha256"], body["quote_sha256"]) == (plan_sha, review_sha)
+    assert body["orders"][0]["received_at"] == f"{DAY} 14:48:00"
+
+
+def test_late_decision_job_is_archived_as_late(desk):
+    run, _, _ = desk
+    job, body = run("14:51:00")
+    assert job["passed"] == 0 and job.get("review_blocked") == "review_expired" and job["late"] is True
+    assert body["reviewed_at"] == f"{DAY} 14:51:00"
+    assert {o["reason"] for o in body["orders"]} == {"review_expired"}
+
+
+def test_tampered_sealed_quotes_never_reach_review(cfg, desk):
+    (iq.store_root(cfg) / DAY / "review.json").write_text("{}")
+    assert iq.decision_job(cfg, "review", DAY) == 1
+    assert iq.status(cfg)["last_decision"]["reason"] == "BacktestBlocked"

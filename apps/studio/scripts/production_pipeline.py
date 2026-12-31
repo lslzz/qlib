@@ -10,8 +10,8 @@ Examples:
   python production_pipeline.py publication [status|verify|bootstrap]   # versioned live releases
   python production_pipeline.py publication snapshot            # export a JSON snapshot for lslzz
   python production_pipeline.py candidates [list|terms|advance]
-  python production_pipeline.py candidates submit <candidate_id>
-  python production_pipeline.py candidates approve <candidate_id> <approver> [note]
+  python production_pipeline.py candidates submit <candidate_id> [validation_attempt_id]
+  python production_pipeline.py candidates approve <candidate_id> <approver> <acceptance_version> [note]
   python production_pipeline.py candidates dismiss <candidate_id> <who> [note]
   python production_pipeline.py candidates rollback <candidate_id> <who> [note]
   python production_pipeline.py focus-record <who>   # log today's focus events once
@@ -193,15 +193,15 @@ def main(argv: list[str] | None = None) -> int:
         elif sub == "advance":
             _print(cand.advance(cfg))
         elif sub == "submit" and len(argv) > 2:
-            _print(cand.submit(cfg, argv[2]))
-        elif sub == "approve" and len(argv) > 3:
-            _print(cand.approve(cfg, argv[2], approver=argv[3], note=" ".join(argv[4:])))
+            _print(cand.submit(cfg, argv[2], argv[3] if len(argv) > 3 else None))
+        elif sub == "approve" and len(argv) > 4:
+            _print(cand.approve(cfg, argv[2], approver=argv[3], acceptance=argv[4], note=" ".join(argv[5:])))
         elif sub == "dismiss" and len(argv) > 3:
             _print(cand.dismiss(cfg, argv[2], by=argv[3], note=" ".join(argv[4:])))
         elif sub == "rollback" and len(argv) > 3:
             _print(cand.rollback(cfg, argv[2], by=argv[3], note=" ".join(argv[4:])))
         else:
-            print("usage: candidates [list|terms|advance|submit <id>|approve <id> <approver>|dismiss <id> <who>"
+            print("usage: candidates [list|terms|advance|submit <id>|approve <id> <approver> <acceptance_version>|dismiss <id> <who>"
                   "|rollback <id> <who>]")
             return 2
     elif cmd == "focus-record":

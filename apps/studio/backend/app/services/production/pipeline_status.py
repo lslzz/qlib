@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.services.production import ops_state
+from app.services.production import ops_state, version_identity as vi
 from app.services.production.research_store import root
 
 JOB_FIELDS = ("run_id", "task", "lane", "status", "started_at", "finished_at", "stage", "stage_at", "exit_code",
@@ -108,12 +108,22 @@ def _chain(cfg, upd, release, daily, late, fresh, now) -> dict[str, Any]:
     from app.services.production.admission import target_session
 
     tgt = target_session(cfg, now)
+    upd, fresh = upd or {}, fresh or {}
+    daily = daily if isinstance(daily, dict) else None
     chain = (daily or {}).get("chain") or {}
-    receipt = (daily or {}).get("receipt")
-    data_day = (upd or {}).get("calendar_end") or (fresh or {}).get("calendar_end")
-    data_ver = (upd or {}).get("data_version") or (fresh or {}).get("data_version")
-    data_ver = None if data_ver == "-" else data_ver
+    receipt = vi.receipt_of(daily)
+    data_day = upd.get("calendar_end") or fresh.get("calendar_end")
+    data_ver, source, seen_at = vi.clean(upd.get("data_version")), "update_status", upd.get("updated_at")
+    if data_ver is None:
+        # A digest observed for another session says nothing about this one.
+        same_day = bool(data_day) and fresh.get("calendar_end") == data_day
+        data_ver = vi.clean(fresh.get("data_version")) if same_day else None
+        source, seen_at = ("freshness", fresh.get("checked_at")) if data_ver else (None, None)
     asof = release.get("asof")
+    sample = None
+    if source == "freshness":
+        sample = {"at": seen_at, "stale": vi.sample_stale(seen_at, now, upd.get("updated_at"),
+                                                          release.get("published_at"))}
     today = now.strftime("%Y-%m-%d")
     issues = []
     if not tgt.get("target"):
@@ -124,12 +134,17 @@ def _chain(cfg, upd, release, daily, late, fresh, now) -> dict[str, Any]:
         issues.append("future_data")
     if asof and asof > today:
         issues.append("future_asof")
-    if data_ver and release.get("data_version") and data_ver != release["data_version"]:
-        issues.append("same_day_revision" if data_day == asof else "data_version_differs")
-    if daily and not receipt:
-        issues.append("receipt_missing")
-    if receipt and daily.get("job_run_id") and receipt.get("job_run_id") != daily["job_run_id"]:
-        issues.append("receipt_of_other_run")
+    identity = vi.classify(data_version=data_ver, data_day=data_day, signal_version=release.get("data_version"),
+                           signal_day=asof, release_id=release.get("release_id"),
+                           artifact_at=release.get("published_at"), daily=daily, target_day=tgt.get("target"),
+                           now=now, sample=sample, **vi.context(cfg, release.get("release_id")))
+    # Gaps the chain already names, or that only follow from an empty store, are not repeated.
+    implied = {"target_unknown", "data_day_missing"}
+    if not release.get("release_id"):
+        implied |= {"release_missing", "signal_day_missing", "artifact_time_missing", "effective_time_missing",
+                    "job_report_missing"}
+    issues.extend(i for i in identity["issues"] if i not in implied
+                  and (i != "data_version_missing" or (data_day and release.get("release_id"))))
     if late and daily and str(late.get("at") or "") < str(daily.get("at") or ""):
         late = None
     if late:
@@ -137,9 +152,46 @@ def _chain(cfg, upd, release, daily, late, fresh, now) -> dict[str, Any]:
     return {"expected": tgt.get("target"), "calendar_source": tgt.get("calendar_source"), "data_asof": data_day,
             "data_version": data_ver, "signal_asof": asof, "signal_data_version": release.get("data_version"),
             "release_id": release.get("release_id"), "batch_target": chain.get("target_session"),
-            "lag_sessions": chain.get("lag_sessions"),
+            "lag_sessions": chain.get("lag_sessions"), "identity": identity,
+            "data_version_source": source, "data_version_seen_at": seen_at,
             "receipt": _pick(receipt, ("release_id", "job_run_id", "published_at", "data_version", "asof")),
             "late": _pick(late, ("job_run_id", "release_id", "publication", "at")), "issues": issues}
+
+
+def _outlook(core, daily, daily_state, release, chain) -> dict[str, Any]:
+    """This run's outcome, the release still readable, and whether its identity is proven."""
+    last = core.get("last") or {}
+    daily = daily if isinstance(daily, dict) else {}
+    newer = bool(last) and last.get("run_id") != daily.get("job_run_id") and (
+        not daily or str(last.get("started_at") or "") > str(daily.get("at") or daily.get("started_at") or ""))
+    if core["state"] == "running":
+        job = "running"
+    elif core["state"] == "unknown":
+        job = "unknown"
+    elif last and (newer or last.get("run_id") == daily.get("job_run_id")) and last.get("status") not in (
+            "ok", "degraded"):
+        job = "failed"
+    elif not daily:
+        job = "unknown"
+    else:
+        job = "ok" if daily.get("core_ok") else "failed"
+    ident = chain.get("identity") or {}
+    rid = release.get("release_id")
+    version = ("verified" if ident.get("verified") else "revised" if ident.get("version") == "same_day_revision"
+               else "unverified")
+    extra = [] if job == "ok" else [{"failed": "job_failed", "running": "job_running"}.get(job, "job_unknown")]
+    if job == "unknown" and not daily:
+        extra = []
+    if release.get("ok") is False and rid:
+        extra.append("release_unreadable")
+    dims = ident.get("dimensions")
+    usage = vi.usage_of(dims, readable=bool(rid), extra=extra) if dims else \
+        {"display": bool(rid), "current": False, "formal": False, "blocked_by": ["identity_unavailable"]}
+    return {"job": job, "daily_state": daily_state, "ready": usage["formal"], "usage": usage,
+            "release": {"readable": bool(rid), "release_id": rid, "asof": release.get("asof"),
+                        "published_at": release.get("published_at"),
+                        "from_this_job": bool(rid) and job == "ok" and daily.get("release_id") == rid},
+            "version": version}
 
 
 def _champion(cfg) -> dict[str, Any]:
@@ -205,7 +257,8 @@ def _candidate(cfg) -> dict[str, Any]:
             "earliest_maturity": win.get("mature_on"), "deadline": win.get("deadline"),
             "window": [win.get("start"), win.get("end")] if win else None,
             "legacy_hold": bool(live.get("legacy_hold")),
-            "acceptance": {"verdict": acc.get("verdict"), "asof": acc.get("asof"),
+            "acceptance": {"verdict": acc.get("verdict"), "asof": acc.get("asof"), "version": acc.get("version"),
+                           "supersedes": acc.get("supersedes"),
                            "checked_through": acc.get("checked_through")} if acc else None}
     return out
 
@@ -257,7 +310,8 @@ def _snapshot(cfg, release) -> dict[str, Any]:
     st = snapshot_export.status(cfg)
     state = ("missing" if st.get("reason") == "no_snapshot" else "unreadable" if st.get("reason")
              else "ok" if st.get("release_id") == release.get("release_id") else "lagging")
-    return {"state": state, **_pick(st, ("snapshot_id", "release_id", "asof", "created_at", "missing_optional",
+    return {"state": state, **_pick(st, ("snapshot_id", "release_id", "asof", "model_version",
+                                         "export_seq", "export_epoch", "created_at", "missing_optional",
                                          "omitted_optional"))}
 
 
@@ -325,6 +379,7 @@ def pipeline_status(cfg: dict[str, Any], *, now: datetime | None = None, live_sc
                    "cgroup_events": fail.get("cgroup_events"), "daemon_reason": fail.get("daemon_reason"),
                    "memory_peak": fail.get("memory_peak")}
     fresh = ops_state.read(state / "freshness_check.json")
+    chain = _safe(_chain, cfg, upd, release, daily, ops_state.read(d / "results" / "daily.late.json"), fresh, now)
     return {
         "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
         "core": core,
@@ -332,8 +387,8 @@ def pipeline_status(cfg: dict[str, Any], *, now: datetime | None = None, live_sc
         "research_queue": ops_state.read(d / "research_queue.json") or {},
         "scopes": live_scopes(),
         "data": _pick(upd, ("status", "calendar_end", "tag", "reason", "updated_at", "data_version")),
-        "chain": _safe(_chain, cfg, upd, release, daily, ops_state.read(d / "results" / "daily.late.json"), fresh,
-                       now),
+        "chain": chain,
+        "outlook": _outlook(core, daily, daily_state, release, chain),
         "champion": _safe(_champion, cfg),
         "candidate": _safe(_candidate, cfg),
         "weekly": _safe(_weekly, cfg, release),
@@ -347,6 +402,8 @@ def pipeline_status(cfg: dict[str, Any], *, now: datetime | None = None, live_sc
         "prewarm": _prewarm(ops_state.read(d / "prewarm.json"), release, now),
         "last_failure": failure,
         "freshness": ({"status": fresh.get("status"), "checked_at": fresh.get("checked_at"),
+                       "stale": vi.sample_stale(fresh.get("checked_at"), now, release.get("published_at"),
+                                                (daily or {}).get("at") if isinstance(daily, dict) else None),
                        "expected": fresh.get("expected"), "data_lag_sessions": fresh.get("data_lag_sessions"),
                        "problems": [{**c, "detail": scrub(c.get("detail"))}
                                     for c in fresh.get("checks") or [] if not c.get("ok")]} if fresh else None),

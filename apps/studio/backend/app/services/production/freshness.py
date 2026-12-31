@@ -246,10 +246,26 @@ def check_freshness(
         checks.append(_check("signal_matches_data", True, f"asof={asof} published_at={meta.get('published_at')}"))
     if asof and known and exp["floor"] and str(asof) < exp["floor"]:
         checks.append(_check("signal_fresh", False, f"signal asof={asof} older than {exp['floor']}"))
-    if rel is not None and version:
-        same = meta.get("data_version") == version
-        checks.append(_check("signal_data_version", same, f"data_version={version}" if same else
-                             f"release data_version={meta.get('data_version')} != provider {version}"))
+    from app.services.production import version_identity as vi
+
+    latest = ops_state.read(ops_state.peek_dir(cfg) / "results" / "daily.json")
+    identity = vi.classify(data_version=version, data_day=cal_end, signal_version=meta.get("data_version"),
+                           signal_day=asof, release_id=rel.release_id if rel else None,
+                           artifact_at=meta.get("published_at"), daily=latest,
+                           target_day=admission.target_session(cfg, now).get("target"), now=now,
+                           **vi.context(cfg, rel.release_id if rel else None, daily_grace_hhmm))
+    if rel is not None and (ops_state.peek_dir(cfg) / "results").is_dir():
+        why = identity["usage"]["blocked_by"]
+        checks.append(_check("identity_evidence", identity["ready"],
+                             f"level={identity['level']}: {','.join(why)}" if why else "all evidence consistent",
+                             severity="fail" if identity["level"] == "fail" else "warn"))
+    if rel is not None and (version or cal_end):
+        kind = identity["version"]
+        pair = f"release data_version={meta.get('data_version')}, provider {version}"
+        # Unproven identity stays unverified; only proven differences keep failing.
+        checks.append(_check("signal_data_version", kind == "consistent",
+                             f"data_version={version}" if kind == "consistent" else f"{vi.VERSION_ISSUE[kind]}: {pair}",
+                             severity="warn" if kind in ("incomparable", "missing") else "fail"))
     if asof:
         mode = (meta.get("fitted_state") or {}).get("mode")
         checks.append(_check(
@@ -318,6 +334,10 @@ def check_freshness(
                                  f"release={res.get('release_id')} current={rid} status={res.get('publication')}"
                                  f" failed={','.join(fails) or '-'}",
                                  severity="fail"))
+            issue = vi.BATCH_ISSUE.get(vi.classify_batch(res))
+            if issue:
+                checks.append(_check(issue, False, f"{issue}: job={res.get('job_run_id')} receipt_job="
+                                     f"{(vi.receipt_of(res) or {}).get('job_run_id')}", severity="warn"))
             if res.get("core_ok") and fails:
                 checks.append(_check("daily_stages", False, ",".join(fails), severity="warn"))
         elif (d / "results" / "daily.json").parent.is_dir() and not is_running():
@@ -338,6 +358,7 @@ def check_freshness(
         "signal_asof": asof,
         "release_id": rel.release_id if rel else None,
         "signal_data_version": meta.get("data_version"),
+        "identity": identity,
         "weekly_replay_schedule": _weekly_mode(cfg),
         "checks": checks,
     }
@@ -375,7 +396,8 @@ def persist_report(report: dict[str, Any], state_dir: Path) -> Path:
     return out
 
 
-ALERT_WARNINGS = {"evolve_fallback_qrun", "evolve_degraded", "data_lagging", "snapshot"}
+ALERT_WARNINGS = {"evolve_fallback_qrun", "evolve_degraded", "data_lagging", "snapshot",
+                  "signal_data_version"}
 
 
 def notify(report: dict[str, Any], state_dir: Path, *, send=None) -> list[dict[str, Any]]:
@@ -398,12 +420,13 @@ def notify(report: dict[str, Any], state_dir: Path, *, send=None) -> list[dict[s
             if res["action"] != "none":
                 out.append(res)
     # Checks that only appear on failure clear when absent.
-    proven = {"evolve_fallback_qrun", "evolve_degraded", "signal_fresh", "signal_data_version", "calendar",
+    proven = {"identity_evidence", "evolve_fallback_qrun", "evolve_degraded", "signal_fresh", "signal_data_version", "calendar",
               "data_lagging", "snapshot", "weekly_replay"}
     observed = {c["name"]: c["ok"] for c in report["checks"]}
     for name in sorted(proven):
         stage = f"freshness.{name}"
         evidence = {
+            "identity_evidence": False,
             "evolve_fallback_qrun": observed.get("daily_run"),
             "evolve_degraded": observed.get("daily_run"),
             "signal_fresh": observed.get("signal_matches_data"),

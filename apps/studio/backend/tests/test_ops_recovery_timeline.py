@@ -184,6 +184,9 @@ def test_fault_recovery_timeline(tmp_path, monkeypatch):
     run1, code = daily(f"{THU} 20:40:00", lambda: {**a.meta, "ok": True, "release_id": a.release_id})
     assert code == jobs.CORE_FAIL_EXIT and jobs.batch_receipt(cfg, run1)["publication"] == "previous_batch"
     assert status()["daily"]["state"] == "previous_batch"
+    o = status()["outlook"]
+    assert o["job"] == "failed" and o["release"]["readable"] and o["release"]["release_id"] == a.release_id
+    assert not o["release"]["from_this_job"] and o["version"] == "unverified"
     logs = tmp_path / "apps/studio/logs"
     logs.mkdir(parents=True)
     (logs / f"daily_cn_data_update_{THU.replace('-', '')}_203001.log").write_text(
@@ -205,6 +208,9 @@ def test_fault_recovery_timeline(tmp_path, monkeypatch):
     assert code == 0 and jobs.batch_receipt(cfg, run2)["data_version"] == second.name
     good = fresh("21:45")
     assert good["daily_receipt"]["ok"] and good["signal_matches_data"]["ok"]
+    seen_now = status()
+    assert seen_now["outlook"]["job"] == "ok" and seen_now["outlook"]["version"] == "verified"
+    assert seen_now["chain"]["identity"]["issues"] == ops_state.read(state / "freshness_check.json")["identity"]["issues"]
     fresh("21:46")
     trail = _rows(ops / "alerts/history.jsonl")
     for stage in ("daily.publication", "freshness.daily_receipt", "freshness.signal_matches_data"):
@@ -282,9 +288,15 @@ def test_fault_recovery_timeline(tmp_path, monkeypatch):
     final = [{"instrument": o["instrument"], "side": o["side"], "shares": o["shares"], "price": o["review_price"]}
              for o in orders if o["review"] == "passed"]
     kw = {**{k: plan["body"]["binding"][k] for k in rs.BINDING}, "idempotency_key": "ops-friday"}
+    c0 = cancelled[0]
     with make() as db:
+        with pytest.raises(rs.BookingRefused, match="limit_up"):
+            rs.execute_rebalance_orders(db, [*final, {"instrument": c0["instrument"], "side": c0["side"],
+                                                      "shares": c0["shares"], "price": c0["review_price"]}], **kw)
         booked = rs.execute_rebalance_orders(db, final, **kw)
     assert booked["executed_count"] == len(final) > 0
+    assert booked["review_ref"]["quote_sha256"] == review_sha
+    assert plan["body"]["original"]["quote_store"] == str(iq.store_root(cfg))
     note("friday_decision", plan_id=plan["plan_id"], plan_quotes=plan_sha, review_quotes=review_sha,
          cancelled=cancelled, final_orders=final)
 
@@ -297,7 +309,7 @@ def test_fault_recovery_timeline(tmp_path, monkeypatch):
     acc = json.loads((c["path"] / "acceptance.json").read_text())
     assert acc["weekly"]["evidence_mode"] == "proxy" and decided["status"] == "insufficient" and "weekly_evidence" in decided["reason"]
     with pytest.raises(pub.PublishError):
-        cand.approve(cfg, cid, approver="owner")
+        cand.approve(cfg, cid, approver="owner", acceptance=cand.open_candidate(cfg, cid)["state"].get("acceptance_version"))
     assert pub.model_version(m.signals / "models") == m.old_version
     clock["now"] = f"{FRI} 21:30:00"
     res = research.run(cfg, ["alpha360", "weekly_replay"], runner=_runner({
@@ -347,3 +359,17 @@ def test_fault_recovery_timeline(tmp_path, monkeypatch):
     if dest := os.environ.get("STUDIO_EVIDENCE_DIR"):
         (Path(dest) / "ops_timeline.json").write_text(json.dumps(
             {"input_hash": m.input_hash, "timeline": timeline}, ensure_ascii=False, indent=2, default=str))
+
+
+from test_freshness import env  # noqa: E402,F401
+import version_cases as vc  # noqa: E402
+
+
+@pytest.mark.parametrize("case", vc.CASES, ids=vc.IDS)
+def test_status_and_freshness_agree_on_identity(env, monkeypatch, case):  # noqa: F811
+    vc.stage(env, monkeypatch, case)
+    rep = vc.fresh(env)
+    fr.persist_report(rep, env["state"])
+    chain = vc.view(env)["chain"]
+    vc.expect(rep.get("identity"), case)
+    assert chain["identity"] == rep["identity"]

@@ -17,6 +17,7 @@ from app.services.production.config import load_pipeline_config
 from app.services.production.datasets import build_handler_dataset, predict_to_frame
 from app.services.production.fitted_state import FittedStateError
 from app.services.production.publication import (
+    AdmissionRefused,
     current_release_id,
     current_signal_paths,
     data_version,
@@ -85,7 +86,9 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     from qlib.constant import REG_CN
 
     from app.services.production import admission
+    from app.services.production.train_ensemble import checked_floors
 
+    checked_floors(cfg)
     provider = cfg["paths"]["provider_uri"]
     used_version = data_version(cfg)
     admitted = None
@@ -95,8 +98,17 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         if admitted["status"] == "blocked":
             reasons = sorted(admitted["blocked"], key=lambda r: (r != "unknown_baseline", r))
             raise DataBlocked("data_admission_blocked:" + ",".join(reasons[:8]))
+        if admitted.get("data_version") and admitted["data_version"] != used_version:
+            raise DataBlocked(f"admission_version:{admitted['data_version']}!=used:{used_version}")
+        try:
+            admission.verify(cfg, admitted, purpose="daily", used=used_version)
+        except admission.AdmissionError as e:
+            raise DataBlocked(str(e)) from e
     qlib.init(provider_uri=provider, region=REG_CN)
     end = calendar_end(provider)
+    resumed = _resume(cfg, used_version, str(end)[:10])
+    if resumed is not None:
+        return resumed
     model_dir = Path(cfg["paths"]["signal_dir"]) / "models"
     base = current_release_id(cfg)
     prev = read_current_meta(cfg)
@@ -109,7 +121,7 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     scope = blend_scope(cfg, end)
     blend: dict[str, Any] = {}
     ens = combine_ensemble(pred_map, weights=weights, norm=norm, ema_span=ema_span, diagnostics=blend, scope=scope)
-    _check_coverage(cfg, blend)
+    _check_coverage(cfg, blend, ens)
     prev_blend = (prev.get("blend") or {}).get("blend_id")
     blend["previous_blend_id"] = prev_blend
     blend["continuous"] = prev_blend == blend["blend_id"] if prev_blend else None
@@ -149,7 +161,25 @@ def update_online_pred(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
               "approved_at", "gate_report", "extra_feature_ids", "trained_models"):
         if k in prev:
             meta[k] = prev[k]
-    return publish_release(cfg, ens, meta, producer="online_update", base=base)
+    try:
+        return publish_release(cfg, ens, meta, producer="online_update", base=base)
+    except AdmissionRefused as e:
+        raise DataBlocked(str(e)) from e
+
+
+def _resume(cfg: dict[str, Any], used: str | None, session: str) -> dict[str, Any] | None:
+    """A retried batch (the daily script falls back under the same run id) publishes once."""
+    import os
+
+    run_id = os.environ.get("QLIB_JOB_RUN_ID")
+    if not run_id or not (cfg.get("paths") or {}).get("state_dir"):
+        return None
+    from app.services.production import jobs, ops_state, publication
+
+    rec = ops_state.read(jobs._batch_file(cfg, run_id))
+    if not isinstance(rec, dict) or rec.get("run_id") != run_id:
+        return None
+    return publication.resume_release(cfg, producer="online_update", run_id=run_id, used=used, session=session)
 
 
 def _drift(cfg: dict[str, Any], pred_map: dict[str, pd.DataFrame], weights: dict[str, float] | None,
@@ -199,22 +229,10 @@ def blend_scope(cfg: dict[str, Any], end: str) -> Any:
     return None if why else scope
 
 
-def _check_coverage(cfg: dict[str, Any], blend: dict[str, Any]) -> None:
-    if not blend.get("coverage_loss"):
-        blend["coverage_gate"] = "complete"
-        return
-    floor = (cfg.get("ensemble") or {}).get("min_member_coverage")
-    msg = f"{blend['intersection']}/{blend['union']} instruments have every member on {blend['session']}"
-    if floor is None:
-        from app.services.production import ops_state
+def _check_coverage(cfg: dict[str, Any], blend: dict[str, Any], pred: pd.DataFrame | None = None) -> None:
+    from app.services.production.train_ensemble import enforce_coverage
 
-        state = (cfg.get("paths") or {}).get("state_dir")
-        if state:
-            ops_state.write(Path(state) / "last_blend_diagnostic.json", {**blend, "coverage_gate": "undefined"})
-        raise FittedStateError(f"{msg}; ensemble.min_member_coverage is undefined, diagnostic only")
-    if blend["coverage"] < float(floor):
-        raise FittedStateError(f"{msg}; below ensemble.min_member_coverage {floor}")
-    blend["coverage_gate"] = float(floor)
+    enforce_coverage(cfg, blend, pred)
 
 
 def live_blend(
@@ -354,6 +372,10 @@ def run_online_step(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "rolling_error": rolling_error,
     }
     try:
+        if (cfg.get("paths") or {}).get("signal_dir"):
+            from app.services.production.candidates import settle_interrupted
+
+            settle_interrupted(cfg)
         meta = update_online_pred(cfg)
     except Exception as e:
         age = _signal_age_days(cfg)

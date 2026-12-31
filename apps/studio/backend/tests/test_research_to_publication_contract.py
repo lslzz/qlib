@@ -347,7 +347,30 @@ def test_research_to_publication_and_booking(market):
     assert report["long"]["range"]["end"] < report["forward"]["range"]["start"]
     assert report["forward"]["sessions"]["ic_valid"] == FORWARD
 
-    res = cand.approve(m.cfg, cid, approver="owner")
+    # Real weekly inputs: unchanged now, and each revised source is named.
+    from app.services.production import intraday_quotes as iq
+    from app.services.production import weekly_replay as wr
+
+    c = cand.open_candidate(m.cfg, cid)
+    assert cand.forward_check(m.cfg, c, report)["kind"] == "unchanged"
+    assert wk["inputs"]["quotes"] == sorted(wk["intraday_quotes"]) and wk["inputs"]["industry_days"]
+    day, stage = wk["inputs"]["quotes"][0].split("/")
+    store = iq.store_root(m.cfg)
+    qf, mf = store / day / f"{stage}.json", store / day / f"{stage}.manifest.json"
+    saved = qf.read_bytes(), mf.read_bytes()
+    quotes = json.loads(saved[0])
+    next(iter(quotes.values()))["close"] += 0.01
+    qf.write_bytes(iq._bytes(quotes))
+    assert cand.forward_check(m.cfg, c, report)["kind"] == "unverifiable"
+    mf.write_bytes(iq._bytes({**json.loads(saved[1]), "sha256": iq._sha(qf.read_bytes())}))
+    assert cand.forward_check(m.cfg, c, report)["changed"] == ["weekly.quotes"]
+    qf.write_bytes(saved[0])
+    mf.write_bytes(saved[1])
+    with pytest.MonkeyPatch.context() as p:
+        p.setattr(wr, "SELL_FEE_RATE", wr.SELL_FEE_RATE * 2)
+        assert cand.forward_check(m.cfg, c, report)["changed"] == ["weekly.costs"]
+
+    res = cand.approve(m.cfg, cid, approver="owner", acceptance=cand.open_candidate(m.cfg, cid)["state"].get("acceptance_version"))
     rel1 = pub.open_current(m.cfg)
     assert rel1.release_id == res["release_id"] and rel1.meta["model_version"] == c["manifest"]["model_version"]
     assert rel1.meta["approved_by"] == "owner" and rel1.meta["model_data_cutoff"] < CAL[120]
@@ -403,7 +426,7 @@ def test_failures_upstream_leave_signal_snapshot_and_ledger_alone(market, monkey
     rejected = cand.submit(m.cfg, twin)
     assert rejected["status"] == "rejected" and "ic_lift" in rejected["reason"]
     with pytest.raises(pub.PublishError):
-        cand.approve(m.cfg, twin, approver="owner")
+        cand.approve(m.cfg, twin, approver="owner", acceptance=cand.open_candidate(m.cfg, twin)["state"].get("acceptance_version"))
 
     model = m.signals / "models" / "linear.pkl"
     good = model.read_bytes()
@@ -533,7 +556,7 @@ def test_two_release_timeline_with_late_shadow_and_broken_mirror(market, monkeyp
     assert wk["evidence_mode"] == "strict" or wk.get("evidence_gap")
     assert wk["decisions"] and not any(d["paired"] and d["signal_asof"] == day_b for d in wk["decisions"])
     with pytest.raises(pub.PublishError):
-        cand.approve(m.cfg, cid, approver="owner")
+        cand.approve(m.cfg, cid, approver="owner", acceptance=cand.open_candidate(m.cfg, cid)["state"].get("acceptance_version"))
     note("candidate_decided", status=out["status"], reason=out["reason"], unpaired=rep["unpaired"],
          weekly_evidence=rep["weekly"].get("evidence_mode"))
 

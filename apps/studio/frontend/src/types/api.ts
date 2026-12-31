@@ -887,6 +887,7 @@ export interface PipelineOperations {
   freshness: {
     status?: string;
     checked_at?: string;
+    stale?: boolean;
     problems: { name: string; severity?: string; detail?: string }[];
   } | null;
   prewarm: {
@@ -900,8 +901,22 @@ export interface PipelineOperations {
     failures?: string[];
     pages?: { page: string; ok: boolean; reason?: string; seconds?: number; release_id?: string | null; scores_release_id?: string | null; asof?: string | null }[];
   } | null;
+  outlook?: {
+    job: string;
+    daily_state?: string;
+    ready?: boolean;
+    usage?: IdentityUsage;
+    release: { readable: boolean; release_id?: string | null; asof?: string | null; published_at?: string | null; from_this_job: boolean };
+    version: string;
+  };
   chain?: {
     error?: string;
+    identity?: {
+      version: string; batch: string; verified: boolean; checked_at: string; target_day?: string | null; artifact_at?: string | null;
+      ready?: boolean; level?: string; usage?: IdentityUsage; notes?: string[];
+      dimensions?: Record<string, IdentityDimension>;
+    };
+    data_version_seen_at?: string | null;
     expected?: string | null;
     data_asof?: string | null;
     data_version?: string | null;
@@ -1373,7 +1388,32 @@ export interface PortfolioDecisionEvent {
   recorded_at: string;
   release_id: string | null;
   plan_id: string | null;
+  summary?: {
+    stage: string;
+    plan_blocked: string | null;
+    review: {
+      status: string;
+      blocked: string | null;
+      passed: number;
+      cancelled: number;
+      reviewed_at: string | null;
+      deadline: string | null;
+      late: boolean | null;
+      bookable_seconds?: number | null;
+    } | null;
+    booked: {
+      executed: number;
+      source: string | null;
+      review_event?: string | null;
+      reviewed_at?: string | null;
+      order_ids?: string[];
+    } | null;
+    origin?: string | null;
+    deadline?: string | null;
+    refused?: { code: string | null; review_event: string | null; unexecuted: DecisionOrder[] } | null;
+  };
   body: {
+    unreadable?: boolean;
     reason?: string;
     source?: string;
     cash?: number;
@@ -1383,6 +1423,25 @@ export interface PortfolioDecisionEvent {
     skipped?: DecisionOrder[];
     clipped?: { instrument: string; requested: number; filled: number }[];
     binding?: { blocked?: string | null };
+    review_ref?: { review_event: string; not_booked: DecisionOrder[] };
     decision?: { sells: DecisionOrder[]; buys: DecisionOrder[]; holds: DecisionOrder[] };
   };
+}
+
+export interface IdentityUsage {
+  display: boolean;
+  current: boolean;
+  formal: boolean;
+  blocked_by: string[];
+}
+
+export interface IdentityDimension {
+  status: string;
+  level: "ok" | "info" | "warn" | "fail";
+  reason?: string | null;
+  reasons: string[];
+  source: string;
+  sampled_at?: string | null;
+  due_day?: string | null;
+  at?: string | null;
 }

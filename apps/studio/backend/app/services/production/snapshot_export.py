@@ -9,6 +9,7 @@ import math
 import os
 import shutil
 import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from app.services.production.publication import (
     _sha256,
     current_release_id,
     open_current,
+    open_release,
 )
 
 SCHEMA = "studio_snapshot_v1"
@@ -34,6 +36,10 @@ REQUIRED = ("pred_latest.meta.json", "pred_latest_day.json", "latest_eval.json")
 OPTIONAL = {"factor_gates_latest.json": ("report_dir", "factor_gates_latest.json"),
             "accepted_factors.json": ("state_dir", "accepted_factors.json"),
             "weekly_report.json": ("report_dir", "weekly_report.json")}
+
+
+# Kept beside the pointer so consumers of studio_snapshot_v1 keep reading unchanged snapshots.
+ORDER, ORDER_PROTOCOL, ORDER_KEEP, LINEAGE_KEEP = "ORDER.json", "snapshot_order_v1", 100, 100
 
 
 def export_root(cfg: dict[str, Any]) -> Path:
@@ -198,6 +204,66 @@ def read_current_snapshot(cfg: dict[str, Any]) -> tuple[Path, dict[str, Any]] | 
     return path, manifest
 
 
+def manifest_digest(manifest: dict[str, Any]) -> str:
+    """Identity of a manifest; a repaired export only changes its creation time."""
+    return hashlib.sha256(_bytes({k: v for k, v in manifest.items() if k != "created_at"})).hexdigest()
+
+
+def _lineage(cfg: dict[str, Any], parent: str | None) -> list[str]:
+    out: list[str] = []
+    while parent and parent not in out and len(out) < LINEAGE_KEEP:
+        out.append(parent)
+        try:
+            parent = open_release(cfg, parent).manifest.get("parent")
+        except (OSError, ValueError, PublishError):
+            break
+    return out
+
+
+def _commit_row(cfg: dict[str, Any], path: Path, seq: int) -> dict[str, Any]:
+    man = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    meta = json.loads((path / "pred_latest.meta.json").read_text(encoding="utf-8"))
+    return {"seq": seq, "snapshot_id": man["snapshot_id"], "release_id": man["release_id"], "asof": man["asof"],
+            "manifest_sha256": manifest_digest(man), "lineage": _lineage(cfg, meta.get("parent_release_id"))}
+
+
+def _read_order(root: Path) -> dict[str, Any]:
+    try:
+        o = json.loads((root / ORDER).read_text(encoding="utf-8"))
+        if o["protocol"] == ORDER_PROTOCOL and o["epoch"] and all(
+                isinstance(c["seq"], int) and c["snapshot_id"] for c in o["commits"]):
+            return o
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    # Consumers never compare numbers across epochs.
+    return {"protocol": ORDER_PROTOCOL, "epoch": uuid.uuid4().hex, "commits": []}
+
+
+def _record_order(cfg: dict[str, Any], root: Path, final: Path) -> None:
+    """Number this commit before the pointer moves; callers hold the export lock."""
+    o = _read_order(root)
+    commits = list(o["commits"])
+    try:
+        cur = json.loads((root / "CURRENT.json").read_text(encoding="utf-8")).get("snapshot_id")
+    except (OSError, ValueError, AttributeError):
+        cur = None
+    if cur:
+        at = next((i for i in range(len(commits) - 1, -1, -1) if commits[i]["snapshot_id"] == cur), None)
+        if at is not None:
+            commits = commits[: at + 1]  # later rows never reached the pointer
+        elif cur != final.name:
+            try:
+                verify_snapshot(root / cur)
+                commits.append(_commit_row(cfg, root / cur, (commits[-1]["seq"] if commits else 0) + 1))
+            except (OSError, ValueError, KeyError, PublishError):
+                pass
+    if not commits or commits[-1]["snapshot_id"] != final.name:
+        commits.append(_commit_row(cfg, final, (commits[-1]["seq"] if commits else 0) + 1))
+    new = {**o, "commits": commits[-ORDER_KEEP:]}
+    if new != o or not (root / ORDER).is_file():
+        _atomic_bytes(root / ORDER, _bytes(new))
+
+
 def export_snapshot(cfg: dict[str, Any], *, expect_release: str | None = None) -> dict[str, Any]:
     from app.services.production.factor_contract import FactorRejected, validate_factor
     from app.services.production.factor_promote import load_promoted, quarantined_factors
@@ -300,6 +366,7 @@ def export_snapshot(cfg: dict[str, Any], *, expect_release: str | None = None) -
             except BaseException:
                 shutil.rmtree(tmp, ignore_errors=True)
                 raise
+        _record_order(cfg, root, final)
         _atomic_bytes(root / "CURRENT.json", _bytes({"snapshot_id": sid, "release_id": rel.release_id,
                                                       "asof": rel.meta.get("asof")}))
         keep = int((cfg.get("publication") or {}).get("keep_snapshots") or 30)
@@ -324,6 +391,10 @@ def status(cfg: dict[str, Any]) -> dict[str, Any]:
     out = dict(cur)
     try:
         m = json.loads((export_root(cfg) / str(cur["snapshot_id"]) / "manifest.json").read_text(encoding="utf-8"))
+        o = _read_order(export_root(cfg))
+        seq = next((c["seq"] for c in reversed(o["commits"]) if c["snapshot_id"] == cur["snapshot_id"]), None)
+        out.update(model_version=m.get("model_version"), export_seq=seq,
+                   export_epoch=o["epoch"] if seq is not None else None)
         out.update(created_at=m.get("created_at"), missing_optional=m.get("missing_optional") or [],
                    omitted_optional=m.get("omitted_optional") or {})
     except (OSError, ValueError, KeyError):

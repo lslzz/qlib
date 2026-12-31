@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from app.services.production.data_audit import audit_provider, read_field_window
 
@@ -273,6 +274,45 @@ def test_admission_cache_is_bound_to_content_and_rechecks_future(tmp_path):
     assert changed["status"] == "blocked" and changed["data_version"] != late["data_version"]
 
 
+def test_admission_cache_misses_when_benchmark_or_holdings_change(tmp_path):
+    import json
+    from datetime import datetime
+
+    from app.services.production import admission
+
+    root, state = tmp_path / "p", tmp_path / "state"
+    state.mkdir()
+    days, codes, contract = _wide(root, n=20)
+    cal = tmp_path / "cal.txt"
+    cal.write_text("\n".join([*days, "2099-01-01"]))
+    cpath = tmp_path / "c.json"
+    cpath.write_text(json.dumps(contract))
+    cfg = {"paths": {"provider_uri": str(root), "state_dir": str(state)},
+           "market": {"instruments": "csi300", "execution_instruments": "csi800", "benchmark": "SH000300"},
+           "data": {"contract": str(cpath), "admission_days": 1, "exchange_calendar": str(cal)}}
+    now = datetime.fromisoformat(f"{days[-1]} 17:00")
+    ok = admission.admit(cfg, now=now, held=[])
+    assert ok["status"] == "ok"
+    cfg["market"]["benchmark"] = "SH000905"
+    hot = admission.admit(cfg, now=now, held=[])
+    cold_dir = tmp_path / "cold"
+    cold_dir.mkdir()
+    cold = admission.admit({**cfg, "paths": {**cfg["paths"], "state_dir": str(cold_dir)}}, now=now, held=[])
+    assert hot["status"] == cold["status"] == "blocked"
+    assert any(x.startswith("benchmark_missing") for x in hot["blocked"])
+    assert set(hot["blocked"]) == set(cold["blocked"])
+    cfg["market"]["benchmark"] = "SH000300"
+    restored = admission.admit(cfg, now=now, held=[])
+    assert restored["status"] == "ok"
+    unknown = admission.admit(cfg, now=now, held=None)
+    empty = admission.admit(cfg, now=now, held=[])
+    assert "holdings_unverified" in unknown["degraded"]
+    assert empty["status"] == "ok" and "holdings_unverified" not in empty.get("degraded", [])
+    (state / "data_admission.json").write_text("{", encoding="utf-8")
+    broken = admission.admit(cfg, now=now, held=[])
+    assert broken["status"] == "ok"
+
+
 def test_holdings_lookup_never_creates_a_database(tmp_path, monkeypatch):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -285,3 +325,138 @@ def test_holdings_lookup_never_creates_a_database(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "engine", engine)
     monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine))
     assert admission.holdings() is None and not db.exists()
+
+
+def _adm(tmp_path, monkeypatch, bench="SH000905"):
+    import json
+    from datetime import datetime
+
+    from app.services.production import admission
+
+    root, state = tmp_path / "p", tmp_path / "state"
+    state.mkdir()
+    days, codes, contract = _wide(root, n=20)
+    cal = tmp_path / "cal.txt"
+    cal.write_text("\n".join([*days, "2099-01-01"]))
+    cpath = tmp_path / "c.json"
+    cpath.write_text(json.dumps(contract))
+    cfg = {"paths": {"provider_uri": str(root), "state_dir": str(state)},
+           "market": {"instruments": "csi300", "execution_instruments": "csi800", "benchmark": bench},
+           "data": {"contract": str(cpath), "admission_days": 1, "exchange_calendar": str(cal)}}
+    calls, real = [], admission.contract_audit
+    monkeypatch.setattr(admission, "contract_audit", lambda *a, **k: calls.append(1) or real(*a, **k))
+    now = datetime.fromisoformat(f"{days[-1]} 17:00")
+    return cfg, (lambda held=(), at=now: admission.admit(cfg, now=at, held=None if held is None else list(held))), \
+        state / "data_admission.json", calls, days
+
+
+def _tamper(how, rep):
+    import json
+
+    static = rep.get("static") if isinstance(rep.get("static"), dict) else {}
+    both = [rep, static]
+    if how == "drop_blocked":
+        rep.pop("blocked")
+    elif how == "clear_blocked":
+        rep["blocked"] = []
+    elif how == "clear_and_ok":
+        rep.update(blocked=[], status="ok")
+    elif how == "status":
+        rep["status"] = "ok"
+    elif how == "drop_calendar_end":
+        rep.pop("calendar_end")
+    elif how == "string_list":
+        rep["blocked"] = "benchmark_missing"
+    elif how == "truncate":
+        return json.dumps(rep)[:200]
+    elif how == "not_object":
+        return "[]"
+    elif how == "old_digest":
+        for r in both:
+            r.update(blocked=[], status="ok")
+    elif how == "static_drop":
+        static.pop("blocked", None)
+        rep.pop("blocked")
+    elif how == "contract":
+        for r in both:
+            r["contract_digest"] = "other"
+    elif how == "version":
+        rep["data_version"] = "dv1-other"
+    return json.dumps(rep)
+
+
+@pytest.mark.parametrize("how", ["drop_blocked", "clear_blocked", "clear_and_ok", "status", "drop_calendar_end",
+                                 "string_list", "truncate", "not_object", "old_digest", "static_drop", "contract",
+                                 "version"])
+def test_tampered_admission_cache_is_reaudited(tmp_path, monkeypatch, how):
+    import json
+
+    _, admit, f, calls, _ = _adm(tmp_path, monkeypatch)
+    cold = admit()
+    assert cold["status"] == "blocked" and len(calls) == 1
+    f.write_text(_tamper(how, json.loads(f.read_text())))
+    again = admit()
+    assert again["status"] == "blocked" and again["blocked"] == cold["blocked"]
+    assert again["calendar_end"] == cold["calendar_end"] and again["contract_digest"] == cold["contract_digest"]
+    assert again["data_version"] == cold["data_version"]
+    assert len(calls) == 2 and again["cache"]["hit"] is False and again["cache"]["rejected"]
+
+
+def test_intact_admission_cache_hits_and_recomputes_dynamic_fields(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    _, admit, f, calls, days = _adm(tmp_path, monkeypatch, bench="SH000300")
+    monkeypatch.setenv("QLIB_JOB_RUN_ID", "run-1")
+    early = admit(at=datetime.fromisoformat(f"{days[-1]} 10:00"))
+    assert early["status"] == "blocked" and early["static"]["status"] == "ok"
+    monkeypatch.setenv("QLIB_JOB_RUN_ID", "run-2")
+    late = admit()
+    assert len(calls) == 1 and late["cache"]["hit"] and late["status"] == "ok" and late["blocked"] == []
+    assert late["job_run_id"] == "run-2" and late["target"]["target"] == days[-1]
+    unknown = admit(held=None)
+    assert len(calls) == 2 and "holdings_unverified" in unknown["degraded"]
+    assert admit(held=None)["cache"]["hit"] and len(calls) == 2
+    assert admit()["status"] == "ok" and len(calls) == 3
+
+
+@pytest.mark.parametrize("fault", ["raise", "malformed"])
+def test_failed_reaudit_blocks(tmp_path, monkeypatch, fault):
+    import json
+
+    from app.services.production import admission
+
+    _, admit, f, calls, _ = _adm(tmp_path, monkeypatch, bench="SH000300")
+    assert admit()["status"] == "ok"
+    rep = json.loads(f.read_text())
+    rep.pop("calendar_end")
+    f.write_text(json.dumps(rep))
+
+    def bad(*a, **k):
+        if fault == "raise":
+            raise OSError("disk")
+        return {"status": "ok"}
+
+    monkeypatch.setattr(admission, "contract_audit", bad)
+    out = admit()
+    assert out["status"] == "blocked" and out["blocked"][0].startswith("audit_failed")
+    assert admission.summary(out)["status"] == "blocked"
+
+
+def test_interrupted_and_concurrent_cache_writes_stay_consistent(tmp_path, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.services.production import admission
+
+    _, admit, f, calls, _ = _adm(tmp_path, monkeypatch)
+    cold = admit()
+    kept = f.read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(admission.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("crash")))
+        with pytest.raises(OSError):
+            admit()
+    assert f.read_bytes() == kept and [p.name for p in f.parent.iterdir() if ".tmp" in p.name] == []
+    with ThreadPoolExecutor(6) as ex:
+        outs = list(ex.map(lambda _: admit(), range(12)))
+    assert all(o["blocked"] == cold["blocked"] for o in outs)
+    assert json.loads(f.read_text())["status"] == "blocked" and admit()["cache"]["hit"]

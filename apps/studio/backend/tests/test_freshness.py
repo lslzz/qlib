@@ -183,3 +183,21 @@ def test_publication_check_flags_missing_release_and_stale_mirror(env):
     (signals / "pred_latest.meta.json").write_text(json.dumps({"asof": FRI}), encoding="utf-8")
     check = _by_name(_run(env, f"{FRI}T22:45:00"))["publication"]
     assert not check["ok"] and check["severity"] == "warn"
+
+
+import version_cases as vc  # noqa: E402
+
+
+@pytest.mark.parametrize("case", vc.CASES, ids=vc.IDS)
+def test_freshness_classifies_versions_and_batches(env, monkeypatch, case):
+    vc.stage(env, monkeypatch, case)
+    rep = vc.fresh(env)
+    vc.expect(rep.get("identity"), case)
+    names = _by_name(rep)
+    assert names["signal_data_version"]["ok"] is (case[4] == "consistent")
+    if case[4] != "consistent":
+        assert vc.ISSUE[case[4]] in names["signal_data_version"]["detail"]
+    if case[5] != "consistent":
+        assert not names[vc.ISSUE[case[5]]]["ok"]
+    if case[4] == "same_day_revision":
+        assert names["signal_data_version"]["severity"] == "fail"

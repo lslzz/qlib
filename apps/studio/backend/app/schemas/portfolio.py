@@ -38,6 +38,7 @@ class ExecuteOrderItem(BaseModel):
     source: Optional[Literal["manual", "simulated"]] = None
     commission: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
     filled_at: Optional[str] = Field(default=None, max_length=19)
+    order_id: Optional[str] = Field(default=None, max_length=80)
 
 
 class ExecuteRebalanceRequest(BaseModel):

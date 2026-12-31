@@ -359,3 +359,230 @@ def test_unknown_membership_is_only_an_observed_cross_section(tmp_path, monkeypa
 def test_stored_weights_outside_bounds_are_reported():
     w = {"a": 0.534718, "b": 0.165282, "c": 0.1, "d": 0.1, "e": 0.1}
     assert ec.check_weights(w, min_weight=0.05, max_weight=0.35) == ["out_of_bounds"]
+
+
+# -- frozen inputs on the real evaluator ---------------------------------------
+
+F_CAL = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-01-06", periods=120)]
+F_CODES = [f"SH60{i:04d}" for i in range(12)]
+
+
+def _frozen_world(tmp_path):
+    root = tmp_path / "frozen"
+    (root / "calendars").mkdir(parents=True)
+    (root / "instruments").mkdir()
+    (root / "calendars" / "day.txt").write_text("\n".join(F_CAL[:60]))
+    _members(root, F_CODES)
+    cfg = {"paths": {"provider_uri": str(root)}, "label": {"expression": RET5, "name": "RET5"},
+           "market": {"instruments": "csi300", "train_instruments": "csi800"}}
+    days = F_CAL[:30]
+    a, b, y = _pred(days, F_CODES, 0), _pred(days, F_CODES, 1), _pred(days, F_CODES, 2)["score"]
+    return cfg, root, days, a, b, y
+
+
+def _members(root, codes):
+    (root / "instruments" / "csi800.txt").write_text("".join(f"{c}\t{F_CAL[0]}\t{F_CAL[-1]}\n" for c in codes))
+
+
+def _frozen(cfg, days, a, b, y, **kw):
+    return ec.compare_on_common_sample(cfg, a, b, lookback_days=len(days), min_days=len(days),
+                                       window=(days[0], days[-1]), membership={d: list(F_CODES) for d in days},
+                                       label=y, **kw)
+
+
+def _essence(out):
+    return {"status": out["status"], "range": out.get("range"), "coverage": out.get("coverage"),
+            "days": out.get("days"), "sessions": out.get("sessions"), "topk": out.get("topk_paired"),
+            "sides": [{k: (out.get(s) or {}).get(k) for k in ("ic_main_board", "topk_main_board", "sample")}
+                      for s in ("champion", "challenger")]}
+
+
+def _by_hand(pred, y):
+    ic, ric = [], []
+    for d, g in pred["score"].groupby(level="datetime"):
+        lab = y.loc[g.index]
+        ic.append(np.corrcoef(g, lab)[0, 1])
+        ric.append(np.corrcoef(g.rank(), lab.rank())[0, 1])
+    ic, ric = np.array(ic), np.array(ric)
+    return {"ic_mean": ic.mean(), "icir": ic.mean() / ic.std(ddof=1), "rank_ic_mean": ric.mean(),
+            "rank_icir": ric.mean() / ric.std(ddof=1)}
+
+
+@pytest.mark.parametrize("change", ["drop", "add", "replace", "calendar"])
+def test_frozen_sample_drives_the_real_evaluator(tmp_path, monkeypatch, change):
+    import hashlib
+
+    cfg, root, days, a, b, y = _frozen_world(tmp_path)
+    _labels(monkeypatch, y)
+    before = _frozen(cfg, days, a, b, y)
+    assert before["status"] == "ok" and before.get("evidence") != "injected_evaluator"
+    ic = before["champion"]["ic_main_board"]
+    assert ic["ic_mean"] == 0.018568 and ic["n_days"] == 30
+    for side, pred in (("champion", a), ("challenger", b)):
+        for k, v in _by_hand(pred, y).items():
+            assert before[side]["ic_main_board"][k] == pytest.approx(v, abs=1e-6)
+    top = sorted(a.loc[pd.Timestamp(days[0]), "score"].items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    assert before["days"][0]["topk_base"] == hashlib.sha256(",".join(k for k, _ in top).encode()).hexdigest()[:12]
+
+    extra = [f"SH6001{i:02d}" for i in range(4)]
+    if change == "drop":
+        _members(root, F_CODES[4:])
+    elif change == "add":
+        _members(root, [*F_CODES, *extra])
+    elif change == "replace":
+        _members(root, [*F_CODES[4:], *extra])
+    else:
+        (root / "calendars" / "day.txt").write_text("\n".join(d for d in F_CAL[:60] if d != days[10]))
+    after = _frozen(cfg, days, a, b, y)
+    assert sum(r["expected"] for r in after.get("days") or []) == 360
+    assert _essence(after) == _essence(before)
+    assert after["input_source"] == "frozen_slice"
+    live = ec.compare_on_common_sample(cfg, a, b, lookback_days=20, min_coverage=0.0)
+    assert live["input_source"] == "live_provider"
+
+
+def test_disagreeing_summary_and_daily_counts_stop_the_verdict(tmp_path, monkeypatch):
+    from app.services.production import evaluate
+
+    cfg, _, days, a, b, y = _frozen_world(tmp_path)
+    _labels(monkeypatch, y)
+    real = evaluate.evaluate_pair
+
+    def skew(*args, **kw):
+        r = real(*args, **kw)
+        r["days"][3]["finite_both"] -= 1
+        return r
+
+    monkeypatch.setattr(evaluate, "evaluate_pair", skew)
+    out = _frozen(cfg, days, a, b, y)
+    assert out["status"] == "invalid" and out["reason"].startswith("sample_mismatch")
+    assert "champion" not in out
+
+
+def test_frozen_comparison_refuses_to_fetch_live_labels(tmp_path, monkeypatch):
+    from app.services.production import evaluate
+
+    cfg, _, days, a, b, y = _frozen_world(tmp_path)
+    calls = []
+    monkeypatch.setattr(evaluate, "_label_frame", lambda *x: calls.append(x) or y)
+    out = _frozen(cfg, days, a, b, None)
+    assert out["status"] == "invalid" and out["reason"] == "frozen_input:labels_missing" and not calls
+
+
+# -- one coverage rule for every stage -----------------------------------------
+
+def _rule(stage="long", n=30, **kw):
+    return ec.coverage_rule(stage, 0.9, min_valid_days=n, min_label_coverage=0.9, **kw)
+
+
+def _keep(pred, codes, days=None):
+    inst = pred.index.get_level_values("instrument")
+    mask = inst.isin(codes)
+    if days is not None:
+        mask = mask | ~pred.index.get_level_values("datetime").isin(pd.to_datetime(days))
+    return pred[mask]
+
+
+def test_half_covered_frozen_pool_is_insufficient(tmp_path):
+    cfg, _, days, a, b, y = _frozen_world(tmp_path)
+    out = _frozen(cfg, days, _keep(a, F_CODES[:6]), _keep(b, F_CODES[:6]), y, min_coverage=0.9)
+    assert out["status"] == "pending" and out["reason"].startswith("coverage_below_0.9")
+    t = out["coverage_check"]["trigger"]
+    assert (t["ratio"], t["scope"], t["num"], t["den"], t["value"], t["threshold"]) == ("C/E", "aggregate", 180, 360,
+                                                                                      0.5, 0.9)
+
+
+def test_disjoint_gaps_fail_on_common_coverage(tmp_path, monkeypatch):
+    codes = [f"SH60{i:04d}" for i in range(100)]
+    cfg = _scoped(tmp_path, codes)
+    days = CAL[:10]
+    a, b = _keep(_pred(days, codes, 1), codes[10:]), _keep(_pred(days, codes, 2), codes[:90])
+    y = _pred(days, codes, 3)["score"]
+    _labels(monkeypatch, y)
+    for kw in ({}, {"membership": {d: codes for d in days}, "label": y}):
+        out = ec.compare_on_common_sample(cfg, a, b, lookback_days=10, window=(days[0], days[-1]), **kw)
+        assert out["coverage"]["champion_of_expected"] == out["coverage"]["challenger_of_expected"] == 0.9
+        assert out["status"] == "pending"
+        t = out["coverage_check"]["trigger"]
+        assert (t["ratio"], t["num"], t["den"]) == ("C/E", 800, 1000)
+
+
+def test_empty_pool_day_is_undefined_and_blocks(tmp_path):
+    cfg, _, days, a, b, y = _frozen_world(tmp_path)
+    days = days[:2]
+    out = ec.compare_on_common_sample(cfg, a, b, lookback_days=2, min_days=1, label=y,
+                                      membership={days[0]: [], days[1]: F_CODES},
+                                      rule=_rule("forward", 1, max_missing_days=1))
+    chk = out["coverage_check"]
+    assert out["status"] == "pending" and chk["rates"]["C/E"]["value"] == 1.0
+    assert chk["trigger"]["ratio"] == "C/E" and chk["trigger"]["value"] is None
+    assert chk["trigger"]["session"] == days[0] and chk["trigger"]["reason"] == "empty_scope"
+    assert chk["planned"] == 2 and chk["table"][0]["state"] == "undefined"
+
+
+def _damaged(case, days, a, b, y):
+    d = days[7]
+    on = pd.Timestamp(d)
+    if case == "dip":
+        return _keep(a, F_CODES[:9], [d]), _keep(b, F_CODES[:9], [d]), y
+    if case == "unpaired":
+        return a, b.drop(on, level=0), y
+    if case == "labels":
+        return a, b, _keep(y, F_CODES[:8])
+    b = b.copy()
+    b.loc[on, "score"] = 1.0
+    return a, b, y
+
+
+@pytest.mark.parametrize("case,ratio,valid,loss", [("dip", "C/E", 30, "base_partial"),
+                                                   ("unpaired", "missing_days", 29, "candidate_missing_day"),
+                                                   ("labels", "Y/C", 30, "labels_unsettled"),
+                                                   ("constant", "valid_days", 29, "candidate_constant")])
+def test_each_frozen_rule_names_its_cause(tmp_path, case, ratio, valid, loss):
+    cfg, _, days, a, b, y = _frozen_world(tmp_path)
+    a, b, y = _damaged(case, days, a, b, y)
+    out = _frozen(cfg, days, a, b, y, rule=_rule())
+    chk = out["coverage_check"]
+    t = chk["trigger"]
+    assert out["status"] == "pending" and not chk["passed"] and t["ratio"] == ratio
+    assert chk["valid_days"] == valid and loss in chk["losses"]
+    assert days[7] in t["sessions"] or case == "labels"
+    if case == "dip":
+        assert chk["rates"]["C/E"]["value"] > 0.9
+        assert (t["scope"], t["num"], t["den"], t["value"], t["session"]) == ("daily", 9, 12, 0.75, days[7])
+    if case == "labels":
+        assert (t["num"], t["den"]) == (240, 360)
+
+
+def test_missing_day_budget_keeps_the_full_plan(tmp_path):
+    cfg, _, days, a, b, y = _frozen_world(tmp_path)
+    a, b, y = _damaged("unpaired", days, a, b, y)
+    rows = _frozen(cfg, days, a, b, y)["days"]
+    ok = ec.judge_coverage([r for r in rows if r["session"] != days[7]], days, _rule("forward", 29, max_missing_days=1))
+    assert ok["passed"] and ok["planned"] == 30 and len(ok["table"]) == 30 and ok["missing"] == [days[7]]
+    assert ok["rates"]["C/E"]["den"] == 29 * 12
+    assert not ec.judge_coverage(rows, days, _rule("forward", 29))["passed"]
+
+
+@pytest.mark.parametrize("kept,passed", [(9, True), (8, False)])
+def test_boundary_is_judged_alike_in_every_stage(tmp_path, monkeypatch, kept, passed):
+    from app.services.production import evolve
+
+    codes = F_CODES[:10]
+    cfg = _scoped(tmp_path, codes)
+    a, b = _keep(_pred(CAL, codes, 1), codes[:kept]), _keep(_pred(CAL, codes, 2), codes[:kept])
+    y = _pred(CAL, codes, 3)["score"]
+    _labels(monkeypatch, y)
+    evo = {"lookback_days": 10, "long_lookback_days": 10, "min_common_coverage": 0.9,
+           "promotion": {"min_label_coverage": 0.9}}
+    screen = evolve.gate_pair(cfg, a, b, evo)["short"]
+    days = CAL[-15:-5]
+    assert screen["range"]["start"] == days[0]
+    long = ec.compare_on_common_sample(
+        cfg, a, b, lookback_days=10, min_days=10, membership={d: codes for d in days}, label=y, rule=_rule("long", 10))
+    fwd = ec.compare_on_common_sample(cfg, a, b, lookback_days=10, min_days=1, window=(days[0], days[-1]),
+                                      rule=_rule("forward", 10))
+    for out in (screen, long, fwd):
+        chk = out["coverage_check"]
+        assert chk["passed"] is passed and (out["status"] == "ok") is passed
+        assert chk["trigger"] == screen["coverage_check"]["trigger"]

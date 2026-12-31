@@ -7,14 +7,19 @@ here stages a candidate or writes the factor registry.
 from __future__ import annotations
 
 import copy
+import fcntl
 import gc
+import io
 import hashlib
 import importlib
 import json
+import os
 import random
 import resource
 import shutil
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -53,6 +58,9 @@ def check_registration(reg: dict[str, Any]) -> dict[str, Any]:
     s, v = reg["screen_window"], reg["validation_window"]
     if not (s[0] <= s[1] < v[0] <= v[1]):
         raise ExperimentError("validation window must follow the screen window")
+    from app.services.production import validation_usage
+
+    validation_usage.check_mode(reg)
     return reg
 
 
@@ -70,23 +78,104 @@ def workspace(cfg: dict[str, Any], out: Path, reg: dict[str, Any], *, authorized
     lane = (root(cfg) / "experiments").resolve()
     if (out == prod or prod in out.parents) and lane not in out.parents:
         raise ExperimentError(f"{out} is inside production storage")
+    ledger = _ledger_root(cfg)
+    if ledger == out or out in ledger.parents or ledger == prod or prod in ledger.parents:
+        raise ExperimentError(f"validation ledger {ledger} must live outside the workspace and production storage")
+    from app.services.production import validation_usage as vu
+
+    ledger_id = None
+    if vu.anchor(cfg).exists() or (ledger / "usage").exists():
+        with vu.opened(cfg, ledger) as book:
+            ledger_id = book.ledger_id
     out.mkdir(parents=True, exist_ok=False)
-    conf = copy.deepcopy(cfg)
     for k in ("signal_dir", "report_dir", "state_dir"):
         (out / k).mkdir()
-        conf["paths"][k] = str(out / k)
     src = Path(cfg["paths"]["state_dir"])
     for name in INPUTS:
         if (src / name).is_file():
             shutil.copy2(src / name, out / "state_dir" / name)
-    conf["paths"]["research_root"] = str(out / "research")
-    conf["paths"]["mlflow_uri"] = f"file:{out / 'mlruns'}"
-    conf["paths"]["provider_uri"] = str(Path(cfg["paths"]["provider_uri"]).resolve())
-    conf["research_run"] = {"run_id": out.name}
+    conf = _private(cfg, out, ledger)
     _dump(out / "registration.json", {**reg, "protocol": PROTOCOL, "authorized_by": authorized_by,
+                                      "experiment_id": uuid.uuid4().hex, "workspace": str(out),
                                       "registered_at": _now(), "data_version": data_version(conf),
                                       "trading": weekly_params(conf), "label": conf.get("label"),
-                                      "segments": conf.get("segments")})
+                                      "segments": conf.get("segments"), "usage_ledger": ledger_id})
+    stored = _read_json(out / "registration.json")
+    (ledger / "registered").mkdir(parents=True, exist_ok=True)
+    _durable(ledger / "registered" / f"{stored['experiment_id']}.json",
+             {"sha256": _canon(stored), "screen_window": stored["screen_window"],
+              "horizon": vu._horizon(conf) if (conf.get("label") or {}).get("expression") else None})
+    return conf
+
+
+def _ledger_root(cfg: dict[str, Any]) -> Path:
+    """Shared record of validation use, kept beside production storage and apart from any workspace."""
+    from app.services.production import validation_usage as vu
+
+    given = cfg["paths"].get("validation_ledger")
+    return Path(given).resolve() if given else vu.default_root(cfg)
+
+
+def _usage_anchor(cfg: dict[str, Any]) -> Path:
+    from app.services.production import validation_usage as vu
+
+    return vu.anchor(cfg)
+
+
+def init_usage(cfg: dict[str, Any], *, project: str, by: str, history: list[dict[str, Any]] | None,
+               legacy_workspaces: list[Path] = ()) -> dict[str, Any]:
+    """Create the project's usage ledger once, declaring every period already viewed."""
+    from app.services.production import validation_usage as vu
+
+    return vu.init(cfg, _ledger_root(cfg), project=project, by=by, history=history,
+                   legacy_workspaces=legacy_workspaces)
+
+
+def _book(cfg: dict[str, Any], stored: dict[str, Any] | None = None):
+    from app.services.production import validation_usage as vu
+
+    if stored is not None and not stored.get("usage_ledger"):
+        raise ExperimentError("usage ledger unavailable: experiment was registered before it was initialized")
+    return vu.opened(cfg, _ledger_root(cfg), (stored or {}).get("usage_ledger"))
+
+
+def register_joint(cfg: dict[str, Any], design: dict[str, Any], window: list[str], *, by: str) -> dict[str, Any]:
+    from app.services.production import validation_usage as vu
+
+    with _book(cfg) as book:
+        return vu.register_joint(book, cfg, design, window, by)
+
+
+def register_isolation(cfg: dict[str, Any], dimension: str, a: dict[str, Any], b: dict[str, Any], *,
+                       basis: str, by: str) -> dict[str, Any]:
+    from app.services.production import validation_usage as vu
+
+    with _book(cfg) as book:
+        return vu.register_isolation(book, dimension, a, b, basis, by)
+
+
+def usage_report(cfg: dict[str, Any]) -> dict[str, Any]:
+    with _book(cfg) as book:
+        return {"project": book.project, "ledger_id": book.ledger_id, "uses": book.uses(),
+                "joint": book.of("joint"), "isolation": book.of("isolation")}
+
+
+def independent_evidence(cfg: dict[str, Any], attempt_id: str) -> dict[str, Any]:
+    """The only way a validation result may count toward promotion."""
+    from app.services.production import validation_usage as vu
+
+    with _book(cfg) as book:
+        return vu.evidence(book, attempt_id)
+
+
+def _private(cfg: dict[str, Any], out: Path, ledger: Path) -> dict[str, Any]:
+    conf = copy.deepcopy(cfg)
+    for k in ("signal_dir", "report_dir", "state_dir"):
+        conf["paths"][k] = str(out / k)
+    conf["paths"].update(research_root=str(out / "research"), mlflow_uri=f"file:{out / 'mlruns'}",
+                         provider_uri=str(Path(cfg["paths"]["provider_uri"]).resolve()),
+                         validation_ledger=str(ledger), validation_anchor=str(_usage_anchor(cfg)))
+    conf["research_run"] = {"run_id": out.name}
     return conf
 
 
@@ -95,11 +184,16 @@ def attempt(conf: dict[str, Any], name: str, fn: Callable[[], dict[str, Any]]) -
     out = Path(conf["paths"]["state_dir"]).parent
     log = out / "attempts.jsonl"
     n = len(log.read_text().splitlines()) + 1 if log.is_file() else 1
+    _note_screen(conf, out)
     t0 = time.time()
     try:
         res = {"status": "ok", **fn()}
     except Exception as e:
         res = {"status": "failed", "error": f"{type(e).__name__}:{e}"}
+    pred = out / f"pred_{name}.pkl"
+    if res["status"] == "ok" and "screen" in res and pred.is_file():
+        res["pred_sha256"] = _file_sha(pred)
+        res["baseline_sha256"] = _file_sha(out / "pred_baseline.pkl")
     res.update(arm=name, attempt=n, seconds=round(time.time() - t0, 2),
                peak_rss_kb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     with log.open("a", encoding="utf-8") as f:
@@ -107,6 +201,18 @@ def attempt(conf: dict[str, Any], name: str, fn: Callable[[], dict[str, Any]]) -
                            ensure_ascii=False) + "\n")
     _dump(out / f"arm_{name}.json", res)
     return res
+
+
+def _note_screen(conf: dict[str, Any], out: Path) -> None:
+    """The screen window counts as viewed before any arm runs."""
+    from app.services.production import validation_usage as vu
+
+    stored = _read_json(out / "registration.json")
+    if stored.get("usage_ledger") or _usage_anchor(conf).exists():
+        with _book(conf) as book:
+            if stored.get("usage_ledger") and stored["usage_ledger"] != book.ledger_id:
+                raise ExperimentError("usage ledger unavailable: experiment was registered against another ledger")
+            vu.note_screen(book, conf, stored)
 
 
 # -- sample weights ---------------------------------------------------------
@@ -299,23 +405,47 @@ def blend(conf: dict[str, Any], preds: dict[str, pd.DataFrame], weights: dict[st
 
 # -- comparison ---------------------------------------------------------------
 
+def _finite_scores(frame: pd.DataFrame) -> pd.Series:
+    s = frame["score"].astype("float64").replace([np.inf, -np.inf], np.nan).dropna()
+    return s
+
+
+def _lock_topk(score: pd.Series, day, topk: int) -> tuple[list[str], bool]:
+    try:
+        row = score.xs(day, level="datetime")
+    except KeyError:
+        return [], False
+    ordered = sorted(row.items(), key=lambda kv: (-float(kv[1]), str(kv[0])))
+    names = [str(k) for k, _ in ordered[:topk]]
+    return names, len(ordered) >= topk
+
+
 def rank_shift(base: pd.DataFrame, other: pd.DataFrame, topk: int = 10) -> dict[str, Any]:
-    """Where the ranking moved and which top names were swapped."""
-    both = pd.concat([base["score"].rename("a"), other["score"].rename("b")], axis=1, join="inner").dropna()
-    g = both.groupby(level="datetime")
-    ra, rb = g["a"].rank(ascending=False, method="first"), g["b"].rank(ascending=False, method="first")
-    bands = {"top10": ra <= 10, "11_50": (ra > 10) & (ra <= 50), "51_200": (ra > 50) & (ra <= 200),
-             "rest": ra > 200}
-    swaps, overlap = [], []
-    for d, idx in both.groupby(level="datetime").groups.items():
-        a = set(ra.loc[idx][ra.loc[idx] <= topk].index.get_level_values("instrument"))
-        b = set(rb.loc[idx][rb.loc[idx] <= topk].index.get_level_values("instrument"))
-        overlap.append(len(a & b) / topk)
-        swaps.append({"session": str(pd.Timestamp(d).date()), "in": sorted(b - a), "out": sorted(a - b)})
+    """Lock each side's own finite TopK, then compare. Ties break by instrument code."""
+    a, b = _finite_scores(base), _finite_scores(other)
+    days = sorted(set(a.index.get_level_values("datetime")) | set(b.index.get_level_values("datetime")))
+    both = pd.concat([a.rename("a"), b.rename("b")], axis=1, join="inner").dropna()
+    swaps, overlap, incomplete = [], [], []
+    rank_move = []
+    for d in days:
+        left, left_ok = _lock_topk(a, d, topk)
+        right, right_ok = _lock_topk(b, d, topk)
+        sa, sb = set(left), set(right)
+        overlap.append(len(sa & sb) / topk)
+        swaps.append({"session": str(pd.Timestamp(d).date()), "in": sorted(sb - sa), "out": sorted(sa - sb),
+                      "base_n": len(left), "other_n": len(right),
+                      "complete": left_ok and right_ok})
+        if not (left_ok and right_ok):
+            incomplete.append(str(pd.Timestamp(d).date()))
+        common = both.xs(d, level="datetime") if d in set(both.index.get_level_values("datetime")) else None
+        if common is not None and len(common):
+            ra = common["a"].rank(ascending=False, method="first")
+            rb = common["b"].rank(ascending=False, method="first")
+            rank_move.append(float((ra - rb).abs().mean()))
     return {"sessions": len(swaps), "common_rows": int(len(both)), "base_rows": int(len(base)),
             "other_rows": int(len(other)), "topk_overlap": float(np.mean(overlap)) if overlap else None,
-            "mean_rank_move": {k: float((ra - rb)[m].abs().mean()) if m.any() else None for k, m in bands.items()},
-            "swaps": swaps}
+            "mean_rank_move": float(np.mean(rank_move)) if rank_move else None,
+            "incomplete_sessions": incomplete, "swaps": swaps}
 
 
 def member_relations(preds: dict[str, pd.DataFrame], weights: dict[str, float]) -> dict[str, Any]:
@@ -423,16 +553,320 @@ def run_reweight(conf: dict[str, Any], reg: dict[str, Any], *, weights: dict[str
     return report
 
 
-def open_validation(conf: dict[str, Any], reg: dict[str, Any], arm: str) -> dict[str, Any]:
-    """Score the one pre-selected arm on the validation window, once."""
-    out = Path(conf["paths"]["state_dir"]).parent
-    f = out / "validation.json"
-    if f.exists():
+# -- one-shot validation ------------------------------------------------------
+
+VALIDATION_PROTOCOL = "validation_once_v1"
+_STAMPED = ("protocol", "authorized_by", "registered_at", "data_version", "trading", "label", "segments",
+            "experiment_id", "workspace", "usage_ledger")
+
+
+def _canon(obj: Any) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ExperimentError(f"{path.name} unreadable: {e}") from None
+    if not isinstance(body, dict):
+        raise ExperimentError(f"{path.name} unreadable")
+    return body
+
+
+def _durable(path: Path, obj: Any) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+def _ledger(conf: dict[str, Any], stored: dict[str, Any]) -> Path:
+    root_ = conf["paths"].get("validation_ledger")
+    if not root_ or not stored.get("experiment_id"):
+        raise ExperimentError("registration predates the validation ledger; register a new experiment")
+    eid = str(stored["experiment_id"])
+    seal = Path(root_) / "registered" / f"{eid}.json"
+    if Path(eid).name != eid or not seal.is_file() or _read_json(seal).get("sha256") != _canon(stored):
+        raise ExperimentError("registration changed or is unknown to the validation ledger")
+    return Path(root_) / _canon({k: stored.get(k) for k in REGISTRATION})[:32]
+
+
+@contextmanager
+def _exclusive(d: Path):
+    d.mkdir(parents=True, exist_ok=True)
+    with (d / ".lock").open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _events(d: Path) -> list[dict[str, Any]]:
+    f = d / "events.jsonl"
+    if not f.is_file():
+        return []
+    try:
+        return [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines() if x.strip()]
+    except ValueError:
+        raise ExperimentError("validation ledger is damaged; window treated as already used") from None
+
+
+def _event(d: Path, state: str, **kw) -> dict[str, Any]:
+    row = {"state": state, "at": _now(), "pid": os.getpid(), **kw}
+    with (d / "events.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    return row
+
+
+def _settle(d: Path) -> list[dict[str, Any]]:
+    """Under the lock, a start without an end belongs to a process that died."""
+    ev = _events(d)
+    if ev and ev[-1]["state"] == "started":
+        aid = ev[-1]["attempt_id"]
+        res = d / "result.json"
+        if res.is_file() and _read_json(res).get("attempt_id") == aid:
+            ev.append(_event(d, "done", attempt_id=aid, result_sha256=_file_sha(res), note="settled_after_exit"))
+        else:
+            ev.append(_event(d, "interrupted", attempt_id=aid, stage="unknown",
+                             recovery="explicit same-input recovery only, within max_recoveries"))
+    return ev
+
+
+def _identity(conf: dict[str, Any], out: Path, stored: dict[str, Any], arm: str) -> dict[str, Any]:
+    from app.services.production.candidates import weekly_params
+    from app.services.production.publication import data_version
+    from app.services.production.universe import ExecutionScope
+
+    if not arm or Path(arm).name != arm or arm == "baseline":
+        raise ExperimentError(f"arm {arm!r} has no screen result")
+    files = {"candidate_sha256": out / f"pred_{arm}.pkl", "baseline_sha256": out / "pred_baseline.pkl",
+             "arm_sha256": out / f"arm_{arm}.json", "report_sha256": out / "report.json"}
+    gone = [p.name for p in files.values() if not p.is_file()]
+    if gone:
+        raise ExperimentError(f"screen inputs missing: {','.join(gone)}")
+    state = Path(conf["paths"]["state_dir"])
+    body = {k: v for k, v in conf.items() if k not in ("paths", "research_run")}
+    scope = ExecutionScope.from_cfg(conf)
+    return {"experiment_id": stored["experiment_id"], "arm": arm, "registration_sha256": _canon(stored),
+            **{k: _file_sha(p) for k, p in files.items()},
+            "config_digest": _canon([body, {n: _file_sha(state / n) for n in INPUTS if (state / n).is_file()},
+                                     scope.scope_id, scope.membership_digest]),
+            "data_version": data_version(conf), "trading": weekly_params(conf), "label": conf.get("label"),
+            "screen_window": list(stored["screen_window"]), "validation_window": list(stored["validation_window"])}
+
+
+def _same_registration(reg: dict[str, Any], stored: dict[str, Any]) -> None:
+    diff = [k for k in {*REGISTRATION, "max_recoveries", "validation_mode", "joint_design", *(k for k in reg if k not in _STAMPED)}
+            if reg.get(k) != stored.get(k)]
+    if diff:
+        raise ExperimentError(f"registration changed: {','.join(sorted(diff))}")
+
+
+def _legacy_used(out: Path) -> bool:
+    return (out / "validation.json").exists() or (out / "validation.started.json").exists()
+
+
+def select_arm(conf: dict[str, Any], reg: dict[str, Any], arm: str, *, basis: str, by: str) -> dict[str, Any]:
+    """Bind the single arm that may see the validation window, before any of it is read."""
+    from app.services.production.evaluation_contract import label_horizon
+    from app.services.production.time_contract import provider_calendar
+
+    if not (basis or "").strip() or not (by or "").strip():
+        raise ExperimentError("selection needs a basis and a named selector")
+    out = Path(conf["paths"]["state_dir"]).parent.resolve()
+    if _legacy_used(out):
         raise ExperimentError("validation window already used")
-    res = compare(conf, pd.read_pickle(out / "pred_baseline.pkl"), pd.read_pickle(out / f"pred_{arm}.pkl"),
-                  reg["validation_window"], reg)
-    _dump(f, {"arm": arm, "opened_at": _now(), **res})
-    return res
+    stored = _read_json(out / "registration.json")
+    _same_registration(reg, stored)
+    d = _ledger(conf, stored)
+    with _exclusive(d):
+        if _events(d) or (d / "selection.json").exists():
+            raise ExperimentError("an arm is already registered for this experiment")
+        if stored.get("workspace") != str(out):
+            raise ExperimentError("workspace was moved or copied")
+        check_registration(stored)
+        s, v = stored["screen_window"], stored["validation_window"]
+        cal = provider_calendar(conf["paths"]["provider_uri"])
+        gap = sum(s[1] < x < v[0] for x in cal)
+        if gap < label_horizon(conf):
+            raise ExperimentError(f"purge gap {gap} < label horizon {label_horizon(conf)}")
+        ident = _identity(conf, out, stored, arm)
+        if ident["data_version"] != stored.get("data_version") or ident["trading"] != stored.get("trading") \
+                or ident["label"] != stored.get("label"):
+            raise ExperimentError("data, trading parameters or label changed since registration")
+        rep, res = _read_json(out / "report.json"), _read_json(out / f"arm_{arm}.json")
+        scr = res.get("screen") or {}
+        prof = (res.get("profile") or {}).get("score")
+        if rep.get("status") != "ok" or res.get("status") != "ok" or scr.get("sufficient") is not True \
+                or (scr.get("ranking") or {}).get("status") != "ok" or list(scr.get("window") or []) != list(s) \
+                or (prof is not None and prof.get("passed") is not True):
+            raise ExperimentError(f"arm {arm} did not pass the screen")
+        if (res.get("pred_sha256"), res.get("baseline_sha256")) != (ident["candidate_sha256"],
+                                                                    ident["baseline_sha256"]):
+            raise ExperimentError("predictions changed since the screen")
+        limit = stored.get("max_recoveries", 0)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= 3:
+            raise ExperimentError("max_recoveries must be an integer in [0, 3]")
+        sel = {**ident, "protocol": VALIDATION_PROTOCOL, "basis": basis.strip(), "selected_by": by.strip(),
+               "selected_at": _now(), "workspace": str(out), "purge_sessions": gap, "max_recoveries": limit,
+               "screen": scr.get("denominators")}
+        sel["digest"] = _canon(sel)
+        if stored.get("validation_mode") == "joint":
+            from app.services.production import validation_usage as vu
+
+            with _book(conf, stored) as book:
+                vu.bind(book, conf, stored, arm)
+        _durable(d / "selection.json", sel)
+        _event(d, "registered", arm=arm, selection=sel["digest"])
+        _dump(out / "selection.json", sel)
+        return sel
+
+
+def validation_state(conf: dict[str, Any]) -> dict[str, Any]:
+    out = Path(conf["paths"]["state_dir"]).parent.resolve()
+    stored = _read_json(out / "registration.json")
+    d = _ledger(conf, stored)
+    if not d.is_dir():
+        return {"state": "not_registered", "attempt_id": None, "events": []}
+    with _exclusive(d):
+        ev = _settle(d)
+        if stored.get("usage_ledger") and ev:
+            with _book(conf, stored) as book:
+                ev = _reconcile(book, d, ev)
+    return {"state": ev[-1]["state"] if ev else "not_registered",
+            "attempt_id": ev[-1].get("attempt_id") if ev else None, "events": ev, "ledger": str(d)}
+
+
+def _result(d: Path) -> dict[str, Any]:
+    r = _read_json(d / "result.json")
+    wk, rk = r.get("weekly") or {}, r.get("ranking") or {}
+    return {"sha256": _file_sha(d / "result.json"), "sufficient": r.get("sufficient") is True,
+            "denominators": r.get("denominators"), "ranking_status": rk.get("status"),
+            "ic": {s: (rk.get(s) or {}).get("ic_main_board") for s in ("champion", "challenger")},
+            "weekly_mode": wk.get("evidence_mode"), "net_gain": (wk.get("frozen_exposure") or {}).get("net_gain")}
+
+
+def _reconcile(book, d: Path, ev: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Bring the per-registration and project records together after a crash."""
+    use = book.find(local=d.name)
+    if use is None or use["kind"] == "legacy":
+        return ev
+    last = ev[-1]
+    if last.get("attempt_id") != use["attempt_id"]:
+        ev.append(_event(d, "started", attempt_id=use["attempt_id"], arm=use["arm"],
+                         selection=use["selection"], note="claimed_in_usage_ledger"))
+        ev = _settle(d)
+        last = ev[-1]
+    if use["state"] in ("started", "recovered") and last["state"] in ("done", "failed", "interrupted"):
+        kw = {"result": _result(d)} if last["state"] == "done" else {"note": "settled_after_exit"}
+        book.add("event", use_id=use["use_id"], state=last["state"], attempt_id=use["attempt_id"],
+                 operator=use["events"][-1].get("operator"), **kw)
+    return ev
+
+
+def open_validation(conf: dict[str, Any], reg: dict[str, Any], arm: str, *,
+                    recover: dict[str, str] | None = None) -> dict[str, Any]:
+    """Score the registered arm on the validation window, once.
+
+    The start is durable before any validation input is read. After a failure the window stays
+    used; ``recover`` may rerun the identical inputs only within the pre-registered allowance.
+    """
+    out = Path(conf["paths"]["state_dir"]).parent.resolve()
+    if _legacy_used(out):
+        raise ExperimentError("validation window already used")
+    stored = _read_json(out / "registration.json")
+    d = _ledger(conf, stored)
+    if not d.is_dir():
+        raise ExperimentError("no arm registered for validation")
+    with _exclusive(d):
+        ev = _settle(d)
+        if not ev:
+            raise ExperimentError("no arm registered for validation")
+        from app.services.production import validation_usage as vu
+
+        if stored.get("usage_ledger"):
+            with _book(conf, stored) as book:
+                ev = _reconcile(book, d, ev)
+        last = ev[-1]
+        prior = None
+        if last["state"] != "registered":
+            if last["state"] == "done" or recover is None:
+                raise ExperimentError(f"validation window already used ({last['state']}, {last.get('attempt_id')})")
+            prior = ev[1]["attempt_id"]
+        elif recover is not None:
+            raise ExperimentError("nothing to recover")
+        sel = _read_json(d / "selection.json")
+        if sel.get("digest") != _canon({k: v for k, v in sel.items() if k != "digest"}) \
+                or sel["digest"] != ev[0].get("selection"):
+            raise ExperimentError("selection record altered")
+        if arm != sel["arm"]:
+            raise ExperimentError(f"registered arm is {sel['arm']}, not {arm}")
+        if sel["workspace"] != str(out) or sel["experiment_id"] != stored.get("experiment_id"):
+            raise ExperimentError("workspace was moved or copied")
+        _same_registration(reg, stored)
+        ident = _identity(conf, out, stored, arm)
+        diff = [k for k, v in ident.items() if sel.get(k) != v]
+        if diff:
+            raise ExperimentError(f"validation inputs changed: {','.join(diff)}")
+        extra: dict[str, Any] = {}
+        if prior:
+            by, why = (recover.get("by") or "").strip(), (recover.get("reason") or "").strip()
+            if not by or not why:
+                raise ExperimentError("recovery needs a named operator and a reason")
+            if sum(e["state"] == "started" for e in ev) > sel["max_recoveries"]:
+                raise ExperimentError("validation window already used; no recovery allowance left")
+            extra = {"recovered_from": prior, "recovered_by": by, "recovery_reason": why}
+        aid = uuid.uuid4().hex
+        with _book(conf, stored) as book:
+            if prior:
+                use = book.find(local=d.name)
+                if use is None or use["use_id"] != prior:
+                    raise ExperimentError("usage ledger unavailable: no matching claim to recover")
+                proof = vu.recover(book, use, sel, aid, extra["recovered_by"], extra["recovery_reason"])
+            else:
+                arms = sorted(k for k, v in (_read_json(out / "report.json").get("arms") or {}).items()
+                              if isinstance(v, dict) and "screen" in v)
+                proof = vu.claim(book, conf, stored, sel, aid=aid, local=d.name, candidates=arms)
+        who = extra.get("recovered_by") or sel["selected_by"]
+
+        def close(state: str, **kw) -> None:
+            with _book(conf, stored) as book:
+                book.add("event", use_id=proof["use_id"], state=state, attempt_id=aid, operator=who, **kw)
+
+        start = _event(d, "started", attempt_id=aid, arm=arm, selection=sel["digest"], **extra)
+        stage = "load"
+        try:
+            frames = []
+            for name, key in (("baseline", "baseline_sha256"), (arm, "candidate_sha256")):
+                raw = (out / f"pred_{name}.pkl").read_bytes()
+                if hashlib.sha256(raw).hexdigest() != sel[key]:
+                    raise ExperimentError(f"validation inputs changed: {key}")
+                frames.append(pd.read_pickle(io.BytesIO(raw)))
+            stage = "compare"
+            res = compare(conf, frames[0], frames[1], list(sel["validation_window"]), stored)
+            stage = "write_result"
+            body = {**res, "arm": arm, "opened_at": start["at"], "attempt_id": aid,
+                    "selection": sel["digest"], **extra,
+                    "evidence": {**proof, "promotion_eligible": proof["independent"]
+                                 and res.get("sufficient") is True}}
+            _dump(out / "validation.json", body)
+            _durable(d / "result.json", body)
+        except BaseException as e:
+            (out / "validation.json").unlink(missing_ok=True)
+            _event(d, "failed" if isinstance(e, Exception) else "interrupted", attempt_id=aid, stage=stage,
+                   error=f"{type(e).__name__}:{e}")
+            close("failed" if isinstance(e, Exception) else "interrupted", stage=stage,
+                  error=f"{type(e).__name__}:{e}"[:300])
+            raise
+        _event(d, "done", attempt_id=aid, result_sha256=_file_sha(d / "result.json"))
+        close("done", result=_result(d))
+        return body
 
 
 # -- factors ------------------------------------------------------------------
@@ -630,20 +1064,25 @@ def cli(kind: str, argv: list[str] | None = None) -> int:
     ap.add_argument("--plan", required=True, help="JSON registration plus ensemble_weights and arm settings")
     ap.add_argument("--out", required=True)
     ap.add_argument("--authorized-by", default="")
+    ap.add_argument("--select", metavar="ARM", help="register the one arm allowed into validation")
+    ap.add_argument("--basis", default="", help="why this arm was selected")
     ap.add_argument("--validate", metavar="ARM", help="open the validation window of an existing run")
+    ap.add_argument("--recover", metavar="REASON", help="rerun a failed validation on identical inputs")
     a = ap.parse_args(argv)
     cfg = yaml.safe_load(Path(a.config).read_text(encoding="utf-8"))
     plan = json.loads(Path(a.plan).read_text(encoding="utf-8"))
     out = Path(a.out).resolve()
-    if a.validate:
-        conf = copy.deepcopy(cfg)
-        for k in ("signal_dir", "report_dir", "state_dir"):
-            conf["paths"][k] = str(out / k)
-        conf["paths"].update(research_root=str(out / "research"), mlflow_uri=f"file:{out / 'mlruns'}")
-        conf["research_run"] = {"run_id": out.name}
-        stored = json.loads((out / "registration.json").read_text(encoding="utf-8"))
-        res = open_validation(conf, stored, a.validate)
-        print(json.dumps(res["denominators"]))
+    if a.select or a.validate:
+        conf = _private(cfg, out, _ledger_root(cfg))
+        if a.select:
+            sel = select_arm(conf, plan, a.select, basis=a.basis, by=a.authorized_by)
+            print(json.dumps({"arm": sel["arm"], "selection": sel["digest"]}))
+            return 0
+        rec = {"by": a.authorized_by, "reason": a.recover} if a.recover else None
+        res = open_validation(conf, plan, a.validate, recover=rec)
+        print(json.dumps({**res["denominators"], "attempt_id": res["attempt_id"],
+                          "evidence": {k: res["evidence"][k] for k in (
+                              "mode", "independent", "already_viewed", "promotion_eligible")}}))
         return 0
     models = Path(cfg["paths"]["signal_dir"]) / "models"
     conf = workspace(cfg, out, plan, authorized_by=a.authorized_by)
@@ -657,3 +1096,51 @@ def cli(kind: str, argv: list[str] | None = None) -> int:
                             baseline_from=Path(plan["baseline_from"]) if plan.get("baseline_from") else None)
     print(json.dumps({"status": rep["status"], "report": str(out / "report.json")}))
     return 0 if rep["status"] == "ok" else 1
+
+
+def usage_cli(argv: list[str] | None = None) -> int:
+    import argparse
+
+    import yaml
+
+    from app.services.production import validation_usage as vu
+
+    ap = argparse.ArgumentParser(description="Project-wide validation usage ledger")
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--by", default="")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    i = sp.add_parser("init")
+    i.add_argument("--project", required=True)
+    i.add_argument("--history", required=True, help="JSON list of viewed periods, or 'known'")
+    i.add_argument("--legacy", action="append", default=[])
+    j = sp.add_parser("joint")
+    j.add_argument("--design", required=True, help="JSON with design and window")
+    s = sp.add_parser("isolate")
+    s.add_argument("--dimension", required=True)
+    s.add_argument("--other-config", required=True)
+    s.add_argument("--basis", required=True)
+    sp.add_parser("report")
+    e = sp.add_parser("evidence")
+    e.add_argument("attempt_id")
+    a = ap.parse_args(argv)
+    load = lambda f: yaml.safe_load(Path(f).read_text(encoding="utf-8"))  # noqa: E731
+    cfg = load(a.config)
+    try:
+        if a.cmd == "init":
+            hist = vu.KNOWN_HISTORY if a.history == "known" else json.loads(Path(a.history).read_text())
+            res = init_usage(cfg, project=a.project, by=a.by, history=hist,
+                             legacy_workspaces=[Path(x) for x in a.legacy])
+        elif a.cmd == "joint":
+            body = json.loads(Path(a.design).read_text())
+            res = register_joint(cfg, body["design"], body["window"], by=a.by)
+        elif a.cmd == "isolate":
+            res = register_isolation(cfg, a.dimension, cfg, load(a.other_config), basis=a.basis, by=a.by)
+        elif a.cmd == "evidence":
+            res = independent_evidence(cfg, a.attempt_id)
+        else:
+            res = usage_report(cfg)
+    except ExperimentError as err:
+        print(json.dumps({"error": str(err)}, ensure_ascii=False))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
+    return 0
